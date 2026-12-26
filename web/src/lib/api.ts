@@ -155,9 +155,11 @@ export interface SubscriptionGroupInput {
   enabled: boolean;
 }
 
+export type SubImportFamily = 'claude' | 'gpt' | 'opencode-go' | 'opendesign-go';
+
 export interface CliProxyImportInput {
   items: Array<{ filename?: string; content: string }>;
-  familyOverride?: 'auto' | 'claude' | 'gpt';
+  familyOverride?: 'auto' | SubImportFamily;
   groupId?: string | null;
   providerId?: string | null;
   egressProfileId?: string | null;
@@ -165,8 +167,24 @@ export interface CliProxyImportInput {
 
 export interface CliProxyImportResult {
   importedCount: number;
-  imported: Array<{ accountId: string; label: string; family: 'claude' | 'gpt'; groupId: string }>;
+  imported: Array<{ accountId: string; label: string; family: SubImportFamily; groupId: string }>;
   errors: Array<{ filename: string; error: string }>;
+}
+
+export interface BulkSubKeyImportInput {
+  family: SubImportFamily;
+  entries: Array<{ label?: string; apiKey: string; accountEmail?: string | null }>;
+  groupId?: string | null;
+  providerId?: string | null;
+  egressProfileId?: string | null;
+  baseUrlOverride?: string;
+}
+
+export interface BulkSubKeyImportResult {
+  importedCount: number;
+  groupId: string;
+  providerId: string;
+  imported: Array<{ accountId: string; label: string; family: SubImportFamily; groupId: string }>;
 }
 
 export class ApiError extends Error {
@@ -331,6 +349,8 @@ export const api = {
     request<{ deleted: boolean }>('DELETE', `/api/subscription-groups/${seg(id)}`),
   importCliProxyAuth: (input: CliProxyImportInput) =>
     request<CliProxyImportResult>('POST', '/api/subscription-groups/import-cliproxy', input),
+  importSubscriptionKeys: (input: BulkSubKeyImportInput) =>
+    request<BulkSubKeyImportResult>('POST', '/api/subscription-groups/import-keys', input),
 
   safety: () => request<GlobalSafetyConfig>('GET', '/api/safety'),
   updateSafety: (patch: Partial<GlobalSafetyConfig>) =>

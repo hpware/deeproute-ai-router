@@ -10,6 +10,7 @@ import {
   ArrowUpIcon,
   ClockIcon,
   FileJsonIcon,
+  KeyRoundIcon,
   LayersIcon,
   PencilIcon,
   PlusIcon,
@@ -55,33 +56,52 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/use-action';
-import { api, type SubscriptionGroupInput } from '@/lib/api';
+import { api, type SubImportFamily, type SubscriptionGroupInput } from '@/lib/api';
 import { formatCompact, formatDuration, plural, slugify } from '@/lib/format';
 import { cn } from '@/lib/utils';
 
 const FAMILY_META: Record<
   SubscriptionFamily,
-  { label: string; badge: string; defaultPatterns: string[] }
+  { label: string; badge: string; defaultPatterns: string[]; description: string }
 > = {
   claude: {
     label: 'Claude Subs',
     badge: 'Claude',
     defaultPatterns: ['claude-*'],
+    description:
+      'Grouped Claude subscriptions using fill-first + sticky sessions for Claude Code prompt-cache reuse.',
   },
   gpt: {
     label: 'GPT / Codex Subs',
     badge: 'GPT / Codex',
     defaultPatterns: ['gpt-*', 'o1*', 'o3*', 'o4*', 'codex*'],
+    description: 'Grouped ChatGPT / Codex subscriptions using fill-first + sticky sessions.',
+  },
+  'opencode-go': {
+    label: 'OpenCode Go Subs',
+    badge: 'OpenCode Go',
+    defaultPatterns: ['deepseek-*', 'kimi-*', 'glm-*', 'minimax-*', 'qwen*', 'mimo-*'],
+    description:
+      'Grouped OpenCode Go flat-rate accounts (https://opencode.ai/zen/go/v1) across /v1/chat/completions and /v1/messages.',
+  },
+  'opendesign-go': {
+    label: 'OpenDesign Go Subs',
+    badge: 'OpenDesign Go',
+    defaultPatterns: ['*'],
+    description:
+      'Grouped OpenDesign Go accounts (https://amr-link.open-design.ai/v1) across OpenAI and Anthropic protocols.',
   },
   deepseek: {
     label: 'DeepSeek Pool',
     badge: 'DeepSeek',
     defaultPatterns: ['deepseek-*'],
+    description: 'Grouped DeepSeek API or free-tier accounts.',
   },
   mixed: {
     label: 'Custom / Mixed',
     badge: 'Mixed',
     defaultPatterns: ['*'],
+    description: 'Custom model-matched account group.',
   },
 };
 
@@ -113,23 +133,24 @@ export default function SubscriptionsPage() {
   const { subscriptionGroups } = useRouterData();
   const [editor, setEditor] = useState<GroupEditorState>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [bulkKeysFamily, setBulkKeysFamily] = useState<SubImportFamily | null>(null);
 
   return (
     <>
       <PageHeader
         title="Subscription groups"
-        description="Group Claude and GPT/Codex subscriptions like CLIProxyAPI with fill-first prompt-cache draining, sticky multi-turn sessions, and automatic 429 spillover. Attach groups to any Virtual API to route /v1/messages, /v1/responses, and /v1/chat/completions from one endpoint."
+        description="Group Claude, GPT/Codex, OpenCode Go, and OpenDesign Go accounts with CLIProxyAPI-style fill-first prompt-cache draining, sticky multi-turn sessions, and automatic 429 spillover. Attach groups to any Virtual API to route /v1/messages, /v1/responses, and /v1/chat/completions from one endpoint."
       >
         <Button variant="outline" onClick={() => setImportOpen(true)}>
           <UploadIcon /> Import CLIProxyAPI JSON
         </Button>
-        <Button variant="outline" onClick={() => setEditor({ mode: 'new', family: 'claude' })}>
-          <PlusIcon /> Claude Subs
+        <Button variant="outline" onClick={() => setBulkKeysFamily('opencode-go')}>
+          <KeyRoundIcon /> Add OpenCode Go
         </Button>
-        <Button variant="outline" onClick={() => setEditor({ mode: 'new', family: 'gpt' })}>
-          <PlusIcon /> GPT / Codex Subs
+        <Button variant="outline" onClick={() => setBulkKeysFamily('opendesign-go')}>
+          <KeyRoundIcon /> Add OpenDesign Go
         </Button>
-        <Button onClick={() => setEditor({ mode: 'new', family: 'mixed' })}>
+        <Button onClick={() => setEditor({ mode: 'new', family: 'claude' })}>
           <PlusIcon /> New group
         </Button>
       </PageHeader>
@@ -144,18 +165,24 @@ export default function SubscriptionsPage() {
               <Button onClick={() => setImportOpen(true)}>
                 <UploadIcon /> Import CLIProxyAPI auth files
               </Button>
+              <Button variant="outline" onClick={() => setBulkKeysFamily('opencode-go')}>
+                <KeyRoundIcon /> Add OpenCode Go accounts
+              </Button>
+              <Button variant="outline" onClick={() => setBulkKeysFamily('opendesign-go')}>
+                <KeyRoundIcon /> Add OpenDesign Go accounts
+              </Button>
               <Button variant="outline" onClick={() => setEditor({ mode: 'new', family: 'claude' })}>
-                <SparklesIcon /> Create Claude Subs group
+                <SparklesIcon /> Claude Subs
               </Button>
               <Button variant="outline" onClick={() => setEditor({ mode: 'new', family: 'gpt' })}>
-                <LayersIcon /> Create GPT / Codex Subs group
+                <LayersIcon /> GPT / Codex Subs
               </Button>
             </div>
           }
         >
-          Import your existing CLIProxyAPI auth JSON files (<code>claude-*.json</code>,{' '}
-          <code>codex-*.json</code>) or create a Claude Subs / GPT Subs group manually, then attach it to
-          a Virtual API.
+          Import your CLIProxyAPI auth JSON files (<code>claude-*.json</code>,{' '}
+          <code>codex-*.json</code>) or bulk-add your <strong>OpenCode Go</strong> /{' '}
+          <strong>OpenDesign Go</strong> API keys to group them with fill-first + 429 spillover.
         </EmptyState>
       ) : (
         <div className="grid gap-4">
@@ -178,6 +205,12 @@ export default function SubscriptionsPage() {
       )}
 
       {importOpen && <CliProxyImportDialog onClose={() => setImportOpen(false)} />}
+      {bulkKeysFamily && (
+        <BulkKeysImportDialog
+          initialFamily={bulkKeysFamily}
+          onClose={() => setBulkKeysFamily(null)}
+        />
+      )}
     </>
   );
 }
@@ -213,7 +246,16 @@ function SubscriptionGroupCard({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-[15px] font-semibold">{group.name}</h2>
-              <Badge variant={group.family === 'claude' || group.family === 'gpt' ? 'good' : 'outline'}>
+              <Badge
+                variant={
+                  group.family === 'claude' ||
+                  group.family === 'gpt' ||
+                  group.family === 'opencode-go' ||
+                  group.family === 'opendesign-go'
+                    ? 'good'
+                    : 'outline'
+                }
+              >
                 {familyMeta.badge}
               </Badge>
               <Badge>{GROUP_STRATEGIES[group.strategy]?.label ?? group.strategy}</Badge>
@@ -384,12 +426,7 @@ function SubscriptionGroupDialog({
           name: preset.label,
           slug: uniqueSlug(slugify(preset.label), subscriptionGroups.data ?? []),
           family: defaultFamily,
-          description:
-            defaultFamily === 'claude'
-              ? 'Grouped Claude subscriptions using fill-first + sticky sessions for Claude Code prompt-cache reuse.'
-              : defaultFamily === 'gpt'
-                ? 'Grouped ChatGPT / Codex subscriptions using fill-first + sticky sessions.'
-                : null,
+          description: preset.description,
           strategy: 'fill-first',
           modelPatterns: [...preset.defaultPatterns],
           accountIds: [],
@@ -424,13 +461,19 @@ function SubscriptionGroupDialog({
 
   const handleFamilyChange = (family: SubscriptionFamily) => {
     const meta = FAMILY_META[family];
-    set({ family });
     if (!group) {
       setPatternsText(meta.defaultPatterns.join(', '));
       set({
         family,
+        name: meta.label,
+        ...(slugEdited
+          ? {}
+          : { slug: uniqueSlug(slugify(meta.label), subscriptionGroups.data ?? []) }),
+        description: meta.description,
         modelPatterns: [...meta.defaultPatterns],
       });
+    } else {
+      set({ family });
     }
   };
 
@@ -524,6 +567,8 @@ function SubscriptionGroupDialog({
                       <SelectContent>
                         <SelectItem value="claude">Claude Subs (Anthropic / Claude Code)</SelectItem>
                         <SelectItem value="gpt">GPT / Codex Subs (ChatGPT / OpenAI)</SelectItem>
+                        <SelectItem value="opencode-go">OpenCode Go Subs (opencode.ai/zen/go/v1)</SelectItem>
+                        <SelectItem value="opendesign-go">OpenDesign Go Subs (amr-link.open-design.ai/v1)</SelectItem>
                         <SelectItem value="deepseek">DeepSeek Pool</SelectItem>
                         <SelectItem value="mixed">Custom / Mixed</SelectItem>
                       </SelectContent>
@@ -734,7 +779,7 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
 
   const [files, setFiles] = useState<Array<{ filename: string; content: string }>>([]);
   const [rawJson, setRawJson] = useState('');
-  const [familyOverride, setFamilyOverride] = useState<'auto' | 'claude' | 'gpt'>('auto');
+  const [familyOverride, setFamilyOverride] = useState<'auto' | SubImportFamily>('auto');
   const [groupId, setGroupId] = useState<string>('auto');
   const [providerId, setProviderId] = useState<string>('auto');
   const [egressProfileId, setEgressProfileId] = useState<string>('none');
@@ -863,7 +908,7 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
                 {(id) => (
                   <Select
                     value={familyOverride}
-                    onValueChange={(v) => setFamilyOverride(v as 'auto' | 'claude' | 'gpt')}
+                    onValueChange={(v) => setFamilyOverride(v as 'auto' | SubImportFamily)}
                   >
                     <SelectTrigger id={id}>
                       <SelectValue />
@@ -872,6 +917,8 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
                       <SelectItem value="auto">Auto-detect from JSON / filename</SelectItem>
                       <SelectItem value="claude">Force Claude Subs</SelectItem>
                       <SelectItem value="gpt">Force GPT / Codex Subs</SelectItem>
+                      <SelectItem value="opencode-go">Force OpenCode Go</SelectItem>
+                      <SelectItem value="opendesign-go">Force OpenDesign Go</SelectItem>
                     </SelectContent>
                   </Select>
                 )}
@@ -939,6 +986,196 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
             </Button>
             <Button type="submit" disabled={busy}>
               <UploadIcon /> Import subscriptions
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+const BULK_ENDPOINTS: Record<SubImportFamily, string> = {
+  'opencode-go': 'https://opencode.ai/zen/go/v1',
+  'opendesign-go': 'https://amr-link.open-design.ai/v1',
+  claude: 'https://api.anthropic.com/v1',
+  gpt: 'https://api.openai.com/v1',
+};
+
+function BulkKeysImportDialog({
+  initialFamily,
+  onClose,
+}: {
+  initialFamily: SubImportFamily;
+  onClose: () => void;
+}) {
+  const { subscriptionGroups, providers, accounts, egress } = useRouterData();
+  const [busy, run] = useAction();
+
+  const [family, setFamily] = useState<SubImportFamily>(initialFamily);
+  const [keysText, setKeysText] = useState('');
+  const [groupId, setGroupId] = useState<string>('auto');
+  const [providerId, setProviderId] = useState<string>('auto');
+  const [egressProfileId, setEgressProfileId] = useState<string>('none');
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const lines = keysText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'));
+
+    const entries = lines
+      .map((line) => {
+        // Support "Label | key", "Label: key", or raw key per line
+        const pipeIdx = line.indexOf('|');
+        if (pipeIdx > 0) {
+          return {
+            label: line.slice(0, pipeIdx).trim(),
+            apiKey: line.slice(pipeIdx + 1).trim(),
+          };
+        }
+        const colonIdx = line.indexOf(':');
+        if (colonIdx > 0 && !line.slice(0, colonIdx).includes(' ') && line.slice(colonIdx + 1).trim().length > 6) {
+          return {
+            label: line.slice(0, colonIdx).trim(),
+            apiKey: line.slice(colonIdx + 1).trim(),
+          };
+        }
+        return { apiKey: line };
+      })
+      .filter((entry) => entry.apiKey.length > 0);
+
+    if (entries.length === 0) {
+      toast.error('Paste at least one API key (one per line).');
+      return;
+    }
+
+    const ok = await run(async () => {
+      const res = await api.importSubscriptionKeys({
+        family,
+        entries,
+        groupId: groupId === 'auto' ? null : groupId,
+        providerId: providerId === 'auto' ? null : providerId,
+        egressProfileId: egressProfileId === 'none' ? null : egressProfileId,
+      });
+      await Promise.all([subscriptionGroups.refresh(), providers.refresh(), accounts.refresh()]);
+      toast.success(
+        `Added ${plural(res.importedCount, 'account')} to ${FAMILY_META[family].label}`
+      );
+    });
+    if (ok) onClose();
+  };
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Bulk-add {FAMILY_META[family].label} accounts</DialogTitle>
+          <DialogDescription>
+            Paste one API key per line (optionally <code>Account Name | sk-...</code>). DeepRoute
+            auto-creates the <code>{BULK_ENDPOINTS[family]}</code> provider and subscription group with
+            fill-first + 429 spillover.
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="grid gap-5">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Subscription plan">
+                {(id) => (
+                  <Select value={family} onValueChange={(v) => setFamily(v as SubImportFamily)}>
+                    <SelectTrigger id={id}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="opencode-go">OpenCode Go (opencode.ai/zen/go/v1)</SelectItem>
+                      <SelectItem value="opendesign-go">OpenDesign Go (amr-link.open-design.ai/v1)</SelectItem>
+                      <SelectItem value="claude">Claude Subs (api.anthropic.com/v1)</SelectItem>
+                      <SelectItem value="gpt">GPT / Codex Subs (api.openai.com/v1)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                )}
+              </Field>
+
+              <Field label="Target subscription group">
+                {(id) => (
+                  <Select value={groupId} onValueChange={setGroupId}>
+                    <SelectTrigger id={id}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">Auto-create / match by family</SelectItem>
+                      {(subscriptionGroups.data ?? []).map((g) => (
+                        <SelectItem key={g.id} value={g.id}>
+                          {g.name} ({FAMILY_META[g.family]?.badge ?? g.family})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              </Field>
+            </div>
+
+            <Field
+              label="API keys (one account per line)"
+              hint="Formats accepted: raw key, or Label | key (e.g. Go Sub 1 | sk-...). Lines starting with # are ignored."
+            >
+              {(id) => (
+                <Textarea
+                  id={id}
+                  required
+                  className="min-h-36 font-mono text-xs"
+                  placeholder={`Go Sub 1 | sk-...\nGo Sub 2 | sk-...`}
+                  value={keysText}
+                  onChange={(e) => setKeysText(e.target.value)}
+                />
+              )}
+            </Field>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Upstream provider (optional)">
+                {(id) => (
+                  <Select value={providerId} onValueChange={setProviderId}>
+                    <SelectTrigger id={id}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">Auto ({BULK_ENDPOINTS[family]})</SelectItem>
+                      {(providers.data ?? []).map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.name} ({p.preset})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              </Field>
+
+              <Field label="Pin exit IP / VPN (optional)">
+                {(id) => (
+                  <Select value={egressProfileId} onValueChange={setEgressProfileId}>
+                    <SelectTrigger id={id}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">No pin (use route egress rotation)</SelectItem>
+                      {(egress.data ?? []).map((eg) => (
+                        <SelectItem key={eg.id} value={eg.id}>
+                          {eg.name}
+                          {eg.lastObservedIp ? ` (${eg.lastObservedIp})` : ''}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              </Field>
+            </div>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy}>
+              <PlusIcon /> Add &amp; group accounts
             </Button>
           </DialogFooter>
         </form>

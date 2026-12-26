@@ -86,6 +86,8 @@ const providerCreateSchema = z.object({
     'cliproxyapi',
     'anthropic',
     'openai',
+    'opencode-go',
+    'opendesign-go',
     'groq',
     'cerebras',
     'sambanova',
@@ -190,7 +192,7 @@ const subscriptionGroupCreateSchema = z.object({
     .min(1)
     .max(80)
     .regex(/^[a-z0-9-]+$/i, 'Slug must contain only letters, numbers, and hyphens'),
-  family: z.enum(['claude', 'gpt', 'deepseek', 'mixed']).optional(),
+  family: z.enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'deepseek', 'mixed']).optional(),
   description: z.string().max(400).nullable().optional(),
   strategy: z.enum(['fill-first', 'round-robin', 'alternating', 'least-loaded']).optional(),
   modelPatterns: z.array(z.string().min(1).max(120)).optional(),
@@ -211,10 +213,28 @@ const cliproxyImportSchema = z.object({
     )
     .min(1)
     .max(50),
-  familyOverride: z.enum(['claude', 'gpt', 'auto']).optional(),
+  familyOverride: z.enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'auto']).optional(),
   groupId: z.string().optional(),
   providerId: z.string().optional(),
   egressProfileId: z.string().nullable().optional(),
+});
+
+const bulkSubKeyImportSchema = z.object({
+  family: z.enum(['claude', 'gpt', 'opencode-go', 'opendesign-go']),
+  entries: z
+    .array(
+      z.object({
+        label: z.string().min(1).max(120).optional(),
+        apiKey: z.string().min(1).max(4096),
+        accountEmail: z.string().max(160).nullable().optional(),
+      })
+    )
+    .min(1)
+    .max(50),
+  groupId: z.string().nullable().optional(),
+  providerId: z.string().nullable().optional(),
+  egressProfileId: z.string().nullable().optional(),
+  baseUrlOverride: z.string().url().optional(),
 });
 
 const vpnProfileCreateSchema = z.object({
@@ -835,9 +855,133 @@ export function registerAdminRoutes(
     return { deleted: true };
   });
 
+  type SubImportFamily = 'claude' | 'gpt' | 'opencode-go' | 'opendesign-go';
+
+  const ensureProviderForSubFamily = (
+    family: SubImportFamily,
+    providerIdOverride?: string | null,
+    baseUrlOverride?: string
+  ): string => {
+    if (providerIdOverride && store.getProvider(providerIdOverride)) {
+      return providerIdOverride;
+    }
+    const targetPreset =
+      family === 'claude'
+        ? 'anthropic'
+        : family === 'gpt'
+          ? 'openai'
+          : family;
+    const existing = store.listProviders().find((p) => p.preset === targetPreset);
+    if (existing) return existing.id;
+
+    const suffix = Date.now().toString(36).slice(-4);
+    if (family === 'claude') {
+      return store.createProvider({
+        name: 'Anthropic / Claude Subs',
+        slug: `claude-subs-${suffix}`,
+        category: 'cloud-api',
+        preset: 'anthropic',
+        apiFormat: 'anthropic',
+        baseUrl: baseUrlOverride ?? 'https://api.anthropic.com/v1',
+        defaultModel: '',
+        defaultHeaders: { 'anthropic-version': '2023-06-01' },
+      }).id;
+    }
+    if (family === 'gpt') {
+      return store.createProvider({
+        name: 'OpenAI / GPT Codex Subs',
+        slug: `gpt-subs-${suffix}`,
+        category: 'cloud-api',
+        preset: 'openai',
+        apiFormat: 'openai',
+        baseUrl: baseUrlOverride ?? 'https://api.openai.com/v1',
+        defaultModel: '',
+      }).id;
+    }
+    if (family === 'opencode-go') {
+      return store.createProvider({
+        name: 'OpenCode Go',
+        slug: `opencode-go-${suffix}`,
+        category: 'cloud-api',
+        preset: 'opencode-go',
+        apiFormat: 'openai',
+        baseUrl: baseUrlOverride ?? 'https://opencode.ai/zen/go/v1',
+        defaultModel: '',
+      }).id;
+    }
+    return store.createProvider({
+      name: 'OpenDesign Go',
+      slug: `opendesign-go-${suffix}`,
+      category: 'cloud-api',
+      preset: 'opendesign-go',
+      apiFormat: 'openai',
+      baseUrl: baseUrlOverride ?? 'https://amr-link.open-design.ai/v1',
+      defaultModel: '',
+    }).id;
+  };
+
+  const ensureGroupForSubFamily = (family: SubImportFamily, groupIdOverride?: string | null) => {
+    if (groupIdOverride) {
+      const g = store.getSubscriptionGroup(groupIdOverride);
+      if (g) return g;
+    }
+    const existing = store.listSubscriptionGroups().find((g) => g.family === family);
+    if (existing) return existing;
+
+    const defaults: Record<
+      SubImportFamily,
+      { name: string; baseSlug: string; description: string; patterns: string[] }
+    > = {
+      claude: {
+        name: 'Claude Subs',
+        baseSlug: 'claude-subs',
+        description:
+          'Grouped Claude subscriptions (fill-first + sticky sessions for Claude Code prompt cache).',
+        patterns: ['claude-*'],
+      },
+      gpt: {
+        name: 'GPT / Codex Subs',
+        baseSlug: 'gpt-subs',
+        description: 'Grouped ChatGPT / Codex subscriptions (fill-first + sticky sessions).',
+        patterns: ['gpt-*', 'o1*', 'o3*', 'o4*', 'codex*'],
+      },
+      'opencode-go': {
+        name: 'OpenCode Go Subs',
+        baseSlug: 'opencode-go-subs',
+        description:
+          'Grouped OpenCode Go flat-rate accounts (DeepSeek, Kimi, GLM, MiniMax, Qwen, MiMo).',
+        patterns: ['deepseek-*', 'kimi-*', 'glm-*', 'minimax-*', 'qwen*', 'mimo-*'],
+      },
+      'opendesign-go': {
+        name: 'OpenDesign Go Subs',
+        baseSlug: 'opendesign-go-subs',
+        description:
+          'Grouped OpenDesign Go accounts (https://amr-link.open-design.ai/v1) with fill-first + 429 spillover.',
+        patterns: ['*'],
+      },
+    };
+    const meta = defaults[family];
+    const slug = store.getSubscriptionGroupBySlug(meta.baseSlug)
+      ? `${meta.baseSlug}-${Date.now().toString(36).slice(-4)}`
+      : meta.baseSlug;
+    return store.createSubscriptionGroup({
+      name: meta.name,
+      slug,
+      family,
+      description: meta.description,
+      strategy: 'fill-first',
+      modelPatterns: meta.patterns,
+      accountIds: [],
+      sessionAffinity: true,
+      sessionAffinityTtlSec: 1800,
+      cooldownSec: 60,
+      enabled: true,
+    });
+  };
+
   /**
-   * Imports CLIProxyAPI auth JSON files (e.g. claude-*.json, codex-*.json, chatgpt-*.json),
-   * creates/reuses the appropriate Claude Subs or GPT Subs provider & SubscriptionGroup,
+   * Imports CLIProxyAPI auth JSON files (e.g. claude-*.json, codex-*.json, chatgpt-*.json,
+   * opencode-*.json, opendesign-*.json), creates/reuses the matching provider & SubscriptionGroup,
    * and attaches each imported subscription account to that group.
    */
   app.post('/api/subscription-groups/import-cliproxy', async (req, reply) => {
@@ -846,72 +990,19 @@ export function registerAdminRoutes(
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
 
-    const imported: Array<{ accountId: string; label: string; family: 'claude' | 'gpt'; groupId: string }> = [];
+    const imported: Array<{
+      accountId: string;
+      label: string;
+      family: SubImportFamily;
+      groupId: string;
+    }> = [];
     const errors: Array<{ filename: string; error: string }> = [];
 
-    const ensureProviderForFamily = (family: 'claude' | 'gpt'): string => {
-      if (parsed.data.providerId && store.getProvider(parsed.data.providerId)) {
-        return parsed.data.providerId;
-      }
-      const existing = store
-        .listProviders()
-        .find((p) => (family === 'claude' ? p.preset === 'anthropic' : p.preset === 'openai'));
-      if (existing) return existing.id;
-
-      const created = store.createProvider(
-        family === 'claude'
-          ? {
-              name: 'Anthropic / Claude Subs',
-              slug: `claude-subs-${Date.now().toString(36).slice(-4)}`,
-              category: 'cloud-api',
-              preset: 'anthropic',
-              apiFormat: 'anthropic',
-              baseUrl: 'https://api.anthropic.com/v1',
-              defaultModel: '',
-              defaultHeaders: { 'anthropic-version': '2023-06-01' },
-            }
-          : {
-              name: 'OpenAI / GPT Codex Subs',
-              slug: `gpt-subs-${Date.now().toString(36).slice(-4)}`,
-              category: 'cloud-api',
-              preset: 'openai',
-              apiFormat: 'openai',
-              baseUrl: 'https://api.openai.com/v1',
-              defaultModel: '',
-            }
-      );
-      return created.id;
-    };
-
-    const ensureGroupForFamily = (family: 'claude' | 'gpt') => {
-      if (parsed.data.groupId) {
-        const g = store.getSubscriptionGroup(parsed.data.groupId);
-        if (g) return g;
-      }
-      const existing = store.listSubscriptionGroups().find((g) => g.family === family);
-      if (existing) return existing;
-
-      const baseSlug = family === 'claude' ? 'claude-subs' : 'gpt-subs';
-      const slug = store.getSubscriptionGroupBySlug(baseSlug)
-        ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
-        : baseSlug;
-      return store.createSubscriptionGroup({
-        name: family === 'claude' ? 'Claude Subs' : 'GPT / Codex Subs',
-        slug,
-        family,
-        description:
-          family === 'claude'
-            ? 'Grouped Claude subscriptions (fill-first + sticky sessions for Claude Code prompt cache).'
-            : 'Grouped ChatGPT / Codex subscriptions (fill-first + sticky sessions).',
-        strategy: 'fill-first',
-        modelPatterns:
-          family === 'claude' ? ['claude-*'] : ['gpt-*', 'o1*', 'o3*', 'o4*', 'codex*'],
-        accountIds: [],
-        sessionAffinity: true,
-        sessionAffinityTtlSec: 1800,
-        cooldownSec: 60,
-        enabled: true,
-      });
+    const familyLabelPrefix: Record<SubImportFamily, string> = {
+      claude: 'Claude',
+      gpt: 'GPT',
+      'opencode-go': 'OpenCode Go',
+      'opendesign-go': 'OpenDesign Go',
     };
 
     for (let i = 0; i < parsed.data.items.length; i++) {
@@ -942,15 +1033,22 @@ export function registerAdminRoutes(
           continue;
         }
 
-        const detectedFamily: 'claude' | 'gpt' =
+        const detectedFamily: SubImportFamily =
           parsed.data.familyOverride && parsed.data.familyOverride !== 'auto'
             ? parsed.data.familyOverride
-            : rawType.includes('claude') ||
-                rawType.includes('anthropic') ||
-                fnameLower.includes('claude') ||
-                accessToken.startsWith('sk-ant-')
-              ? 'claude'
-              : 'gpt';
+            : rawType.includes('opendesign') ||
+                rawType.includes('open-design') ||
+                fnameLower.includes('opendesign') ||
+                fnameLower.includes('open-design')
+              ? 'opendesign-go'
+              : rawType.includes('opencode') || fnameLower.includes('opencode')
+                ? 'opencode-go'
+                : rawType.includes('claude') ||
+                    rawType.includes('anthropic') ||
+                    fnameLower.includes('claude') ||
+                    accessToken.startsWith('sk-ant-')
+                  ? 'claude'
+                  : 'gpt';
 
         const email =
           typeof raw.email === 'string' && raw.email.trim()
@@ -969,16 +1067,21 @@ export function registerAdminRoutes(
 
         const label =
           (typeof raw.label === 'string' && raw.label.trim()) ||
-          (email ? `${detectedFamily === 'claude' ? 'Claude' : 'GPT'} (${email})` : fname.replace(/\.json$/i, ''));
+          (email
+            ? `${familyLabelPrefix[detectedFamily]} (${email})`
+            : fname.replace(/\.json$/i, ''));
 
-        const providerId = ensureProviderForFamily(detectedFamily);
-        const group = ensureGroupForFamily(detectedFamily);
+        const providerId = ensureProviderForSubFamily(detectedFamily, parsed.data.providerId);
+        const group = ensureGroupForSubFamily(detectedFamily, parsed.data.groupId);
 
         const account = store.createAccount({
           providerId,
           label,
           apiKey: accessToken,
-          authType: 'oauth-sub',
+          authType:
+            detectedFamily === 'opencode-go' || detectedFamily === 'opendesign-go'
+              ? 'api-key'
+              : 'oauth-sub',
           accountEmail: email,
           tokenExpiresAt,
           egressProfileId: parsed.data.egressProfileId ?? null,
@@ -1006,6 +1109,68 @@ export function registerAdminRoutes(
       importedCount: imported.length,
       imported,
       errors,
+    });
+  });
+
+  /**
+   * Bulk-adds API-key based subscription accounts (OpenCode Go, OpenDesign Go, Claude, GPT)
+   * and attaches them to the matching provider & SubscriptionGroup in one call.
+   */
+  app.post('/api/subscription-groups/import-keys', async (req, reply) => {
+    const parsed = bulkSubKeyImportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+
+    const { family, entries, groupId, providerId, egressProfileId, baseUrlOverride } = parsed.data;
+    const resolvedProviderId = ensureProviderForSubFamily(family, providerId, baseUrlOverride);
+    const group = ensureGroupForSubFamily(family, groupId);
+    const existingCount = group.accountIds.length;
+
+    const familyPrefix: Record<SubImportFamily, string> = {
+      claude: 'Claude Sub',
+      gpt: 'GPT Sub',
+      'opencode-go': 'OpenCode Go',
+      'opendesign-go': 'OpenDesign Go',
+    };
+
+    const imported: Array<{
+      accountId: string;
+      label: string;
+      family: SubImportFamily;
+      groupId: string;
+    }> = [];
+    const addedIds: string[] = [];
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      const label = entry.label?.trim() || `${familyPrefix[family]} #${existingCount + i + 1}`;
+      const account = store.createAccount({
+        providerId: resolvedProviderId,
+        label,
+        apiKey: entry.apiKey.trim(),
+        authType: 'api-key',
+        accountEmail: entry.accountEmail?.trim() || null,
+        egressProfileId: egressProfileId ?? null,
+        enabled: true,
+      });
+      addedIds.push(account.id);
+      imported.push({
+        accountId: account.id,
+        label: account.label,
+        family,
+        groupId: group.id,
+      });
+    }
+
+    const nextAccountIds = Array.from(new Set([...group.accountIds, ...addedIds]));
+    store.updateSubscriptionGroup(group.id, { accountIds: nextAccountIds });
+
+    return reply.status(201).send({
+      importedCount: imported.length,
+      groupId: group.id,
+      providerId: resolvedProviderId,
+      imported,
     });
   });
 

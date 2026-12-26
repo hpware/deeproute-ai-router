@@ -426,6 +426,16 @@ export class ProxyExecutor {
         headers['x-api-key'] = candidate.account.apiKey;
       } else {
         headers.Authorization = `Bearer ${candidate.account.apiKey}`;
+        // Multi-protocol gateways (OpenCode Go, OpenDesign Go) accept Anthropic /v1/messages
+        // calls using x-api-key as well as Authorization: Bearer.
+        if (
+          endpointPath === '/messages' &&
+          (candidate.provider.preset === 'opencode-go' ||
+            candidate.provider.preset === 'opendesign-go') &&
+          !headers['x-api-key']
+        ) {
+          headers['x-api-key'] = candidate.account.apiKey;
+        }
       }
     }
 

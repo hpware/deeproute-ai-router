@@ -31,6 +31,8 @@ export type ProviderPreset =
   | 'cliproxyapi'
   | 'anthropic'
   | 'openai'
+  | 'opencode-go'
+  | 'opendesign-go'
   | 'groq'
   | 'cerebras'
   | 'sambanova'
@@ -190,7 +192,13 @@ export type RoutingStrategy =
   | 'least-loaded'
   | 'local-first';
 
-export type SubscriptionFamily = 'claude' | 'gpt' | 'deepseek' | 'mixed';
+export type SubscriptionFamily =
+  | 'claude'
+  | 'gpt'
+  | 'opencode-go'
+  | 'opendesign-go'
+  | 'deepseek'
+  | 'mixed';
 
 export type GroupRoutingStrategy = 'fill-first' | 'round-robin' | 'alternating' | 'least-loaded';
 

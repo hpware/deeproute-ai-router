@@ -1600,4 +1600,187 @@ describe('DeepRoute AI Router End-to-End', () => {
       await new Promise<void>((resolve) => subUpstream.close(() => resolve()));
     }
   });
+
+  it('supports OpenCode Go and OpenDesign Go bulk key grouping across /v1/chat/completions, /v1/messages, and /v1/responses', async () => {
+    const ocHits: Array<{ path: string; auth: string; xApiKey: string; model: string }> = [];
+    const odHits: Array<{ path: string; auth: string; xApiKey: string; model: string }> = [];
+    let ocKey1RateLimited = false;
+
+    const goServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        const urlPath = req.url ?? '';
+        const auth = String(req.headers.authorization ?? '');
+        const xApiKey = String(req.headers['x-api-key'] ?? '');
+        const model = String(body.model ?? '');
+
+        if (urlPath.startsWith('/zen/go/v1')) {
+          ocHits.push({ path: urlPath, auth, xApiKey, model });
+          if (ocKey1RateLimited && auth.includes('oc-go-key-1')) {
+            res.writeHead(429, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'OpenCode Go sub 1 rate limited' } }));
+            return;
+          }
+          if (urlPath.endsWith('/messages')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: 'msg_oc',
+                type: 'message',
+                role: 'assistant',
+                model,
+                content: [{ type: 'text', text: 'ok from opencode go messages' }],
+                usage: { input_tokens: 40, output_tokens: 15 },
+              })
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'chatcmpl_oc',
+              object: 'chat.completion',
+              model,
+              choices: [{ index: 0, message: { role: 'assistant', content: 'ok from opencode go' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+            })
+          );
+          return;
+        }
+
+        if (urlPath.startsWith('/amr/v1')) {
+          odHits.push({ path: urlPath, auth, xApiKey, model });
+          if (urlPath.endsWith('/responses')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: 'resp_od',
+                object: 'response',
+                model,
+                output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok from opendesign go' }] }],
+                usage: { input_tokens: 30, output_tokens: 10, total_tokens: 40 },
+              })
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'chatcmpl_od',
+              object: 'chat.completion',
+              model,
+              choices: [{ index: 0, message: { role: 'assistant', content: 'ok from opendesign go' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 25, completion_tokens: 15, total_tokens: 40 },
+            })
+          );
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => goServer.listen(0, '127.0.0.1', resolve));
+    const port = (goServer.address() as { port: number }).port;
+
+    try {
+      // 1. Bulk-import 2 OpenCode Go accounts via /api/subscription-groups/import-keys
+      const ocImportRes = await fetch(`${routerUrl}/api/subscription-groups/import-keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          family: 'opencode-go',
+          baseUrlOverride: `http://127.0.0.1:${port}/zen/go/v1`,
+          entries: [
+            { label: 'OC Go #1', apiKey: 'oc-go-key-1' },
+            { label: 'OC Go #2', apiKey: 'oc-go-key-2' },
+          ],
+        }),
+      });
+      assert.equal(ocImportRes.status, 201);
+      const ocImported = (await ocImportRes.json()) as { importedCount: number; groupId: string };
+      assert.equal(ocImported.importedCount, 2);
+
+      // 2. Bulk-import 2 OpenDesign Go accounts via /api/subscription-groups/import-keys
+      const odImportRes = await fetch(`${routerUrl}/api/subscription-groups/import-keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          family: 'opendesign-go',
+          baseUrlOverride: `http://127.0.0.1:${port}/amr/v1`,
+          entries: [
+            { label: 'OD Go #1', apiKey: 'od-go-key-1' },
+            { label: 'OD Go #2', apiKey: 'od-go-key-2' },
+          ],
+        }),
+      });
+      assert.equal(odImportRes.status, 201);
+      const odImported = (await odImportRes.json()) as { importedCount: number; groupId: string };
+      assert.equal(odImported.importedCount, 2);
+
+      // 3. Attach both Go groups to one Virtual API (OpenCode Go matches deepseek/kimi/minimax/qwen, OpenDesign Go catches gpt-6-luna)
+      const goVapi = ctx.store.createVirtualApi({
+        name: 'Go Subs Pool',
+        slug: 'go-subs-pool',
+        strategy: 'fill-first',
+        groupIds: [ocImported.groupId, odImported.groupId],
+        fallbackToLocal: false,
+      });
+
+      // Chat completions to kimi-k2.7-code -> OpenCode Go #1
+      const r1 = await fetch(`${routerUrl}/r/go-subs-pool/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${goVapi.apiKey}` },
+        body: JSON.stringify({
+          model: 'kimi-k2.7-code',
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(decodeURIComponent(r1.headers.get('x-deeproute-group') || ''), 'OpenCode Go Subs');
+      assert.equal(decodeURIComponent(r1.headers.get('x-deeproute-account') || ''), 'OC Go #1');
+
+      // Anthropic /v1/messages to minimax-m3 -> OpenCode Go #1 (with 429 spillover to #2 + x-api-key forwarded!)
+      ocKey1RateLimited = true;
+      const r2 = await fetch(`${routerUrl}/r/go-subs-pool/v1/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${goVapi.apiKey}`,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: 'minimax-m3',
+          max_tokens: 128,
+          messages: [{ role: 'user', content: 'hi minimax' }],
+        }),
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(decodeURIComponent(r2.headers.get('x-deeproute-account') || ''), 'OC Go #2');
+      assert.equal(r2.headers.get('x-deeproute-attempts'), '2');
+      const lastOcHit = ocHits[ocHits.length - 1]!;
+      assert.equal(lastOcHit.auth, 'Bearer oc-go-key-2');
+      assert.equal(lastOcHit.xApiKey, 'oc-go-key-2');
+
+      // /v1/responses to gpt-6-luna -> OpenDesign Go #1 (catch-all '*' group)
+      const r3 = await fetch(`${routerUrl}/r/go-subs-pool/v1/responses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${goVapi.apiKey}` },
+        body: JSON.stringify({
+          model: 'gpt-6-luna',
+          input: 'design a dashboard card',
+        }),
+      });
+      assert.equal(r3.status, 200);
+      assert.equal(decodeURIComponent(r3.headers.get('x-deeproute-group') || ''), 'OpenDesign Go Subs');
+      assert.equal(decodeURIComponent(r3.headers.get('x-deeproute-account') || ''), 'OD Go #1');
+      assert.equal(odHits.length, 1);
+      assert.equal(odHits[0]!.auth, 'Bearer od-go-key-1');
+    } finally {
+      await new Promise<void>((resolve) => goServer.close(() => resolve()));
+    }
+  });
 });
