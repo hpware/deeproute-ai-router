@@ -22,6 +22,9 @@ import {
   type RateLimitConfig,
   type RequestLogEntry,
   type RoutingStrategy,
+  type SshAuthMethod,
+  type SshTunnelProfile,
+  type SshTunnelStatus,
   type SubscriptionFamily,
   type SubscriptionGroup,
   type VirtualApi,
@@ -39,6 +42,12 @@ export interface AccountRecord extends Omit<Account, 'apiKeyMasked' | 'hasApiKey
 
 export interface VpnProfileRecord extends VpnProfile {
   rawConfig: string;
+}
+
+export interface SshTunnelRecord
+  extends Omit<SshTunnelProfile, 'pid' | 'connectedAt' | 'reconnectCount' | 'commandPreview'> {
+  privateKey: string;
+  password: string;
 }
 
 export const DEFAULT_GLOBAL_SAFETY_CONFIG: GlobalSafetyConfig = {
@@ -142,6 +151,26 @@ export class RouterDatabase {
         raw_config TEXT NOT NULL DEFAULT '',
         config_preview TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'saved',
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ssh_tunnels (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL DEFAULT 22,
+        username TEXT NOT NULL,
+        auth_method TEXT NOT NULL DEFAULT 'key',
+        private_key TEXT NOT NULL DEFAULT '',
+        password TEXT NOT NULL DEFAULT '',
+        local_port INTEGER NOT NULL UNIQUE,
+        proxy_jump TEXT,
+        region TEXT,
+        auto_connect INTEGER NOT NULL DEFAULT 1,
+        egress_profile_id TEXT REFERENCES egress_profiles(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'disconnected',
         last_error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -1444,6 +1473,177 @@ export class RouterDatabase {
 
   public deleteSubscriptionGroup(id: string): boolean {
     const res = this.db.prepare('DELETE FROM subscription_groups WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // -------------------- SSH SOCKS5 Tunnels --------------------
+
+  private mapSshTunnelRow(row: Record<string, unknown>): SshTunnelRecord {
+    const localPort = Number(row.local_port ?? 10800);
+    const privateKey = String(row.private_key ?? '');
+    const password = String(row.password ?? '');
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      host: String(row.host),
+      port: Number(row.port ?? 22),
+      username: String(row.username),
+      authMethod: (String(row.auth_method || 'key') === 'password' ? 'password' : 'key') as SshAuthMethod,
+      privateKey,
+      password,
+      hasPrivateKey: privateKey.trim().length > 0,
+      hasPassword: password.length > 0,
+      localPort,
+      socksUrl: `socks5h://127.0.0.1:${localPort}`,
+      proxyJump: row.proxy_jump ? String(row.proxy_jump) : null,
+      region: row.region ? String(row.region) : null,
+      autoConnect: Boolean(row.auto_connect),
+      egressProfileId: row.egress_profile_id ? String(row.egress_profile_id) : null,
+      status: String(row.status ?? 'disconnected') as SshTunnelStatus,
+      lastError: row.last_error ? String(row.last_error) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  public nextAvailableSshLocalPort(): number {
+    const rows = this.db
+      .prepare('SELECT local_port FROM ssh_tunnels')
+      .all() as Array<{ local_port: number }>;
+    const used = new Set(rows.map((r) => Number(r.local_port)));
+    for (let port = 10810; port <= 11999; port++) {
+      if (!used.has(port)) return port;
+    }
+    throw new Error('No free local SOCKS5 ports available in 10810-11999');
+  }
+
+  public listSshTunnelRecords(): SshTunnelRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ssh_tunnels ORDER BY created_at ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapSshTunnelRow(r));
+  }
+
+  public getSshTunnelRecord(id: string): SshTunnelRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM ssh_tunnels WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapSshTunnelRow(row) : null;
+  }
+
+  public createSshTunnel(input: {
+    id?: string;
+    name: string;
+    host: string;
+    port?: number;
+    username: string;
+    authMethod?: SshAuthMethod;
+    privateKey?: string;
+    password?: string;
+    localPort?: number;
+    proxyJump?: string | null;
+    region?: string | null;
+    autoConnect?: boolean;
+    egressProfileId?: string | null;
+  }): SshTunnelRecord {
+    const id = input.id || generateId('ssh');
+    const now = new Date().toISOString();
+    const localPort =
+      input.localPort && input.localPort >= 1024 ? input.localPort : this.nextAvailableSshLocalPort();
+    this.db
+      .prepare(
+        `INSERT INTO ssh_tunnels
+        (id, name, host, port, username, auth_method, private_key, password, local_port,
+         proxy_jump, region, auto_connect, egress_profile_id, status, last_error, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.name,
+        input.host,
+        input.port ?? 22,
+        input.username,
+        input.authMethod ?? 'key',
+        input.privateKey ?? '',
+        input.password ?? '',
+        localPort,
+        input.proxyJump ?? null,
+        input.region ?? null,
+        input.autoConnect === false ? 0 : 1,
+        input.egressProfileId ?? null,
+        'disconnected',
+        null,
+        now,
+        now
+      );
+    return this.getSshTunnelRecord(id)!;
+  }
+
+  public updateSshTunnel(
+    id: string,
+    patch: Partial<{
+      name: string;
+      host: string;
+      port: number;
+      username: string;
+      authMethod: SshAuthMethod;
+      privateKey: string;
+      password: string;
+      localPort: number;
+      proxyJump: string | null;
+      region: string | null;
+      autoConnect: boolean;
+      egressProfileId: string | null;
+    }>
+  ): SshTunnelRecord | null {
+    const existing = this.getSshTunnelRecord(id);
+    if (!existing) return null;
+    const next = {
+      ...existing,
+      ...patch,
+      privateKey: patch.privateKey !== undefined ? patch.privateKey : existing.privateKey,
+      password: patch.password !== undefined ? patch.password : existing.password,
+      updatedAt: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `UPDATE ssh_tunnels SET
+          name = ?, host = ?, port = ?, username = ?, auth_method = ?,
+          private_key = ?, password = ?, local_port = ?, proxy_jump = ?,
+          region = ?, auto_connect = ?, egress_profile_id = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        next.name,
+        next.host,
+        next.port,
+        next.username,
+        next.authMethod,
+        next.privateKey,
+        next.password,
+        next.localPort,
+        next.proxyJump,
+        next.region,
+        next.autoConnect ? 1 : 0,
+        next.egressProfileId,
+        next.updatedAt,
+        id
+      );
+    return this.getSshTunnelRecord(id);
+  }
+
+  public updateSshTunnelStatus(
+    id: string,
+    status: SshTunnelStatus,
+    lastError: string | null
+  ): void {
+    this.db
+      .prepare('UPDATE ssh_tunnels SET status = ?, last_error = ?, updated_at = ? WHERE id = ?')
+      .run(status, lastError, new Date().toISOString(), id);
+  }
+
+  public deleteSshTunnel(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM ssh_tunnels WHERE id = ?').run(id);
     return Number(res.changes) > 0;
   }
 

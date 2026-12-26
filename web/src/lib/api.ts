@@ -18,6 +18,8 @@ import type {
   RateLimitConfig,
   RequestLogEntry,
   RoutingStrategy,
+  SshAuthMethod,
+  SshTunnelProfile,
   SubscriptionFamily,
   SubscriptionGroup,
   VirtualApi,
@@ -87,6 +89,22 @@ export interface VpnExport {
   routingTable: number;
   wgQuickConfig: string | null;
   gluetunComposeYaml: string;
+}
+
+export interface SshTunnelInput {
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: SshAuthMethod;
+  privateKey?: string;
+  password?: string;
+  localPort: number;
+  proxyJump: string | null;
+  region: string | null;
+  autoConnect: boolean;
+  autoCreateEgress: boolean;
+  connectNow?: boolean;
 }
 
 export interface ProviderInput {
@@ -311,6 +329,18 @@ export const api = {
   exportVpn: (id: string) => request<VpnExport>('GET', `/api/vpn-profiles/${seg(id)}/export`),
   deleteVpnProfile: (id: string) =>
     request<{ deleted: boolean }>('DELETE', `/api/vpn-profiles/${seg(id)}`),
+
+  sshTunnels: () => request<SshTunnelProfile[]>('GET', '/api/ssh-tunnels'),
+  createSshTunnel: (input: SshTunnelInput) =>
+    request<SshTunnelProfile>('POST', '/api/ssh-tunnels', input),
+  updateSshTunnel: (id: string, patch: Partial<SshTunnelInput>) =>
+    request<SshTunnelProfile>('PUT', `/api/ssh-tunnels/${seg(id)}`, patch),
+  connectSshTunnel: (id: string) =>
+    request<SshTunnelProfile>('POST', `/api/ssh-tunnels/${seg(id)}/connect`),
+  disconnectSshTunnel: (id: string) =>
+    request<SshTunnelProfile>('POST', `/api/ssh-tunnels/${seg(id)}/disconnect`),
+  deleteSshTunnel: (id: string) =>
+    request<{ deleted: boolean }>('DELETE', `/api/ssh-tunnels/${seg(id)}`),
 
   providers: () => request<Provider[]>('GET', '/api/providers'),
   createProvider: (input: ProviderInput) => request<Provider>('POST', '/api/providers', input),

@@ -14,6 +14,7 @@ import { toast } from 'sonner';
 import { EGRESS_KINDS, EgressDialog } from '@/components/egress-dialog';
 import { useRouterData } from '@/components/router-data';
 import { ConfirmButton, LoadState, PageHeader } from '@/components/shared';
+import { SshTunnelsSection } from '@/components/ssh-tunnels-section';
 import { VpnSection } from '@/components/vpn-section';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -124,6 +125,8 @@ export default function EgressPage() {
           ))}
         </div>
       )}
+
+      <SshTunnelsSection />
 
       <VpnSection onChanged={() => void interfaces.refresh()} />
 

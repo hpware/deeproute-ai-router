@@ -399,6 +399,36 @@ export interface VpnProfile {
   updatedAt: string;
 }
 
+export type SshAuthMethod = 'key' | 'password';
+export type SshTunnelStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+
+export interface SshTunnelProfile {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: SshAuthMethod;
+  hasPrivateKey: boolean;
+  hasPassword: boolean;
+  /** Local loopback port for the managed SOCKS5 listener (socks5h://127.0.0.1:<localPort>) */
+  localPort: number;
+  /** Computed SOCKS5 URL (socks5h://127.0.0.1:<localPort>) */
+  socksUrl: string;
+  proxyJump: string | null;
+  region: string | null;
+  autoConnect: boolean;
+  egressProfileId: string | null;
+  status: SshTunnelStatus;
+  pid: number | null;
+  lastError: string | null;
+  connectedAt: string | null;
+  reconnectCount: number;
+  commandPreview: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ProviderPresetDefinition {
   preset: ProviderPreset;
   name: string;

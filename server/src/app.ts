@@ -9,6 +9,7 @@ import { EgressManager } from './engine/egress.js';
 import { SafetyLimiter } from './engine/limiter.js';
 import { ProxyExecutor } from './engine/proxy.js';
 import { RoutingEngine } from './engine/router.js';
+import { SshTunnelManager } from './engine/ssh-tunnel.js';
 import { VpnManager } from './engine/vpn.js';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerOpenAIRoutes } from './routes/openai.js';
@@ -22,6 +23,7 @@ export interface RouterAppContext {
   limiter: SafetyLimiter;
   egress: EgressManager;
   vpn: VpnManager;
+  sshTunnels: SshTunnelManager;
   router: RoutingEngine;
   telemetry: TelemetryService;
   proxy: ProxyExecutor;
@@ -88,10 +90,12 @@ export async function createRouterApp(options?: {
   const limiter = new SafetyLimiter();
   const egress = new EgressManager();
   const vpn = new VpnManager(store);
+  const sshTunnels = new SshTunnelManager(store);
   const router = new RoutingEngine(store, limiter);
   const telemetry = new TelemetryService(store, limiter, options?.telemetryFlushMs ?? 1000);
   const proxy = new ProxyExecutor(store, limiter, egress, router, telemetry);
   const logger = options?.logger ?? false;
+  sshTunnels.startAutoConnect();
 
   const endpointMeta = {
     splitMode: Boolean(options?.splitServers),
@@ -121,7 +125,15 @@ export async function createRouterApp(options?: {
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       exposedHeaders: EXPOSED_PROXY_HEADERS,
     });
-    registerAdminRoutes(adminApp, { store, limiter, egress, vpn, telemetry, endpointMeta });
+    registerAdminRoutes(adminApp, {
+      store,
+      limiter,
+      egress,
+      vpn,
+      sshTunnels,
+      telemetry,
+      endpointMeta,
+    });
     registerOpenAIRoutes(adminApp, { store, proxy });
     await attachDashboardStatic(adminApp, options?.webDistPath);
 
@@ -132,12 +144,14 @@ export async function createRouterApp(options?: {
       limiter,
       egress,
       vpn,
+      sshTunnels,
       router,
       telemetry,
       proxy,
       close: async () => {
         router.stop();
         telemetry.stop();
+        await sshTunnels.stopAll();
         egress.destroyAll();
         await Promise.all([publicApp.close(), adminApp.close()]);
         store.close();
@@ -153,7 +167,15 @@ export async function createRouterApp(options?: {
     exposedHeaders: EXPOSED_PROXY_HEADERS,
   });
   app.get('/health', async () => ({ status: 'ok' }));
-  registerAdminRoutes(app, { store, limiter, egress, vpn, telemetry, endpointMeta });
+  registerAdminRoutes(app, {
+    store,
+    limiter,
+    egress,
+    vpn,
+    sshTunnels,
+    telemetry,
+    endpointMeta,
+  });
   registerOpenAIRoutes(app, { store, proxy });
   await attachDashboardStatic(app, options?.webDistPath);
 
@@ -164,12 +186,14 @@ export async function createRouterApp(options?: {
     limiter,
     egress,
     vpn,
+    sshTunnels,
     router,
     telemetry,
     proxy,
     close: async () => {
       router.stop();
       telemetry.stop();
+      await sshTunnels.stopAll();
       egress.destroyAll();
       await app.close();
       store.close();

@@ -37,7 +37,7 @@ ENV PATH="$PNPM_HOME:$PATH"
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
-     ca-certificates curl iproute2 iptables wireguard-tools openvpn \
+     ca-certificates curl iproute2 iptables wireguard-tools openvpn openssh-client sshpass \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable && corepack prepare pnpm@10.28.2 --activate
 

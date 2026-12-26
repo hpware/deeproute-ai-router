@@ -1,0 +1,432 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import type { SshTunnelProfile, SshTunnelStatus } from '@deeproute/shared';
+import type { RouterDatabase, SshTunnelRecord } from '../db/database.js';
+
+interface ActiveTunnel {
+  child: ChildProcess | null;
+  status: SshTunnelStatus;
+  pid: number | null;
+  lastError: string | null;
+  connectedAt: string | null;
+  reconnectCount: number;
+  manuallyStopped: boolean;
+  reconnectTimer: NodeJS.Timeout | null;
+  keyPath: string | null;
+}
+
+const SAFE_SSH_HOST_REGEX = /^[a-zA-Z0-9._:\[\]-]+$/;
+const SAFE_SSH_USER_REGEX = /^[a-zA-Z0-9._@-]+$/;
+const SAFE_PROXY_JUMP_REGEX = /^[a-zA-Z0-9._:@,\[\]-]+$/;
+
+export function validateSshTarget(input: {
+  host: string;
+  username: string;
+  proxyJump?: string | null;
+}): string | null {
+  const host = input.host.trim();
+  const user = input.username.trim();
+  if (!host || host.startsWith('-') || !SAFE_SSH_HOST_REGEX.test(host)) {
+    return 'Invalid SSH host (must be a hostname or IP and cannot start with "-").';
+  }
+  if (!user || user.startsWith('-') || !SAFE_SSH_USER_REGEX.test(user)) {
+    return 'Invalid SSH username.';
+  }
+  if (input.proxyJump && input.proxyJump.trim()) {
+    const pj = input.proxyJump.trim();
+    if (pj.startsWith('-') || !SAFE_PROXY_JUMP_REGEX.test(pj)) {
+      return 'Invalid ProxyJump value.';
+    }
+  }
+  return null;
+}
+
+export function buildSshCommandPreview(rec: {
+  host: string;
+  port: number;
+  username: string;
+  localPort: number;
+  proxyJump?: string | null;
+  authMethod: 'key' | 'password';
+}): string {
+  const parts = [
+    'ssh',
+    '-N',
+    '-D',
+    `127.0.0.1:${rec.localPort}`,
+    ...(rec.port !== 22 ? ['-p', String(rec.port)] : []),
+    ...(rec.proxyJump ? ['-J', rec.proxyJump] : []),
+    ...(rec.authMethod === 'key' ? ['-i', '~/.ssh/id_ed25519'] : []),
+    '-o',
+    'ServerAliveInterval=30',
+    '-o',
+    'ExitOnForwardFailure=yes',
+    `${rec.username}@${rec.host}`,
+  ];
+  return parts.join(' ');
+}
+
+function waitTcpReady(port: number, timeoutMs: number, isAborted: () => boolean): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const probe = () => {
+      if (isAborted()) {
+        resolve(false);
+        return;
+      }
+      const sock = net.connect({ host: '127.0.0.1', port });
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        sock.destroy();
+        if (ok) {
+          resolve(true);
+        } else if (Date.now() >= deadline || isAborted()) {
+          resolve(false);
+        } else {
+          setTimeout(probe, 200);
+        }
+      };
+      sock.setTimeout(500);
+      sock.once('connect', () => finish(true));
+      sock.once('error', () => finish(false));
+      sock.once('timeout', () => finish(false));
+    };
+    probe();
+  });
+}
+
+export class SshTunnelManager {
+  private readonly tunnels = new Map<string, ActiveTunnel>();
+  private readonly keyDir: string;
+  private readonly knownHostsPath: string;
+  private stopping = false;
+
+  constructor(private readonly store: RouterDatabase) {
+    const baseDir =
+      store.dbPath === ':memory:'
+        ? path.join(os.tmpdir(), 'deeproute-ssh-test')
+        : path.join(path.dirname(store.dbPath), 'ssh-keys');
+    this.keyDir = baseDir;
+    this.knownHostsPath = path.join(baseDir, 'known_hosts');
+  }
+
+  private ensureKeyDir(): void {
+    fs.mkdirSync(this.keyDir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(this.keyDir, 0o700);
+    } catch {
+      // Ignore on filesystems that don't support chmod
+    }
+  }
+
+  private writePrivateKeyFile(id: string, keyContent: string): string {
+    this.ensureKeyDir();
+    const keyPath = path.join(this.keyDir, `${id}.key`);
+    const normalized = keyContent.replace(/\r\n/g, '\n').trimEnd() + '\n';
+    fs.writeFileSync(keyPath, normalized, { mode: 0o600 });
+    try {
+      fs.chmodSync(keyPath, 0o600);
+    } catch {
+      // Ignore
+    }
+    return keyPath;
+  }
+
+  private removePrivateKeyFile(id: string): void {
+    const keyPath = path.join(this.keyDir, `${id}.key`);
+    try {
+      if (fs.existsSync(keyPath)) fs.unlinkSync(keyPath);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  public toPublicProfile(rec: SshTunnelRecord): SshTunnelProfile {
+    const active = this.tunnels.get(rec.id);
+    return {
+      id: rec.id,
+      name: rec.name,
+      host: rec.host,
+      port: rec.port,
+      username: rec.username,
+      authMethod: rec.authMethod,
+      hasPrivateKey: rec.hasPrivateKey,
+      hasPassword: rec.hasPassword,
+      localPort: rec.localPort,
+      socksUrl: rec.socksUrl,
+      proxyJump: rec.proxyJump,
+      region: rec.region,
+      autoConnect: rec.autoConnect,
+      egressProfileId: rec.egressProfileId,
+      status: active?.status ?? (rec.status === 'connected' ? 'disconnected' : rec.status),
+      pid: active?.pid ?? null,
+      lastError: active ? active.lastError : rec.lastError,
+      connectedAt: active?.connectedAt ?? null,
+      reconnectCount: active?.reconnectCount ?? 0,
+      commandPreview: buildSshCommandPreview(rec),
+      createdAt: rec.createdAt,
+      updatedAt: rec.updatedAt,
+    };
+  }
+
+  public listTunnels(): SshTunnelProfile[] {
+    return this.store.listSshTunnelRecords().map((r) => this.toPublicProfile(r));
+  }
+
+  public getTunnel(id: string): SshTunnelProfile | null {
+    const rec = this.store.getSshTunnelRecord(id);
+    return rec ? this.toPublicProfile(rec) : null;
+  }
+
+  public startAutoConnect(): void {
+    const records = this.store.listSshTunnelRecords();
+    for (const rec of records) {
+      if (rec.autoConnect) {
+        void this.connect(rec.id).catch(() => {
+          // Recorded in tunnel lastError
+        });
+      }
+    }
+  }
+
+  public async connect(id: string): Promise<SshTunnelProfile> {
+    const rec = this.store.getSshTunnelRecord(id);
+    if (!rec) throw new Error('SSH tunnel not found');
+
+    const validationErr = validateSshTarget(rec);
+    if (validationErr) {
+      this.store.updateSshTunnelStatus(id, 'error', validationErr);
+      throw new Error(validationErr);
+    }
+
+    // Stop any previous process for this tunnel cleanly first
+    await this.disconnect(id, false);
+
+    const state: ActiveTunnel = {
+      child: null,
+      status: 'connecting',
+      pid: null,
+      lastError: null,
+      connectedAt: null,
+      reconnectCount: this.tunnels.get(id)?.reconnectCount ?? 0,
+      manuallyStopped: false,
+      reconnectTimer: null,
+      keyPath: null,
+    };
+    this.tunnels.set(id, state);
+    this.store.updateSshTunnelStatus(id, 'connecting', null);
+
+    this.ensureKeyDir();
+
+    const sshArgs: string[] = [
+      '-N',
+      '-T',
+      '-D',
+      `127.0.0.1:${rec.localPort}`,
+      '-p',
+      String(rec.port),
+      '-o',
+      'ExitOnForwardFailure=yes',
+      '-o',
+      'ServerAliveInterval=30',
+      '-o',
+      'ServerAliveCountMax=3',
+      '-o',
+      'ConnectTimeout=12',
+      '-o',
+      'StrictHostKeyChecking=accept-new',
+      '-o',
+      `UserKnownHostsFile=${this.knownHostsPath}`,
+    ];
+
+    if (rec.proxyJump) {
+      sshArgs.push('-J', rec.proxyJump);
+    }
+
+    let command = 'ssh';
+    let finalArgs = sshArgs;
+    const env: NodeJS.ProcessEnv = { ...process.env };
+
+    if (rec.authMethod === 'key') {
+      sshArgs.push('-o', 'BatchMode=yes');
+      if (rec.privateKey.trim()) {
+        const keyPath = this.writePrivateKeyFile(rec.id, rec.privateKey);
+        state.keyPath = keyPath;
+        sshArgs.push('-i', keyPath, '-o', 'IdentitiesOnly=yes');
+      }
+    } else if (rec.authMethod === 'password') {
+      if (!rec.password) {
+        const msg = 'SSH password auth selected, but no password is saved.';
+        state.status = 'error';
+        state.lastError = msg;
+        this.store.updateSshTunnelStatus(id, 'error', msg);
+        return this.toPublicProfile(this.store.getSshTunnelRecord(id)!);
+      }
+      sshArgs.push('-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive');
+      command = 'sshpass';
+      finalArgs = ['-e', 'ssh', ...sshArgs];
+      env.SSHPASS = rec.password;
+    }
+
+    finalArgs.push(`${rec.username}@${rec.host}`);
+
+    let stderrBuf = '';
+    let exitedEarly = false;
+
+    const child = spawn(command, finalArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    });
+    state.child = child;
+    state.pid = child.pid ?? null;
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrBuf.length < 2048) {
+        stderrBuf += chunk.toString('utf8');
+      }
+    });
+
+    child.once('error', (err) => {
+      exitedEarly = true;
+      const hint =
+        (err as NodeJS.ErrnoException).code === 'ENOENT'
+          ? `Binary "${command}" is not installed on this host (install openssh-client${command === 'sshpass' ? ' and sshpass' : ''}).`
+          : err.message;
+      state.status = 'error';
+      state.pid = null;
+      state.child = null;
+      state.lastError = hint;
+      this.store.updateSshTunnelStatus(id, 'error', hint);
+    });
+
+    child.once('exit', (code, signal) => {
+      exitedEarly = true;
+      state.child = null;
+      state.pid = null;
+      if (state.manuallyStopped || this.stopping) {
+        state.status = 'disconnected';
+        state.lastError = null;
+        this.store.updateSshTunnelStatus(id, 'disconnected', null);
+        return;
+      }
+
+      const cleanedErr =
+        stderrBuf.trim().split('\n').slice(-2).join(' | ').slice(0, 350) ||
+        `SSH exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
+      state.status = 'error';
+      state.lastError = cleanedErr;
+      this.store.updateSshTunnelStatus(id, 'error', cleanedErr);
+
+      // Schedule bounded exponential backoff reconnect if autoConnect is enabled and tunnel still exists
+      const latest = this.store.getSshTunnelRecord(id);
+      if (latest?.autoConnect && !this.stopping && !state.manuallyStopped) {
+        const delays = [2000, 5000, 15_000, 30_000];
+        const delayMs = delays[Math.min(state.reconnectCount, delays.length - 1)]!;
+        state.reconnectCount += 1;
+        state.reconnectTimer = setTimeout(() => {
+          state.reconnectTimer = null;
+          if (!state.manuallyStopped && !this.stopping && this.store.getSshTunnelRecord(id)) {
+            void this.connect(id).catch(() => {});
+          }
+        }, delayMs);
+        state.reconnectTimer.unref?.();
+      }
+    });
+
+    const ready = await waitTcpReady(
+      rec.localPort,
+      12_000,
+      () => exitedEarly || state.manuallyStopped || this.stopping
+    );
+
+    if (ready && !exitedEarly && state.child) {
+      state.status = 'connected';
+      state.connectedAt = new Date().toISOString();
+      state.lastError = null;
+      state.reconnectCount = 0;
+      this.store.updateSshTunnelStatus(id, 'connected', null);
+    } else if (!exitedEarly && !state.manuallyStopped) {
+      // Timed out waiting for local SOCKS5 port -> kill hung ssh
+      const errMsg =
+        stderrBuf.trim().slice(0, 350) ||
+        `Timed out waiting for local SOCKS5 port 127.0.0.1:${rec.localPort}`;
+      state.manuallyStopped = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore
+      }
+      state.status = 'error';
+      state.lastError = errMsg;
+      state.pid = null;
+      state.child = null;
+      this.store.updateSshTunnelStatus(id, 'error', errMsg);
+    }
+
+    return this.toPublicProfile(this.store.getSshTunnelRecord(id)!);
+  }
+
+  public async disconnect(id: string, removeKey = false): Promise<SshTunnelProfile | null> {
+    const active = this.tunnels.get(id);
+    if (active) {
+      active.manuallyStopped = true;
+      if (active.reconnectTimer) {
+        clearTimeout(active.reconnectTimer);
+        active.reconnectTimer = null;
+      }
+      if (active.child) {
+        const proc = active.child;
+        active.child = null;
+        active.pid = null;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          proc.once('exit', done);
+          try {
+            proc.kill('SIGTERM');
+          } catch {
+            done();
+          }
+          const force = setTimeout(() => {
+            try {
+              proc.kill('SIGKILL');
+            } catch {
+              // Ignore
+            }
+            done();
+          }, 1500);
+          force.unref?.();
+        });
+      }
+      active.status = 'disconnected';
+      active.connectedAt = null;
+      active.lastError = null;
+    }
+
+    if (removeKey) {
+      this.removePrivateKeyFile(id);
+      this.tunnels.delete(id);
+    }
+
+    const rec = this.store.getSshTunnelRecord(id);
+    if (!rec) return null;
+    this.store.updateSshTunnelStatus(id, 'disconnected', null);
+    return this.toPublicProfile(this.store.getSshTunnelRecord(id)!);
+  }
+
+  public async stopAll(): Promise<void> {
+    this.stopping = true;
+    const ids = Array.from(this.tunnels.keys());
+    await Promise.all(ids.map((id) => this.disconnect(id, false)));
+    this.tunnels.clear();
+  }
+}

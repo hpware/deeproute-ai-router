@@ -13,6 +13,10 @@ import {
   probeModelsAtUrl,
 } from '../engine/local.js';
 import {
+  validateSshTarget,
+  type SshTunnelManager,
+} from '../engine/ssh-tunnel.js';
+import {
   buildPolicyRoutedWgQuickConfig,
   generateGluetunServiceYaml,
   parseVpnConfig,
@@ -247,6 +251,25 @@ const vpnProfileCreateSchema = z.object({
   autoCreateEgress: z.boolean().optional(),
 });
 
+const sshTunnelCreateSchema = z.object({
+  name: z.string().min(1).max(120),
+  host: z.string().min(1).max(255),
+  port: z.number().int().min(1).max(65_535).optional(),
+  username: z.string().min(1).max(120),
+  authMethod: z.enum(['key', 'password']).optional(),
+  privateKey: z.string().max(65_536).optional(),
+  password: z.string().max(2048).optional(),
+  /** 0 = auto-assign a free local loopback port in 10810-11999 */
+  localPort: z.number().int().min(0).max(65_535).optional(),
+  proxyJump: z.string().max(255).nullable().optional(),
+  region: z.string().max(80).nullable().optional(),
+  autoConnect: z.boolean().optional(),
+  autoCreateEgress: z.boolean().optional(),
+  connectNow: z.boolean().optional(),
+});
+
+const sshTunnelUpdateSchema = sshTunnelCreateSchema.partial();
+
 const safetyConfigPatchSchema = z.object({
   globalKillSwitch: z.boolean().optional(),
   globalRpm: z.number().int().min(0).optional(),
@@ -299,6 +322,7 @@ export function registerAdminRoutes(
     limiter: SafetyLimiter;
     egress: EgressManager;
     vpn: VpnManager;
+    sshTunnels: SshTunnelManager;
     telemetry: TelemetryService;
     endpointMeta?: {
       splitMode: boolean;
@@ -308,7 +332,7 @@ export function registerAdminRoutes(
     };
   }
 ): void {
-  const { store, limiter, egress, vpn, telemetry, endpointMeta } = deps;
+  const { store, limiter, egress, vpn, sshTunnels, telemetry, endpointMeta } = deps;
 
   // Optional Admin API token protection when DEEPROUTE_ADMIN_TOKEN is set
   app.addHook('onRequest', async (req, reply) => {
@@ -622,6 +646,160 @@ export function registerAdminRoutes(
     await vpn.disconnectProfile(id).catch(() => {});
     const ok = store.deleteVpnProfile(id);
     if (!ok) return reply.status(404).send({ error: 'VPN profile not found' });
+    return { deleted: true };
+  });
+
+  // -------------------- SSH Dynamic SOCKS5 Tunnels --------------------
+
+  app.get('/api/ssh-tunnels', async () => sshTunnels.listTunnels());
+
+  app.post('/api/ssh-tunnels', async (req, reply) => {
+    const parsed = sshTunnelCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    const targetErr = validateSshTarget({
+      host: parsed.data.host,
+      username: parsed.data.username,
+      proxyJump: parsed.data.proxyJump,
+    });
+    if (targetErr) {
+      return reply.status(400).send({ error: targetErr });
+    }
+    const localPort =
+      parsed.data.localPort && parsed.data.localPort >= 1024
+        ? parsed.data.localPort
+        : store.nextAvailableSshLocalPort();
+
+    let egressProfileId: string | null = null;
+    if (parsed.data.autoCreateEgress !== false) {
+      const eg = store.createEgressProfile({
+        name: `SSH SOCKS5: ${parsed.data.name.trim()}`,
+        kind: 'socks5-proxy',
+        proxyUrl: `socks5h://127.0.0.1:${localPort}`,
+        region: parsed.data.region?.trim() || null,
+        notes: `Managed SSH -D tunnel via ${parsed.data.username.trim()}@${parsed.data.host.trim()}:${parsed.data.port ?? 22}`,
+        enabled: true,
+      });
+      egressProfileId = eg.id;
+    }
+
+    try {
+      const created = store.createSshTunnel({
+        name: parsed.data.name.trim(),
+        host: parsed.data.host.trim(),
+        port: parsed.data.port ?? 22,
+        username: parsed.data.username.trim(),
+        authMethod: parsed.data.authMethod ?? 'key',
+        privateKey: parsed.data.privateKey ?? '',
+        password: parsed.data.password ?? '',
+        localPort,
+        proxyJump: parsed.data.proxyJump?.trim() || null,
+        region: parsed.data.region?.trim() || null,
+        autoConnect: parsed.data.autoConnect ?? true,
+        egressProfileId,
+      });
+      if (parsed.data.connectNow) {
+        const connected = await sshTunnels.connect(created.id);
+        return reply.status(201).send(connected);
+      }
+      return reply.status(201).send(sshTunnels.toPublicProfile(created));
+    } catch (err) {
+      if (egressProfileId) store.deleteEgressProfile(egressProfileId);
+      return reply.status(409).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put('/api/ssh-tunnels/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = sshTunnelUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    const existing = store.getSshTunnelRecord(id);
+    if (!existing) return reply.status(404).send({ error: 'SSH tunnel not found' });
+
+    const nextHost = parsed.data.host?.trim() ?? existing.host;
+    const nextUser = parsed.data.username?.trim() ?? existing.username;
+    const nextProxyJump =
+      parsed.data.proxyJump !== undefined ? parsed.data.proxyJump?.trim() || null : existing.proxyJump;
+    const targetErr = validateSshTarget({ host: nextHost, username: nextUser, proxyJump: nextProxyJump });
+    if (targetErr) {
+      return reply.status(400).send({ error: targetErr });
+    }
+
+    const wasConnected = sshTunnels.getTunnel(id)?.status === 'connected';
+    const nextLocalPort =
+      parsed.data.localPort && parsed.data.localPort >= 1024
+        ? parsed.data.localPort
+        : existing.localPort;
+
+    const patch: Parameters<RouterDatabase['updateSshTunnel']>[1] = {
+      ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
+      host: nextHost,
+      ...(parsed.data.port !== undefined ? { port: parsed.data.port } : {}),
+      username: nextUser,
+      ...(parsed.data.authMethod !== undefined ? { authMethod: parsed.data.authMethod } : {}),
+      ...(parsed.data.privateKey && parsed.data.privateKey.trim().length > 0
+        ? { privateKey: parsed.data.privateKey }
+        : {}),
+      ...(parsed.data.password && parsed.data.password.length > 0
+        ? { password: parsed.data.password }
+        : {}),
+      localPort: nextLocalPort,
+      proxyJump: nextProxyJump,
+      ...(parsed.data.region !== undefined ? { region: parsed.data.region?.trim() || null } : {}),
+      ...(parsed.data.autoConnect !== undefined ? { autoConnect: parsed.data.autoConnect } : {}),
+    };
+
+    try {
+      const updated = store.updateSshTunnel(id, patch);
+      if (!updated) return reply.status(404).send({ error: 'SSH tunnel not found' });
+
+      if (updated.egressProfileId && nextLocalPort !== existing.localPort) {
+        store.updateEgressProfile(updated.egressProfileId, {
+          proxyUrl: `socks5h://127.0.0.1:${nextLocalPort}`,
+        });
+        egress.invalidate(updated.egressProfileId);
+      }
+      if (wasConnected) {
+        return await sshTunnels.connect(id);
+      }
+      return sshTunnels.toPublicProfile(updated);
+    } catch (err) {
+      return reply.status(409).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/ssh-tunnels/:id/connect', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    try {
+      const profile = await sshTunnels.connect(id);
+      if (profile.status === 'connected' && profile.egressProfileId) {
+        const eg = store.getEgressProfile(profile.egressProfileId);
+        if (eg) {
+          egress.invalidate(eg.id);
+          await egress.probeProfile(store, eg).catch(() => {});
+        }
+      }
+      return profile;
+    } catch (err) {
+      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/ssh-tunnels/:id/disconnect', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const profile = await sshTunnels.disconnect(id, false);
+    if (!profile) return reply.status(404).send({ error: 'SSH tunnel not found' });
+    return profile;
+  });
+
+  app.delete('/api/ssh-tunnels/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    await sshTunnels.disconnect(id, true).catch(() => {});
+    const ok = store.deleteSshTunnel(id);
+    if (!ok) return reply.status(404).send({ error: 'SSH tunnel not found' });
     return { deleted: true };
   });
 

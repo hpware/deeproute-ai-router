@@ -1858,4 +1858,77 @@ describe('DeepRoute AI Router End-to-End', () => {
     assert.equal(runtimeA.circuitState, 'closed');
     assert.equal(runtimeA.consecutiveFailures, 0);
   });
+
+  it('manages SSH SOCKS5 tunnel profiles with auto-linked socks5h egress, secret redaction, and target validation', async () => {
+    // Reject option-injection attempts on host / username / proxyJump
+    const badHostRes = await fetch(`${routerUrl}/api/ssh-tunnels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Bad Host',
+        host: '-oProxyCommand=id',
+        username: 'root',
+      }),
+    });
+    assert.equal(badHostRes.status, 400);
+
+    // Create an SSH SOCKS5 tunnel with private key (auto local port + auto socks5h egress)
+    const createRes = await fetch(`${routerUrl}/api/ssh-tunnels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Tokyo VPS Exit',
+        host: '203.0.113.42',
+        port: 2222,
+        username: 'relay',
+        authMethod: 'key',
+        privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_KEY_BODY\n-----END OPENSSH PRIVATE KEY-----',
+        region: 'jp-tyo',
+        autoConnect: false,
+        autoCreateEgress: true,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as {
+      id: string;
+      localPort: number;
+      socksUrl: string;
+      egressProfileId: string | null;
+      hasPrivateKey: boolean;
+      hasPassword: boolean;
+      commandPreview: string;
+      privateKey?: string;
+      password?: string;
+    };
+    assert.ok(created.localPort >= 10810);
+    assert.equal(created.socksUrl, `socks5h://127.0.0.1:${created.localPort}`);
+    assert.ok(created.egressProfileId);
+    assert.equal(created.hasPrivateKey, true);
+    assert.equal(created.hasPassword, false);
+    assert.equal(created.privateKey, undefined);
+    assert.ok(created.commandPreview.includes(`-D 127.0.0.1:${created.localPort}`));
+    assert.ok(created.commandPreview.includes('relay@203.0.113.42'));
+
+    // Linked egress profile must be a socks5-proxy pointing at socks5h://127.0.0.1:<localPort>
+    const linkedEgress = ctx.store.getEgressProfile(created.egressProfileId!);
+    assert.ok(linkedEgress);
+    assert.equal(linkedEgress.kind, 'socks5-proxy');
+    assert.equal(linkedEgress.proxyUrl, created.socksUrl);
+
+    // Updating localPort keeps linked egress proxyUrl in sync and preserves privateKey
+    const updateRes = await fetch(`${routerUrl}/api/ssh-tunnels/${created.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ localPort: 10955 }),
+    });
+    assert.equal(updateRes.status, 200);
+    const updated = (await updateRes.json()) as { localPort: number; hasPrivateKey: boolean };
+    assert.equal(updated.localPort, 10955);
+    assert.equal(updated.hasPrivateKey, true);
+    assert.equal(ctx.store.getEgressProfile(created.egressProfileId!)?.proxyUrl, 'socks5h://127.0.0.1:10955');
+
+    // Delete cleanly
+    const delRes = await fetch(`${routerUrl}/api/ssh-tunnels/${created.id}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+  });
 });
