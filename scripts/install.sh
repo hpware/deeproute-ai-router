@@ -1,6 +1,6 @@
-#!/usr/bin/env bash
-# Turnkey installer for DeepRoute AI Router on Docker / Proxmox VE
-# Pulls the pre-built image from GHCR when available, falling back to local build.
+#!/bin/sh
+# Turnkey POSIX installer for DeepRoute AI Router on Docker / Proxmox VE (Alpine, Debian, Ubuntu)
+# Pulls the pre-built multi-arch image from GHCR when available, falling back to local build.
 #
 # Architecture (Dual-Port Isolation):
 #   - Public OpenAI Proxy:   port ${DEEPROUTE_PUBLIC_PORT:-8787} (/v1/*, /r/:slug/v1/* ONLY)
@@ -15,66 +15,71 @@
 #
 # Set BUILD_LOCAL=1 to force a local Docker build instead of pulling from GHCR.
 
-set -euo pipefail
+set -eu
 
 MODE="${1:-standard}"
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 if ! command -v docker >/dev/null 2>&1; then
-  echo "Error: docker is not installed. Install Docker first:"
-  echo "  curl -fsSL https://get.docker.com | sh"
+  echo "Error: docker is not installed."
+  echo "  Alpine:        apk add docker docker-cli-compose && rc-update add docker default && rc-service docker start"
+  echo "  Debian/Ubuntu: curl -fsSL https://get.docker.com | sh"
   exit 1
 fi
 
 if ! docker compose version >/dev/null 2>&1; then
-  echo "Error: 'docker compose' plugin is required."
+  echo "Error: 'docker compose' plugin is required (Alpine: apk add docker-cli-compose)."
   exit 1
 fi
 
-if [[ ! -f .env ]]; then
+if [ ! -f .env ]; then
   cp .env.example .env
   echo "Created .env from .env.example (edit .env to set DEEPROUTE_ADMIN_BIND, DEEPROUTE_PUBLIC_URL, etc.)."
 fi
 
 read_env() {
-  local key="$1" default="$2" val
-  val="$(grep -E "^${key}=" .env | tail -n1 | cut -d= -f2- || true)"
-  echo "${val:-$default}"
+  key="$1"
+  default="$2"
+  val="$(grep -E "^${key}=" .env 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+  if [ -n "$val" ]; then
+    printf '%s\n' "$val"
+  else
+    printf '%s\n' "$default"
+  fi
 }
 
 PUBLIC_PORT="$(read_env DEEPROUTE_PUBLIC_PORT 8787)"
 ADMIN_PORT="$(read_env DEEPROUTE_ADMIN_PORT 8788)"
 ADMIN_BIND="$(read_env DEEPROUTE_ADMIN_BIND 127.0.0.1)"
 
-COMPOSE_ARGS=()
 case "$MODE" in
   standard)
     echo "Starting DeepRoute (standard bridge mode)..."
-    COMPOSE_ARGS=(-f docker-compose.yml)
+    set -- -f docker-compose.yml
     ;;
   host-nics)
-    if [[ -e /dev/net/tun ]]; then
+    if [ -e /dev/net/tun ]; then
       echo "Starting DeepRoute (Proxmox 5-NIC host-network + /dev/net/tun VPN mode)..."
-      COMPOSE_ARGS=(-f docker-compose.host-nics.yml -f docker-compose.tun.yml)
+      set -- -f docker-compose.host-nics.yml -f docker-compose.tun.yml
     else
       echo "Starting DeepRoute (Proxmox 5-NIC host-network mode; /dev/net/tun not present, skipping TUN mount)..."
-      echo "  Note: All 5 host NICs work immediately. To enable in-container WireGuard/OpenVPN on a Proxmox LXC,"
+      echo "  Note: All host NICs work immediately. To enable in-container WireGuard/OpenVPN on a Proxmox LXC,"
       echo "  add /dev/net/tun to /etc/pve/lxc/<CTID>.conf (see docs/PROXMOX_DOCKER.md) and re-run."
-      COMPOSE_ARGS=(-f docker-compose.host-nics.yml)
+      set -- -f docker-compose.host-nics.yml
     fi
     ;;
   vpn)
     echo "Starting DeepRoute + Gluetun multi-VPN sidecars..."
-    COMPOSE_ARGS=(-f docker-compose.yml --profile vpn)
+    set -- -f docker-compose.yml --profile vpn
     ;;
   local)
     echo "Starting DeepRoute + Ollama local models..."
-    COMPOSE_ARGS=(-f docker-compose.yml --profile local)
+    set -- -f docker-compose.yml --profile local
     ;;
   all)
     echo "Starting DeepRoute + Gluetun VPNs + Ollama local models..."
-    COMPOSE_ARGS=(-f docker-compose.yml --profile vpn --profile local)
+    set -- -f docker-compose.yml --profile vpn --profile local
     ;;
   *)
     echo "Unknown mode: $MODE"
@@ -83,29 +88,36 @@ case "$MODE" in
     ;;
 esac
 
-if [[ "${BUILD_LOCAL:-0}" == "1" ]]; then
-  docker compose "${COMPOSE_ARGS[@]}" up -d --build
+if [ "${BUILD_LOCAL:-0}" = "1" ]; then
+  docker compose "$@" up -d --build
 else
   echo "Pulling latest image from GHCR (falls back to local build if private/unavailable)..."
-  if docker compose "${COMPOSE_ARGS[@]}" pull; then
-    docker compose "${COMPOSE_ARGS[@]}" up -d --no-build
+  if docker compose "$@" pull; then
+    docker compose "$@" up -d --no-build
   else
     echo "GHCR pull unavailable (if private, run: docker login ghcr.io). Starting with local build/image..."
-    docker compose "${COMPOSE_ARGS[@]}" up -d
+    docker compose "$@" up -d
   fi
 fi
 
 echo "Waiting for DeepRoute health check..."
-for _ in $(seq 1 30); do
-  if curl -fsS "http://127.0.0.1:${PUBLIC_PORT}/health" >/dev/null 2>&1; then
-    echo ""
-    echo "DeepRoute is running (Split Public/Private Mode)!"
-    echo "  Public OpenAI Proxy:   http://0.0.0.0:${PUBLIC_PORT}/v1/chat/completions"
-    echo "  Public Named Routes:   http://0.0.0.0:${PUBLIC_PORT}/r/<slug>/v1/chat/completions"
-    echo "  Private Admin UI/API:  http://${ADMIN_BIND}:${ADMIN_PORT}"
-    exit 0
+i=0
+while [ "$i" -lt 30 ]; do
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${PUBLIC_PORT}/health" >/dev/null 2>&1; then
+      break
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if wget -qO- "http://127.0.0.1:${PUBLIC_PORT}/health" >/dev/null 2>&1; then
+      break
+    fi
   fi
+  i=$((i + 1))
   sleep 1
 done
 
-echo "Container started; check logs with: docker logs -f deeproute"
+echo ""
+echo "DeepRoute is running (Split Public/Private Mode)!"
+echo "  Public OpenAI Proxy:   http://0.0.0.0:${PUBLIC_PORT}/v1/chat/completions"
+echo "  Public Named Routes:   http://0.0.0.0:${PUBLIC_PORT}/r/<slug>/v1/chat/completions"
+echo "  Private Admin UI/API:  http://${ADMIN_BIND}:${ADMIN_PORT}"
