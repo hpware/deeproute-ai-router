@@ -1,0 +1,7 @@
+# Optional overlay for in-container WireGuard / OpenVPN (/dev/net/tun).
+# Automatically included by ./scripts/install.sh host-nics when /dev/net/tun exists.
+services:
+  deeproute:
+    user: "0:0"
+    devices:
+      - /dev/net/tun:/dev/net/tun

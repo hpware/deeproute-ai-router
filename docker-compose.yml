@@ -2,10 +2,10 @@ name: deeproute
 
 services:
   deeproute:
+    image: ${DEEPROUTE_IMAGE:-ghcr.io/hpware/deeproute-ai-router:latest}
     build:
       context: .
       dockerfile: Dockerfile
-    image: deeproute-ai-router:latest
     container_name: deeproute
     restart: unless-stopped
     ports:

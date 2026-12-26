@@ -1,36 +1,25 @@
 name: deeproute-multi-nic
 
-# Use this compose file on a Proxmox VM or LXC that has 5 network interfaces
-# (each with a different IP exit) and/or native WireGuard VPN profiles.
+# Proxmox VM / LXC mode for 5 host network interfaces (each with a different IP exit).
 #
 # Launch:
-#   docker compose -f docker-compose.host-nics.yml up -d --build
+#   ./scripts/install.sh host-nics
+#   # or: docker compose -f docker-compose.host-nics.yml up -d
 #
-# Because network_mode is "host":
-#   1. DeepRoute directly sees all 5 NICs / VPN interfaces on the Proxmox node.
-#   2. Click "Sync Host Interfaces" (or POST /api/egress/sync-interfaces) to
-#      register all 5 exit IPs automatically as bind-ip Egress Profiles.
-#   3. Native WireGuard VPN profiles added in DeepRoute can be brought up live
-#      with isolated source-based routing tables (51820, 51821, ...).
+# If you also want OpenVPN or userspace WireGuard (/dev/net/tun) inside this container,
+# pass the TUN overlay once /dev/net/tun exists on the host/LXC:
+#   docker compose -f docker-compose.host-nics.yml -f docker-compose.tun.yml up -d
 services:
   deeproute:
+    image: ${DEEPROUTE_IMAGE:-ghcr.io/hpware/deeproute-ai-router:latest}
     build:
       context: .
       dockerfile: Dockerfile
-    image: deeproute-ai-router:latest
     container_name: deeproute
     restart: unless-stopped
     network_mode: host
-    # Run as root only when using built-in live wg-quick VPN bring-up;
-    # comment out `user: "0:0"` if using host NICs only without wg-quick.
-    user: "0:0"
     cap_add:
       - NET_ADMIN
-      - SYS_MODULE
-    devices:
-      - /dev/net/tun:/dev/net/tun
-    sysctls:
-      - net.ipv4.conf.all.src_valid_mark=1
     environment:
       - HOST=0.0.0.0
       - PORT=${DEEPROUTE_PORT:-8787}
