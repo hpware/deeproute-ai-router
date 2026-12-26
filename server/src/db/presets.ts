@@ -59,6 +59,26 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     notes: 'Community inference endpoint. Click "Fetch live models" to pull available models.',
   },
   {
+    preset: 'cloudflare',
+    name: 'Cloudflare Workers AI',
+    category: 'deepseek-free',
+    baseUrl: 'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1',
+    defaultModel: '',
+    modelMap: {},
+    defaultHeaders: {},
+    isLocal: false,
+    limits: { rpm: 60 },
+    dataPolicy: {
+      storesData: false,
+      trainsOnData: false,
+      zeroDataRetention: true,
+      notes:
+        '10,000 free Neurons/day per account (resets 00:00 UTC; metered by Cloudflare, not DeepRoute). Workers AI does not train on API inputs/outputs.',
+    },
+    notes:
+      'Free 10,000 Neurons/day per account (DeepSeek, Qwen, Llama 4, Mistral). Set a 32-hex Cloudflare Account ID + optional RPD/TPD lock on each account (DeepRoute does not meter Neurons directly).',
+  },
+  {
     preset: 'deepseek',
     name: 'DeepSeek Official API',
     category: 'cloud-api',

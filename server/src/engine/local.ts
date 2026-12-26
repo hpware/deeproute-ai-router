@@ -66,18 +66,22 @@ function fetchJson(
 
 function extractModelIds(payload: unknown): string[] {
   const models: string[] = [];
-  const pushEntry = (entry: unknown) => {
+  const pushEntry = (entry: unknown, preferName = false) => {
     if (typeof entry === 'string' && entry.trim()) {
       models.push(entry.trim());
       return;
     }
     if (entry && typeof entry === 'object') {
       const obj = entry as { id?: unknown; name?: unknown; model?: unknown };
-      const id =
-        (typeof obj.id === 'string' && obj.id.trim()) ||
-        (typeof obj.name === 'string' && obj.name.trim()) ||
-        (typeof obj.model === 'string' && obj.model.trim()) ||
-        '';
+      const id = preferName
+        ? (typeof obj.name === 'string' && obj.name.trim()) ||
+          (typeof obj.model === 'string' && obj.model.trim()) ||
+          (typeof obj.id === 'string' && obj.id.trim()) ||
+          ''
+        : (typeof obj.id === 'string' && obj.id.trim()) ||
+          (typeof obj.name === 'string' && obj.name.trim()) ||
+          (typeof obj.model === 'string' && obj.model.trim()) ||
+          '';
       if (id) models.push(id);
     }
   };
@@ -88,21 +92,53 @@ function extractModelIds(payload: unknown): string[] {
   }
 
   if (payload && typeof payload === 'object') {
-    const obj = payload as { models?: unknown; data?: unknown };
+    const obj = payload as { models?: unknown; data?: unknown; result?: unknown };
     if (Array.isArray(obj.data)) {
-      for (const item of obj.data) pushEntry(item);
+      for (const item of obj.data) pushEntry(item, false);
     }
     if (Array.isArray(obj.models)) {
-      for (const item of obj.models) pushEntry(item);
+      for (const item of obj.models) pushEntry(item, true);
+    }
+    // Cloudflare Workers AI (/ai/models/search) returns { result: [{ id: "<uuid>", name: "@cf/...", task: { name } }] }
+    if (Array.isArray(obj.result)) {
+      const chatOrEmbedTasks = new Set(['text generation', 'text embeddings']);
+      for (const item of obj.result) {
+        if (item && typeof item === 'object') {
+          const taskName = (item as { task?: { name?: unknown } }).task?.name;
+          if (typeof taskName === 'string' && !chatOrEmbedTasks.has(taskName.toLowerCase())) {
+            continue;
+          }
+        }
+        pushEntry(item, true);
+      }
     }
   }
 
   return Array.from(new Set(models));
 }
 
+export const SAFE_EXTERNAL_ACCOUNT_ID = /^[a-zA-Z0-9_-]{1,120}$/;
+export const CLOUDFLARE_ACCOUNT_ID_REGEX = /^[a-f0-9]{32}$/i;
+
+export function resolveProviderBaseUrl(baseUrl: string, externalAccountId?: string | null): string {
+  const trimmed = baseUrl.replace(/\/+$/, '');
+  if (!trimmed.includes('{accountId}')) return trimmed;
+  const cleanId = externalAccountId?.trim() ?? '';
+  if (!cleanId) {
+    throw new Error(
+      'Provider baseUrl contains {accountId} placeholder — set the Account ID on this account (e.g., Cloudflare Account ID).'
+    );
+  }
+  if (!SAFE_EXTERNAL_ACCOUNT_ID.test(cleanId)) {
+    throw new Error('Invalid externalAccountId: must contain only letters, numbers, hyphens, or underscores.');
+  }
+  return trimmed.replace(/\{accountId\}/g, cleanId);
+}
+
 export async function probeModelsAtUrl(options: {
   baseUrl: string;
   preset?: string;
+  externalAccountId?: string | null;
   headers?: Record<string, string>;
   egress?: EgressManager;
   egressProfile?: ReturnType<RouterDatabase['getEgressProfile']>;
@@ -114,7 +150,17 @@ export async function probeModelsAtUrl(options: {
   error?: string;
 }> {
   const started = Date.now();
-  const base = options.baseUrl.replace(/\/+$/, '');
+  let base: string;
+  try {
+    base = resolveProviderBaseUrl(options.baseUrl, options.externalAccountId);
+  } catch (err) {
+    return {
+      reachable: false,
+      latencyMs: 0,
+      models: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
   const urlsToTry: string[] = [];
   const addUrl = (u: string) => {
     if (!urlsToTry.includes(u)) urlsToTry.push(u);
@@ -135,6 +181,10 @@ export async function probeModelsAtUrl(options: {
   if (options.preset === 'ollama') {
     addUrl(`${origin}/api/tags`);
   }
+  if (options.preset === 'cloudflare' || base.includes('/ai/v1')) {
+    // Filter to chat-compatible Text Generation models first (avoids mixing image/audio models)
+    addUrl(`${base.replace(/\/v1$/, '')}/models/search?task=Text%20Generation&per_page=100`);
+  }
   addUrl(`${base}/models`);
   addUrl(`${origin}/api/models`);
   addUrl(`${origin}/v1/models`);
@@ -149,11 +199,25 @@ export async function probeModelsAtUrl(options: {
           ? options.egress.getAgentForUrl(options.egressProfile, targetUrl)
           : undefined;
       const payload = await fetchJson(url, { headers: options.headers, agent });
-      const uniqueModels = extractModelIds(payload);
+      const uniqueModels = new Set<string>(extractModelIds(payload));
+
+      // Handle Cloudflare /ai/models/search pagination (up to 5 pages max)
+      if (url.includes('/models/search') && payload && typeof payload === 'object') {
+        const info = (payload as { result_info?: { total_pages?: number; total_count?: number; per_page?: number } })
+          .result_info;
+        const totalPages = info?.total_pages ?? (info?.total_count && info?.per_page ? Math.ceil(info.total_count / info.per_page) : 1);
+        const maxPages = Math.min(5, Math.max(1, totalPages));
+        for (let page = 2; page <= maxPages; page++) {
+          const pageUrl = `${url}&page=${page}`;
+          const nextPayload = await fetchJson(pageUrl, { headers: options.headers, agent });
+          for (const id of extractModelIds(nextPayload)) uniqueModels.add(id);
+        }
+      }
+
       return {
         reachable: true,
         latencyMs: Date.now() - started,
-        models: uniqueModels,
+        models: Array.from(uniqueModels),
         sourceUrl: url,
       };
     } catch (err) {
@@ -196,6 +260,7 @@ export async function discoverLocalModels(
   const probed = await probeModelsAtUrl({
     baseUrl: provider.baseUrl,
     preset: provider.preset,
+    externalAccountId: authAccount?.externalAccountId,
     headers,
     egress,
     egressProfile,

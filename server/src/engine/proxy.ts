@@ -8,6 +8,7 @@ import type { RouterDatabase } from '../db/database.js';
 import type { TelemetryService } from '../db/telemetry.js';
 import type { EgressManager } from './egress.js';
 import type { SafetyLimiter } from './limiter.js';
+import { resolveProviderBaseUrl } from './local.js';
 import type { RouteCandidate, RoutingEngine } from './router.js';
 
 interface UsageMetrics {
@@ -342,7 +343,11 @@ export class ProxyExecutor {
       upstreamBody.max_completion_tokens === rawBody.max_completion_tokens &&
       upstreamBody.stream_options === rawBody.stream_options;
     const body = unchanged && params.serialized ? params.serialized : JSON.stringify(upstreamBody);
-    const targetUrl = new URL(`${candidate.provider.baseUrl.replace(/\/+$/, '')}${endpointPath}`);
+    const resolvedBase = resolveProviderBaseUrl(
+      candidate.provider.baseUrl,
+      candidate.account.externalAccountId
+    );
+    const targetUrl = new URL(`${resolvedBase}${endpointPath}`);
     const agent = this.egress.getAgentForUrl(candidate.egressProfile, targetUrl);
     const transport = targetUrl.protocol === 'https:' ? https : http;
 

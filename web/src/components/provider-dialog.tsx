@@ -169,12 +169,17 @@ export function ProviderDialog({
                     />
                   )}
                 </Field>
-                <Field label="Base URL" className="sm:col-span-2" hint="The OpenAI-compatible root, usually ending in /v1.">
+                <Field
+                  label="Base URL"
+                  className="sm:col-span-2"
+                  hint="The OpenAI-compatible root (usually ending in /v1). Use {accountId} for per-account paths like Cloudflare Workers AI."
+                >
                   {(id) => (
                     <Input
                       id={id}
-                      type="url"
+                      type="text"
                       required
+                      placeholder="https://api.example.com/v1"
                       className="font-mono text-[13px]"
                       value={form.baseUrl}
                       onChange={(e) => set({ baseUrl: e.target.value.trim() })}
@@ -222,12 +227,17 @@ export function ProviderDialog({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={probing || !form.baseUrl}
+                  disabled={probing || !form.baseUrl || (!existing && form.baseUrl.includes('{accountId}'))}
                   onClick={fetchLiveModels}
                 >
                   <RefreshCwIcon className={probing ? 'animate-spin' : ''} /> Fetch live models
                 </Button>
               </div>
+              {!existing && form.baseUrl.includes('{accountId}') && (
+                <p className="text-xs text-muted-foreground">
+                  Save this provider and add an account with its Account ID first, then click Fetch models.
+                </p>
+              )}
 
               {probeError && <p className="text-xs text-critical">{probeError}</p>}
 

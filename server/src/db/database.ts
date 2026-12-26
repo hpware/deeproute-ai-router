@@ -172,6 +172,7 @@ export class RouterDatabase {
         provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
         label TEXT NOT NULL,
         api_key TEXT NOT NULL DEFAULT '',
+        external_account_id TEXT,
         egress_profile_id TEXT REFERENCES egress_profiles(id) ON DELETE SET NULL,
         custom_headers_json TEXT NOT NULL DEFAULT '{}',
         model_override TEXT,
@@ -283,6 +284,7 @@ export class RouterDatabase {
 
     // Safe forward migrations for existing Proxmox SQLite databases
     this.ensureColumn('egress_profiles', 'last_error', 'TEXT');
+    this.ensureColumn('accounts', 'external_account_id', 'TEXT');
     this.ensureColumn('providers', 'limits_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('providers', 'data_policy_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('providers', 'off_peak_json', "TEXT NOT NULL DEFAULT '{}'");
@@ -933,6 +935,7 @@ export class RouterDatabase {
       isLocal: row.provider_is_local !== undefined ? Boolean(row.provider_is_local) : undefined,
       label: String(row.label),
       apiKey: String(row.api_key ?? ''),
+      externalAccountId: row.external_account_id ? String(row.external_account_id) : null,
       egressProfileId: row.egress_profile_id ? String(row.egress_profile_id) : null,
       egressProfileName: row.egress_name ? String(row.egress_name) : null,
       customHeaders: safeJsonParse<Record<string, string>>(row.custom_headers_json, {}),
@@ -981,6 +984,7 @@ export class RouterDatabase {
     providerId: string;
     label: string;
     apiKey?: string;
+    externalAccountId?: string | null;
     egressProfileId?: string | null;
     customHeaders?: Record<string, string>;
     modelOverride?: string | null;
@@ -995,15 +999,16 @@ export class RouterDatabase {
     this.db
       .prepare(
         `INSERT INTO accounts
-        (id, provider_id, label, api_key, egress_profile_id, custom_headers_json, model_override,
+        (id, provider_id, label, api_key, external_account_id, egress_profile_id, custom_headers_json, model_override,
          priority, weight, enabled, limits_json, total_requests, total_tokens, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
       )
       .run(
         id,
         input.providerId,
         input.label,
         input.apiKey ?? '',
+        input.externalAccountId ?? null,
         input.egressProfileId ?? null,
         JSON.stringify(input.customHeaders ?? {}),
         input.modelOverride ?? null,
@@ -1023,6 +1028,7 @@ export class RouterDatabase {
       providerId: string;
       label: string;
       apiKey: string;
+      externalAccountId: string | null;
       egressProfileId: string | null;
       customHeaders: Record<string, string>;
       modelOverride: string | null;
@@ -1041,13 +1047,15 @@ export class RouterDatabase {
       ...existing,
       ...patch,
       apiKey: patch.apiKey !== undefined ? patch.apiKey : existing.apiKey,
+      externalAccountId:
+        patch.externalAccountId !== undefined ? patch.externalAccountId : existing.externalAccountId,
       limits: nextLimits,
       updatedAt: new Date().toISOString(),
     };
     this.db
       .prepare(
         `UPDATE accounts SET
-          provider_id = ?, label = ?, api_key = ?, egress_profile_id = ?, custom_headers_json = ?,
+          provider_id = ?, label = ?, api_key = ?, external_account_id = ?, egress_profile_id = ?, custom_headers_json = ?,
           model_override = ?, priority = ?, weight = ?, enabled = ?, limits_json = ?, updated_at = ?
          WHERE id = ?`
       )
@@ -1055,6 +1063,7 @@ export class RouterDatabase {
         next.providerId,
         next.label,
         next.apiKey,
+        next.externalAccountId ?? null,
         next.egressProfileId,
         JSON.stringify(next.customHeaders),
         next.modelOverride,

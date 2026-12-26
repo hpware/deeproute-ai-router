@@ -107,6 +107,7 @@ export interface AccountInput {
   label: string;
   /** Leave undefined on update to keep the stored key. */
   apiKey?: string;
+  externalAccountId?: string | null;
   egressProfileId: string | null;
   customHeaders: Record<string, string>;
   modelOverride: string | null;

@@ -27,6 +27,7 @@ export type ProviderPreset =
   | 'openrouter'
   | 'nvidia-nim'
   | 'chutes'
+  | 'cloudflare'
   | 'groq'
   | 'cerebras'
   | 'sambanova'
@@ -152,6 +153,8 @@ export interface Account {
   label: string;
   apiKeyMasked: string;
   hasApiKey: boolean;
+  /** Optional provider-side account/tenant ID (e.g. Cloudflare Account ID for `{accountId}` in baseUrl) */
+  externalAccountId?: string | null;
   egressProfileId: string | null;
   egressProfileName?: string | null;
   customHeaders: Record<string, string>;

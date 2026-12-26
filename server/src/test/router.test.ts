@@ -1189,4 +1189,174 @@ describe('DeepRoute AI Router End-to-End', () => {
       await new Promise<void>((resolve) => apiModelsServer.close(() => resolve()));
     }
   });
+
+  it('supports Cloudflare Workers AI multi-account {accountId} routing, validation, and paginated /ai/models/search discovery', async () => {
+    const seenPaths: string[] = [];
+    const cfServer = http.createServer((req, res) => {
+      seenPaths.push(req.url || '');
+      if (req.method === 'GET' && req.url?.includes('/ai/models/search')) {
+        const isPage2 = req.url.includes('page=2');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            result_info: { page: isPage2 ? 2 : 1, per_page: 100, total_pages: 2 },
+            result: isPage2
+              ? [
+                  {
+                    id: 'uuid-page2-qwen',
+                    name: '@cf/qwen/qwen3-32b',
+                    task: { name: 'Text Generation' },
+                  },
+                ]
+              : [
+                  {
+                    id: 'uuid-opaque-1111',
+                    name: '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b',
+                    task: { name: 'Text Generation' },
+                  },
+                  {
+                    id: 'uuid-opaque-2222',
+                    name: '@cf/meta/llama-4-scout-17b-16e-instruct',
+                    task: { name: 'Text Generation' },
+                  },
+                  {
+                    id: 'uuid-opaque-img',
+                    name: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+                    task: { name: 'Text-to-Image' },
+                  },
+                ],
+          })
+        );
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { model?: string };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl_cf',
+            object: 'chat.completion',
+            model: body.model,
+            choices: [{ index: 0, message: { role: 'assistant', content: 'cf ok' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          })
+        );
+      });
+    });
+    await new Promise<void>((resolve) => cfServer.listen(0, '127.0.0.1', resolve));
+    const port = (cfServer.address() as { port: number }).port;
+
+    try {
+      const cfProv = ctx.store.createProvider({
+        name: 'Cloudflare Workers AI',
+        slug: 'cf-workers-ai',
+        category: 'deepseek-free',
+        preset: 'cloudflare',
+        baseUrl: `http://127.0.0.1:${port}/client/v4/accounts/{accountId}/ai/v1`,
+        defaultModel: '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b',
+      });
+
+      // Validation: reject missing, malformed, and path-traversal Cloudflare Account IDs
+      for (const badId of [undefined, 'not-hex', '..', '../admin']) {
+        const badRes = await fetch(`${routerUrl}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            providerId: cfProv.id,
+            label: 'Bad-CF',
+            apiKey: 'cf-token',
+            externalAccountId: badId,
+          }),
+        });
+        assert.equal(badRes.status, 400);
+      }
+
+      const cfId1 = '0123456789abcdef0123456789abcdef';
+      const cfId2 = 'fedcba9876543210fedcba9876543210';
+
+      const acc1Res = await fetch(`${routerUrl}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: cfProv.id,
+          label: 'CF-Acct-1',
+          apiKey: 'cf-token-1',
+          externalAccountId: cfId1,
+        }),
+      });
+      assert.equal(acc1Res.status, 201);
+      const cfAcc1 = (await acc1Res.json()) as { id: string };
+
+      const acc2Res = await fetch(`${routerUrl}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: cfProv.id,
+          label: 'CF-Acct-2',
+          apiKey: 'cf-token-2',
+          externalAccountId: cfId2,
+        }),
+      });
+      assert.equal(acc2Res.status, 201);
+      const cfAcc2 = (await acc2Res.json()) as { id: string };
+
+      // Live paginated model discovery prefers @cf/... `name` over UUID `id` and filters out Text-to-Image
+      const discRes = await fetch(`${routerUrl}/api/providers/${cfProv.id}/discover`, {
+        method: 'POST',
+      });
+      assert.equal(discRes.status, 200);
+      const disc = (await discRes.json()) as { reachable: boolean; models: string[] };
+      assert.equal(disc.reachable, true);
+      assert.deepEqual(disc.models, [
+        '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b',
+        '@cf/meta/llama-4-scout-17b-16e-instruct',
+        '@cf/qwen/qwen3-32b',
+      ]);
+
+      // Pre-save probe-url supports externalAccountId explicitly
+      const probeUrlRes = await fetch(`${routerUrl}/api/models/probe-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: `http://127.0.0.1:${port}/client/v4/accounts/{accountId}/ai/v1`,
+          preset: 'cloudflare',
+          externalAccountId: cfId2,
+        }),
+      });
+      assert.equal(probeUrlRes.status, 200);
+      const probed = (await probeUrlRes.json()) as { reachable: boolean; models: string[] };
+      assert.equal(probed.reachable, true);
+      assert.ok(probed.models.includes('@cf/qwen/qwen3-32b'));
+
+      // Alternating Virtual API routes request #1 -> cfId1, #2 -> cfId2
+      const cfVapi = ctx.store.createVirtualApi({
+        name: 'CF Alternating',
+        slug: 'cf-alt',
+        strategy: 'alternating',
+        alternateEvery: 1,
+        targets: [
+          { accountId: cfAcc1.id, weight: 1, order: 0 },
+          { accountId: cfAcc2.id, weight: 1, order: 1 },
+        ],
+        fallbackToLocal: false,
+      });
+
+      for (let i = 0; i < 2; i++) {
+        const res = await fetch(`${routerUrl}/r/cf-alt/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfVapi.apiKey}` },
+          body: JSON.stringify({ model: 'deepseek-r1', messages: [{ role: 'user', content: `hi ${i}` }] }),
+        });
+        assert.equal(res.status, 200);
+      }
+
+      assert.ok(seenPaths.includes(`/client/v4/accounts/${cfId1}/ai/v1/chat/completions`));
+      assert.ok(seenPaths.includes(`/client/v4/accounts/${cfId2}/ai/v1/chat/completions`));
+    } finally {
+      await new Promise<void>((resolve) => cfServer.close(() => resolve()));
+    }
+  });
 });

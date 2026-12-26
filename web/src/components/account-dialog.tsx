@@ -34,7 +34,10 @@ export function AccountDialog({
   const siblings = accounts.data?.filter((a) => a.providerId === provider.id).length ?? 0;
   const [label, setLabel] = useState(account?.label ?? `${provider.name} #${siblings + 1}`);
   const [apiKey, setApiKey] = useState('');
+  const [externalAccountId, setExternalAccountId] = useState(account?.externalAccountId ?? '');
   const [clearApiKey, setClearApiKey] = useState(false);
+  const needsExternalAccountId =
+    provider.preset === 'cloudflare' || provider.baseUrl.includes('{accountId}');
   const [egressId, setEgressId] = useState(account?.egressProfileId ?? NO_PIN);
   const [modelOverride, setModelOverride] = useState(account?.modelOverride ?? '');
   const [priority, setPriority] = useState(account?.priority ?? 10);
@@ -51,6 +54,7 @@ export function AccountDialog({
     const input = {
       providerId: provider.id,
       label: label.trim(),
+      externalAccountId: externalAccountId.trim() || null,
       egressProfileId: egressId === NO_PIN ? null : egressId,
       customHeaders: fromPairs(headers),
       modelOverride: modelOverride.trim() || null,
@@ -120,6 +124,31 @@ export function AccountDialog({
                     />
                   )}
                 </Field>
+                {needsExternalAccountId && (
+                  <Field
+                    label={provider.preset === 'cloudflare' ? 'Cloudflare Account ID' : 'Provider Account ID'}
+                    hint="Replaces {accountId} in this provider's Base URL so each account uses its own endpoint."
+                    className="sm:col-span-2"
+                  >
+                    {(id) => (
+                      <Input
+                        id={id}
+                        required
+                        maxLength={120}
+                        pattern={provider.preset === 'cloudflare' ? '[0-9a-fA-F]{32}' : '[A-Za-z0-9_\\-]+'}
+                        title={
+                          provider.preset === 'cloudflare'
+                            ? '32-character hexadecimal Cloudflare Account ID'
+                            : 'Letters, numbers, hyphens, and underscores only'
+                        }
+                        className="font-mono text-[13px]"
+                        placeholder="e.g. 023e105f4ecef8ad9ca31a8372d0c353"
+                        value={externalAccountId}
+                        onChange={(e) => setExternalAccountId(e.target.value)}
+                      />
+                    )}
+                  </Field>
+                )}
                 {account?.hasApiKey && (
                   <label className="flex items-center gap-2 text-[13px] sm:col-start-2">
                     <Checkbox

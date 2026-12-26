@@ -6,7 +6,12 @@ import { PROVIDER_PRESETS } from '../db/presets.js';
 import type { TelemetryService } from '../db/telemetry.js';
 import type { EgressManager } from '../engine/egress.js';
 import type { SafetyLimiter } from '../engine/limiter.js';
-import { discoverLocalModels, probeModelsAtUrl } from '../engine/local.js';
+import {
+  CLOUDFLARE_ACCOUNT_ID_REGEX,
+  SAFE_EXTERNAL_ACCOUNT_ID,
+  discoverLocalModels,
+  probeModelsAtUrl,
+} from '../engine/local.js';
 import {
   buildPolicyRoutedWgQuickConfig,
   generateGluetunServiceYaml,
@@ -77,6 +82,7 @@ const providerCreateSchema = z.object({
     'openrouter',
     'nvidia-nim',
     'chutes',
+    'cloudflare',
     'groq',
     'cerebras',
     'sambanova',
@@ -88,7 +94,20 @@ const providerCreateSchema = z.object({
     'llamacpp',
     'custom',
   ]),
-  baseUrl: z.string().url(),
+  baseUrl: z
+    .string()
+    .min(1)
+    .refine(
+      (val) => {
+        try {
+          const parsed = new URL(val.replace(/\{accountId\}/g, 'account-id-placeholder'));
+          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Must be a valid http(s) URL (may include {accountId} placeholder)' }
+    ),
   defaultModel: z.string().max(200).optional().default(''),
   modelMap: z.record(z.string(), z.string()).optional(),
   defaultHeaders: z.record(z.string(), z.string()).optional(),
@@ -104,6 +123,7 @@ const accountCreateSchema = z.object({
   providerId: z.string().min(1),
   label: z.string().min(1).max(120),
   apiKey: z.string().optional(),
+  externalAccountId: z.string().max(120).nullable().optional(),
   egressProfileId: z.string().nullable().optional(),
   customHeaders: z.record(z.string(), z.string()).optional(),
   modelOverride: z.string().nullable().optional(),
@@ -191,6 +211,7 @@ function toPublicAccount(rec: AccountRecord, limiter: SafetyLimiter): Account {
     label: rec.label,
     apiKeyMasked: maskApiKey(rec.apiKey),
     hasApiKey: rec.apiKey.length > 0,
+    externalAccountId: rec.externalAccountId ?? null,
     egressProfileId: rec.egressProfileId,
     egressProfileName: rec.egressProfileName,
     customHeaders: rec.customHeaders,
@@ -304,6 +325,8 @@ export function registerAdminRoutes(
       baseUrl?: string;
       providerId?: string;
       preset?: string;
+      externalAccountId?: string | null;
+      apiKey?: string;
       headers?: Record<string, string>;
     };
     if (body.providerId) {
@@ -316,10 +339,15 @@ export function registerAdminRoutes(
     if (!body.baseUrl || typeof body.baseUrl !== 'string') {
       return reply.status(400).send({ error: 'baseUrl is required' });
     }
+    const headers: Record<string, string> = { ...(body.headers ?? {}) };
+    if (body.apiKey?.trim()) {
+      headers.Authorization = `Bearer ${body.apiKey.trim()}`;
+    }
     return probeModelsAtUrl({
       baseUrl: body.baseUrl,
       preset: body.preset,
-      headers: body.headers,
+      externalAccountId: body.externalAccountId,
+      headers,
       egress,
     });
   });
@@ -579,15 +607,44 @@ export function registerAdminRoutes(
     store.listAccounts().map((a) => toPublicAccount(a, limiter))
   );
 
+  const validateExternalAccountId = (
+    provider: { preset: string; baseUrl: string },
+    externalAccountId: string | null | undefined
+  ): string | null => {
+    const trimmed = externalAccountId?.trim() ?? '';
+    const needsId = provider.preset === 'cloudflare' || provider.baseUrl.includes('{accountId}');
+    if (provider.preset === 'cloudflare') {
+      if (!CLOUDFLARE_ACCOUNT_ID_REGEX.test(trimmed)) {
+        return 'Cloudflare Workers AI requires a 32-character hexadecimal Account ID.';
+      }
+      return null;
+    }
+    if (needsId && !trimmed) {
+      return 'This provider baseUrl contains {accountId} and requires an externalAccountId.';
+    }
+    if (trimmed && !SAFE_EXTERNAL_ACCOUNT_ID.test(trimmed)) {
+      return 'externalAccountId may contain only letters, numbers, hyphens, and underscores.';
+    }
+    return null;
+  };
+
   app.post('/api/accounts', async (req, reply) => {
     const parsed = accountCreateSchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
-    if (!store.getProvider(parsed.data.providerId)) {
+    const provider = store.getProvider(parsed.data.providerId);
+    if (!provider) {
       return reply.status(400).send({ error: 'Provider does not exist' });
     }
-    const created = store.createAccount(parsed.data);
+    const extIdErr = validateExternalAccountId(provider, parsed.data.externalAccountId);
+    if (extIdErr) {
+      return reply.status(400).send({ error: extIdErr });
+    }
+    const created = store.createAccount({
+      ...parsed.data,
+      externalAccountId: parsed.data.externalAccountId?.trim() || null,
+    });
     return reply.status(201).send(toPublicAccount(created, limiter));
   });
 
@@ -597,8 +654,26 @@ export function registerAdminRoutes(
     if (!parsed.success) {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
+    const existing = store.getAccount(id);
+    if (!existing) return reply.status(404).send({ error: 'Account not found' });
+    const nextProviderId = parsed.data.providerId ?? existing.providerId;
+    const provider = store.getProvider(nextProviderId);
+    if (!provider) {
+      return reply.status(400).send({ error: 'Provider does not exist' });
+    }
+    const nextExternalId =
+      parsed.data.externalAccountId !== undefined
+        ? parsed.data.externalAccountId?.trim() || null
+        : existing.externalAccountId;
+    const extIdErr = validateExternalAccountId(provider, nextExternalId);
+    if (extIdErr) {
+      return reply.status(400).send({ error: extIdErr });
+    }
     const { clearApiKey, apiKey, ...rest } = parsed.data;
-    const patch: Parameters<RouterDatabase['updateAccount']>[1] = { ...rest };
+    const patch: Parameters<RouterDatabase['updateAccount']>[1] = {
+      ...rest,
+      ...(parsed.data.externalAccountId !== undefined ? { externalAccountId: nextExternalId } : {}),
+    };
     if (clearApiKey) {
       patch.apiKey = '';
     } else if (typeof apiKey === 'string' && apiKey.trim().length > 0) {
