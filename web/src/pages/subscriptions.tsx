@@ -812,9 +812,9 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
       const result = await api.importCliProxyAuth({
         items,
         familyOverride,
-        groupId: groupId === 'auto' ? null : groupId,
-        providerId: providerId === 'auto' ? null : providerId,
-        egressProfileId: egressProfileId === 'none' ? null : egressProfileId,
+        ...(groupId !== 'auto' ? { groupId } : {}),
+        ...(providerId !== 'auto' ? { providerId } : {}),
+        ...(egressProfileId !== 'none' ? { egressProfileId } : {}),
       });
       await Promise.all([
         subscriptionGroups.refresh(),

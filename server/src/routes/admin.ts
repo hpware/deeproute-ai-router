@@ -214,8 +214,8 @@ const cliproxyImportSchema = z.object({
     .min(1)
     .max(50),
   familyOverride: z.enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'auto']).optional(),
-  groupId: z.string().optional(),
-  providerId: z.string().optional(),
+  groupId: z.string().nullable().optional(),
+  providerId: z.string().nullable().optional(),
   egressProfileId: z.string().nullable().optional(),
 });
 
@@ -1074,6 +1074,13 @@ export function registerAdminRoutes(
         const providerId = ensureProviderForSubFamily(detectedFamily, parsed.data.providerId);
         const group = ensureGroupForSubFamily(detectedFamily, parsed.data.groupId);
 
+        const chatGptAccountId =
+          typeof raw.account_id === 'string' && raw.account_id.trim()
+            ? raw.account_id.trim()
+            : typeof raw.accountId === 'string' && raw.accountId.trim()
+              ? raw.accountId.trim()
+              : null;
+
         const account = store.createAccount({
           providerId,
           label,
@@ -1084,6 +1091,11 @@ export function registerAdminRoutes(
               : 'oauth-sub',
           accountEmail: email,
           tokenExpiresAt,
+          externalAccountId: chatGptAccountId,
+          customHeaders:
+            detectedFamily === 'gpt' && chatGptAccountId
+              ? { 'ChatGPT-Account-Id': chatGptAccountId }
+              : {},
           egressProfileId: parsed.data.egressProfileId ?? null,
           enabled: true,
         });

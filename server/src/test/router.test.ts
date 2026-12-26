@@ -1486,12 +1486,15 @@ describe('DeepRoute AI Router End-to-End', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           providerId: gptProv.id,
+          groupId: null,
+          egressProfileId: null,
           items: [
             {
               filename: 'codex-sub1.json',
               content: JSON.stringify({
                 type: 'codex',
                 email: 'dev1@openai.test',
+                account_id: 'acct_codex_1',
                 token: { access_token: 'gpt-oauth-sub-1' },
               }),
             },
@@ -1507,6 +1510,29 @@ describe('DeepRoute AI Router End-to-End', () => {
         }),
       });
       assert.equal(importGptRes.status, 201);
+
+      // Also verify null providerId + null groupId works (exact UI auto-mode payload)
+      const autoNullImportRes = await fetch(`${routerUrl}/api/subscription-groups/import-cliproxy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          familyOverride: 'auto',
+          groupId: null,
+          providerId: null,
+          egressProfileId: null,
+          items: [
+            {
+              filename: 'codex-auto-null.json',
+              content: JSON.stringify({
+                type: 'codex',
+                email: 'auto@openai.test',
+                access_token: 'gpt-oauth-auto',
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(autoNullImportRes.status, 201);
       const importGpt = (await importGptRes.json()) as {
         importedCount: number;
         imported: Array<{ groupId: string; family: string }>;
@@ -1782,5 +1808,54 @@ describe('DeepRoute AI Router End-to-End', () => {
     } finally {
       await new Promise<void>((resolve) => goServer.close(() => resolve()));
     }
+  });
+
+  it('fails over to the next provider on HTTP 404 (retired/missing model) without tripping circuit breaker', async () => {
+    upstreamA.setBehavior((_req, _body, res) => {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('404 page not found');
+    });
+    upstreamB.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_404_failover',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'served by backup' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        })
+      );
+    });
+
+    const provA = ctx.store.listProviders().find((p) => p.slug === 'openrouter-a')!;
+    const provB = ctx.store.listProviders().find((p) => p.slug === 'nvidia-b')!;
+    const accA = ctx.store.createAccount({ providerId: provA.id, label: 'MissingModel-A', apiKey: 'sk-a', priority: 1 });
+    const accB = ctx.store.createAccount({ providerId: provB.id, label: 'HasModel-B', apiKey: 'sk-b', priority: 2 });
+
+    const vapi404 = ctx.store.createVirtualApi({
+      name: '404 Failover Pool',
+      slug: 'failover-404',
+      strategy: 'priority-failover',
+      targets: [
+        { accountId: accA.id, weight: 1, order: 0 },
+        { accountId: accB.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+    });
+
+    const res = await fetch(`${routerUrl}/r/failover-404/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapi404.apiKey}` },
+      body: JSON.stringify({ model: 'deepseek-r1', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-deeproute-account'), 'HasModel-B');
+    assert.equal(res.headers.get('x-deeproute-attempts'), '2');
+
+    // MissingModel-A's circuit breaker must still be closed (0 consecutive failures)
+    const runtimeA = ctx.limiter.getAccountRuntime(accA.id, 0, 0);
+    assert.equal(runtimeA.circuitState, 'closed');
+    assert.equal(runtimeA.consecutiveFailures, 0);
   });
 });

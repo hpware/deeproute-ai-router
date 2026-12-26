@@ -51,6 +51,7 @@ function isRetryableStatus(statusCode: number): boolean {
     statusCode === 401 ||
     statusCode === 402 ||
     statusCode === 403 ||
+    statusCode === 404 ||
     statusCode === 408 ||
     statusCode === 429 ||
     statusCode >= 500
@@ -250,15 +251,19 @@ export class ProxyExecutor {
         lastError = outcome.errorMessage;
         lastStatus = outcome.statusCode;
         skippedReasons.push(`${activeCandidate.account.label}:HTTP_${outcome.statusCode}`);
-        const effectiveFailureConfig =
-          activeCandidate.groupCooldownMs && activeCandidate.groupCooldownMs > 0
-            ? { ...globalConfig, rateLimitCooldownMs: activeCandidate.groupCooldownMs }
-            : globalConfig;
-        this.limiter.recordFailure(activeCandidate.account.id, effectiveFailureConfig, {
-          statusCode: outcome.statusCode,
-          retryAfterHeader: outcome.retryAfterHeader,
-          errorMessage: outcome.errorMessage,
-        });
+        // HTTP 404 (model not available on this provider) fails over to the next candidate
+        // without opening the account's circuit breaker or cooling it down for other models.
+        if (outcome.statusCode !== 404) {
+          const effectiveFailureConfig =
+            activeCandidate.groupCooldownMs && activeCandidate.groupCooldownMs > 0
+              ? { ...globalConfig, rateLimitCooldownMs: activeCandidate.groupCooldownMs }
+              : globalConfig;
+          this.limiter.recordFailure(activeCandidate.account.id, effectiveFailureConfig, {
+            statusCode: outcome.statusCode,
+            retryAfterHeader: outcome.retryAfterHeader,
+            errorMessage: outcome.errorMessage,
+          });
+        }
       } catch (err) {
         release();
         const msg = err instanceof Error ? err.message : String(err);
