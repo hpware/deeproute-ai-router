@@ -8,13 +8,13 @@ DeepRoute is a self-hosted, OpenAI-compatible AI router built for **DeepSeek** a
 git clone https://github.com/hpware/deeproute-ai-router.git
 cd deeproute-ai-router
 
-# 1. Create your .env (optional: customize port, admin token, or VPN creds)
+# 1. Create your .env (set DEEPROUTE_ADMIN_BIND to your private LAN/Tailscale IP and optional DEEPROUTE_PUBLIC_URL)
 cp .env.example .env
 
-# 2a. Standard Docker Compose (dashboard + OpenAI proxy on :8787)
+# 2a. Standard Docker Compose (Public OpenAI Proxy on :8787, Private Dashboard on 127.0.0.1:8788)
 ./scripts/install.sh
 
-# 2b. Proxmox node with 5 IP exit interfaces + native WireGuard VPN profiles:
+# 2b. Proxmox node with 5 IP exit interfaces (auto-detects /dev/net/tun):
 #     (Configure Linux policy routing first: sudo bash scripts/setup-multi-nic-pbr.sh)
 ./scripts/install.sh host-nics
 
@@ -23,16 +23,17 @@ cp .env.example .env
 ./scripts/install.sh local
 ```
 
-Or run `docker compose` directly:
+Or run `docker compose` directly (pulls pre-built multi-arch `ghcr.io/hpware/deeproute-ai-router:latest`):
 
 ```bash
 cp .env.example .env
-docker compose up -d --build
+docker compose pull && docker compose up -d
 # or for 5 Proxmox host NICs:
-docker compose -f docker-compose.host-nics.yml up -d --build
+docker compose -f docker-compose.host-nics.yml pull && docker compose -f docker-compose.host-nics.yml up -d
 ```
 
-Open `http://<HOST_IP>:8787` to access the **shadcn/ui** dashboard. See [docs/PROXMOX_DOCKER.md](./docs/PROXMOX_DOCKER.md) for Proxmox VM/LXC and 5-NIC policy routing setup.
+- **Public OpenAI endpoint (`:8787`)**: exposes **only** `/v1/*`, `/r/:slug/v1/*`, and `/health` (safe behind Cloudflare Tunnel / Nginx / Caddy). All `/api/*` and dashboard requests return `404`.
+- **Private Admin Dashboard (`127.0.0.1:8788` by default)**: set `DEEPROUTE_ADMIN_BIND` in `.env` to your private LAN or Tailscale IP to access the **shadcn/ui** dashboard without exposing it publicly. Set `DEEPROUTE_PUBLIC_URL=https://ai.example.com` so copied code snippets show your public domain. See [docs/PROXMOX_DOCKER.md](./docs/PROXMOX_DOCKER.md) for Proxmox VM/LXC and 5-NIC policy routing setup.
 
 ## Key Capabilities
 

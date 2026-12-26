@@ -2,8 +2,12 @@
 # Turnkey installer for DeepRoute AI Router on Docker / Proxmox VE
 # Pulls the pre-built image from GHCR when available, falling back to local build.
 #
+# Architecture (Dual-Port Isolation):
+#   - Public OpenAI Proxy:   port ${DEEPROUTE_PUBLIC_PORT:-8787} (/v1/*, /r/:slug/v1/* ONLY)
+#   - Private Admin UI/API:  ${DEEPROUTE_ADMIN_BIND:-127.0.0.1}:${DEEPROUTE_ADMIN_PORT:-8788}
+#
 # Usage:
-#   ./scripts/install.sh            # Standard Docker Compose (bridge, port 8787)
+#   ./scripts/install.sh            # Standard Docker Compose (bridge)
 #   ./scripts/install.sh host-nics  # 5 Proxmox IP exit interfaces (network_mode: host; auto-detects /dev/net/tun)
 #   ./scripts/install.sh vpn        # Bridge + Gluetun multi-VPN sidecars
 #   ./scripts/install.sh local      # Bridge + Ollama local model sidecar
@@ -30,39 +34,46 @@ fi
 
 if [[ ! -f .env ]]; then
   cp .env.example .env
-  echo "Created .env from .env.example (edit .env anytime to customize port, admin token, or VPNs)."
+  echo "Created .env from .env.example (edit .env to set DEEPROUTE_ADMIN_BIND, DEEPROUTE_PUBLIC_URL, etc.)."
 fi
 
-PORT="$(grep -E '^DEEPROUTE_PORT=' .env | tail -n1 | cut -d= -f2- || true)"
-PORT="${PORT:-8787}"
+read_env() {
+  local key="$1" default="$2" val
+  val="$(grep -E "^${key}=" .env | tail -n1 | cut -d= -f2- || true)"
+  echo "${val:-$default}"
+}
+
+PUBLIC_PORT="$(read_env DEEPROUTE_PUBLIC_PORT 8787)"
+ADMIN_PORT="$(read_env DEEPROUTE_ADMIN_PORT 8788)"
+ADMIN_BIND="$(read_env DEEPROUTE_ADMIN_BIND 127.0.0.1)"
 
 COMPOSE_ARGS=()
 case "$MODE" in
   standard)
-    echo "Starting DeepRoute (standard bridge mode) on port ${PORT}..."
+    echo "Starting DeepRoute (standard bridge mode)..."
     COMPOSE_ARGS=(-f docker-compose.yml)
     ;;
   host-nics)
     if [[ -e /dev/net/tun ]]; then
-      echo "Starting DeepRoute (Proxmox 5-NIC host-network + /dev/net/tun VPN mode) on port ${PORT}..."
+      echo "Starting DeepRoute (Proxmox 5-NIC host-network + /dev/net/tun VPN mode)..."
       COMPOSE_ARGS=(-f docker-compose.host-nics.yml -f docker-compose.tun.yml)
     else
-      echo "Starting DeepRoute (Proxmox 5-NIC host-network mode; /dev/net/tun not present, skipping TUN mount) on port ${PORT}..."
+      echo "Starting DeepRoute (Proxmox 5-NIC host-network mode; /dev/net/tun not present, skipping TUN mount)..."
       echo "  Note: All 5 host NICs work immediately. To enable in-container WireGuard/OpenVPN on a Proxmox LXC,"
       echo "  add /dev/net/tun to /etc/pve/lxc/<CTID>.conf (see docs/PROXMOX_DOCKER.md) and re-run."
       COMPOSE_ARGS=(-f docker-compose.host-nics.yml)
     fi
     ;;
   vpn)
-    echo "Starting DeepRoute + Gluetun multi-VPN sidecars on port ${PORT}..."
+    echo "Starting DeepRoute + Gluetun multi-VPN sidecars..."
     COMPOSE_ARGS=(-f docker-compose.yml --profile vpn)
     ;;
   local)
-    echo "Starting DeepRoute + Ollama local models on port ${PORT}..."
+    echo "Starting DeepRoute + Ollama local models..."
     COMPOSE_ARGS=(-f docker-compose.yml --profile local)
     ;;
   all)
-    echo "Starting DeepRoute + Gluetun VPNs + Ollama local models on port ${PORT}..."
+    echo "Starting DeepRoute + Gluetun VPNs + Ollama local models..."
     COMPOSE_ARGS=(-f docker-compose.yml --profile vpn --profile local)
     ;;
   *)
@@ -86,12 +97,12 @@ fi
 
 echo "Waiting for DeepRoute health check..."
 for _ in $(seq 1 30); do
-  if curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+  if curl -fsS "http://127.0.0.1:${PUBLIC_PORT}/health" >/dev/null 2>&1; then
     echo ""
-    echo "DeepRoute is running!"
-    echo "  Dashboard:    http://127.0.0.1:${PORT}"
-    echo "  OpenAI Proxy: http://127.0.0.1:${PORT}/v1/chat/completions"
-    echo "  Named Routes: http://127.0.0.1:${PORT}/r/<slug>/v1/chat/completions"
+    echo "DeepRoute is running (Split Public/Private Mode)!"
+    echo "  Public OpenAI Proxy:   http://0.0.0.0:${PUBLIC_PORT}/v1/chat/completions"
+    echo "  Public Named Routes:   http://0.0.0.0:${PUBLIC_PORT}/r/<slug>/v1/chat/completions"
+    echo "  Private Admin UI/API:  http://${ADMIN_BIND}:${ADMIN_PORT}"
     exit 0
   fi
   sleep 1

@@ -14,15 +14,15 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8787',
+        target: process.env.VITE_ADMIN_TARGET || 'http://127.0.0.1:8788',
         changeOrigin: true,
       },
       '/v1': {
-        target: 'http://127.0.0.1:8787',
+        target: process.env.VITE_ADMIN_TARGET || 'http://127.0.0.1:8788',
         changeOrigin: true,
       },
       '/r': {
-        target: 'http://127.0.0.1:8787',
+        target: process.env.VITE_ADMIN_TARGET || 'http://127.0.0.1:8788',
         changeOrigin: true,
       },
     },

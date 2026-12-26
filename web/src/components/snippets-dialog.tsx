@@ -1,4 +1,5 @@
 import type { VirtualApi } from '@deeproute/shared';
+import { useRouterData } from '@/components/router-data';
 import { CopyButton } from '@/components/shared';
 import {
   Dialog,
@@ -9,9 +10,10 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { resolvePublicOrigin } from '@/lib/api';
 
-function buildSnippets(vapi: VirtualApi, key: string) {
-  const baseUrl = `${window.location.origin}/r/${vapi.slug}/v1`;
+function buildSnippets(vapi: VirtualApi, key: string, origin: string) {
+  const baseUrl = `${origin}/r/${vapi.slug}/v1`;
   const auth = vapi.requireAuth ? ` \\\n  -H "Authorization: Bearer ${key}"` : '';
   return {
     curl: `curl ${baseUrl}/chat/completions \\
@@ -54,8 +56,10 @@ print(reply.choices[0].message.content)`,
 const LABELS = { curl: 'curl', typescript: 'OpenAI SDK (TypeScript)', python: 'OpenAI SDK (Python)' };
 
 export function SnippetsDialog({ vapi, onClose }: { vapi: VirtualApi; onClose: () => void }) {
-  const real = buildSnippets(vapi, vapi.apiKey);
-  const shown = buildSnippets(vapi, `${vapi.apiKey.slice(0, 6)}••••${vapi.apiKey.slice(-4)}`);
+  const { health } = useRouterData();
+  const origin = resolvePublicOrigin(health.data);
+  const real = buildSnippets(vapi, vapi.apiKey, origin);
+  const shown = buildSnippets(vapi, `${vapi.apiKey.slice(0, 6)}••••${vapi.apiKey.slice(-4)}`, origin);
   const kinds = Object.keys(LABELS) as Array<keyof typeof LABELS>;
 
   return (

@@ -1088,4 +1088,51 @@ describe('DeepRoute AI Router End-to-End', () => {
     });
     assert.equal(badOffPeakRes.status, 400);
   });
+
+  it('isolates public OpenAI proxy from private admin dashboard & /api/* in split server mode', async () => {
+    const splitCtx = await createRouterApp({
+      dbPath: ':memory:',
+      seedDefaults: true,
+      telemetryFlushMs: 0,
+      splitServers: true,
+      publicPort: 8787,
+      adminPort: 8788,
+      publicUrl: 'https://ai.example.com',
+    });
+
+    try {
+      await splitCtx.app.listen({ port: 0, host: '127.0.0.1' });
+      await splitCtx.adminApp!.listen({ port: 0, host: '127.0.0.1' });
+      const pubPort = (splitCtx.app.server.address() as { port: number }).port;
+      const admPort = (splitCtx.adminApp!.server.address() as { port: number }).port;
+      const pubUrl = `http://127.0.0.1:${pubPort}`;
+      const admUrl = `http://127.0.0.1:${admPort}`;
+
+      // Public port exposes /health and /v1/models, NEVER / or /api/*
+      assert.equal((await fetch(`${pubUrl}/health`)).status, 200);
+      assert.equal((await fetch(`${pubUrl}/v1/models`)).status, 200);
+      assert.equal((await fetch(`${pubUrl}/`)).status, 404);
+      assert.equal((await fetch(`${pubUrl}/api/health`)).status, 404);
+      assert.equal((await fetch(`${pubUrl}/api/providers`)).status, 404);
+      assert.equal((await fetch(`${pubUrl}/api/virtual-apis`)).status, 404);
+      assert.equal((await fetch(`${pubUrl}/api/vpn-profiles`)).status, 404);
+
+      // Private admin port serves /api/* and reports split metadata + publicUrl
+      const adminHealthRes = await fetch(`${admUrl}/api/health`);
+      assert.equal(adminHealthRes.status, 200);
+      const adminHealth = (await adminHealthRes.json()) as {
+        splitMode: boolean;
+        publicPort: number;
+        adminPort: number;
+        publicUrl: string;
+      };
+      assert.equal(adminHealth.splitMode, true);
+      assert.equal(adminHealth.publicPort, 8787);
+      assert.equal(adminHealth.adminPort, 8788);
+      assert.equal(adminHealth.publicUrl, 'https://ai.example.com');
+      assert.equal((await fetch(`${admUrl}/api/providers`)).status, 200);
+    } finally {
+      await splitCtx.close();
+    }
+  });
 });

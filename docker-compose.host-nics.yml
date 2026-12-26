@@ -21,8 +21,13 @@ services:
     cap_add:
       - NET_ADMIN
     environment:
+      # Public OpenAI-compatible proxy ONLY (/v1/*, /r/:slug/v1/*, /health) — NO dashboard or /api/*
       - HOST=0.0.0.0
-      - PORT=${DEEPROUTE_PORT:-8787}
+      - PORT=${DEEPROUTE_PUBLIC_PORT:-8787}
+      # Private Admin Dashboard & REST API — bind to 127.0.0.1 or your private Proxmox LAN/Tailscale IP
+      - ADMIN_HOST=${DEEPROUTE_ADMIN_BIND:-127.0.0.1}
+      - ADMIN_PORT=${DEEPROUTE_ADMIN_PORT:-8788}
+      - DEEPROUTE_PUBLIC_URL=${DEEPROUTE_PUBLIC_URL:-}
       - TZ=${TZ:-UTC}
       - DEEPROUTE_ADMIN_TOKEN=${DEEPROUTE_ADMIN_TOKEN:-}
       - DEEPROUTE_DB_PATH=/data/deeproute.sqlite

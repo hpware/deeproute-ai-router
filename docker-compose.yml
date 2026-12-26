@@ -9,10 +9,16 @@ services:
     container_name: deeproute
     restart: unless-stopped
     ports:
-      - "${DEEPROUTE_PORT:-8787}:8787"
+      # Public OpenAI-compatible proxy ONLY (/v1/*, /r/:slug/v1/*, /health) — NO dashboard or /api/*
+      - "${DEEPROUTE_PUBLIC_PORT:-8787}:8787"
+      # Private Admin Dashboard & REST API — bound to localhost or your private LAN/Tailscale IP
+      - "${DEEPROUTE_ADMIN_BIND:-127.0.0.1}:${DEEPROUTE_ADMIN_PORT:-8788}:8788"
     environment:
       - HOST=0.0.0.0
       - PORT=8787
+      - ADMIN_HOST=0.0.0.0
+      - ADMIN_PORT=8788
+      - DEEPROUTE_PUBLIC_URL=${DEEPROUTE_PUBLIC_URL:-}
       - TZ=${TZ:-UTC}
       - DEEPROUTE_ADMIN_TOKEN=${DEEPROUTE_ADMIN_TOKEN:-}
       - DEEPROUTE_DB_PATH=/data/deeproute.sqlite

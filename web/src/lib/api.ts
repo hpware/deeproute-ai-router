@@ -27,6 +27,19 @@ export interface HealthInfo {
   service: string;
   version: string;
   uptimeSec: number;
+  splitMode?: boolean;
+  publicPort?: number | null;
+  adminPort?: number | null;
+  publicUrl?: string | null;
+}
+
+/** Resolves the public OpenAI endpoint origin for displayed URLs and code snippets. */
+export function resolvePublicOrigin(health?: HealthInfo | null): string {
+  if (health?.publicUrl) return health.publicUrl.replace(/\/+$/, '');
+  if (health?.splitMode && health.publicPort) {
+    return `${window.location.protocol}//${window.location.hostname}:${health.publicPort}`;
+  }
+  return window.location.origin;
 }
 
 export interface HostInterface {

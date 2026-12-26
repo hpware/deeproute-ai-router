@@ -14,7 +14,10 @@ import { registerAdminRoutes } from './routes/admin.js';
 import { registerOpenAIRoutes } from './routes/openai.js';
 
 export interface RouterAppContext {
+  /** Primary listener: Public OpenAI proxy when splitServers=true, or combined server otherwise */
   app: FastifyInstance;
+  /** Private Admin Dashboard & REST API listener when splitServers=true */
+  adminApp: FastifyInstance | null;
   store: RouterDatabase;
   limiter: SafetyLimiter;
   egress: EgressManager;
@@ -25,12 +28,55 @@ export interface RouterAppContext {
   close: () => Promise<void>;
 }
 
+const EXPOSED_PROXY_HEADERS = [
+  'x-deeproute-request-id',
+  'x-deeproute-provider',
+  'x-deeproute-account',
+  'x-deeproute-egress',
+  'x-deeproute-egress-ip',
+  'x-deeproute-attempts',
+  'x-deeproute-model',
+  'x-deeproute-data-trains',
+  'x-deeproute-data-stores',
+  'x-deeproute-off-peak',
+];
+
+function createFastifyInstance(logger: boolean): FastifyInstance {
+  return Fastify({
+    logger,
+    bodyLimit: 16 * 1024 * 1024, // Hard ceiling; finer limit enforced by GlobalSafetyConfig
+    keepAliveTimeout: 65_000,
+    requestTimeout: 0, // Streaming LLM reasoning responses can stay open for minutes
+    connectionTimeout: 30_000,
+  });
+}
+
+async function attachDashboardStatic(target: FastifyInstance, webDist?: string): Promise<void> {
+  if (!webDist || !fs.existsSync(webDist)) return;
+  await target.register(fastifyStatic, {
+    root: webDist,
+    prefix: '/',
+    wildcard: false,
+  });
+  target.setNotFoundHandler((req, reply) => {
+    if (req.url.startsWith('/api/') || req.url.startsWith('/v1/') || req.url.startsWith('/r/')) {
+      return reply.status(404).send({ error: 'Not found' });
+    }
+    return reply.sendFile('index.html');
+  });
+}
+
 export async function createRouterApp(options?: {
   dbPath?: string;
   seedDefaults?: boolean;
   telemetryFlushMs?: number;
   webDistPath?: string;
   logger?: boolean;
+  /** When true, `app` serves ONLY OpenAI proxy routes (/v1, /r, /health) and `adminApp` serves the private dashboard & /api/* */
+  splitServers?: boolean;
+  publicPort?: number;
+  adminPort?: number;
+  publicUrl?: string | null;
 }): Promise<RouterAppContext> {
   const dbPath =
     options?.dbPath ??
@@ -44,53 +90,75 @@ export async function createRouterApp(options?: {
   const router = new RoutingEngine(store, limiter);
   const telemetry = new TelemetryService(store, limiter, options?.telemetryFlushMs ?? 1000);
   const proxy = new ProxyExecutor(store, limiter, egress, router, telemetry);
+  const logger = options?.logger ?? false;
 
-  const app = Fastify({
-    logger: options?.logger ?? false,
-    bodyLimit: 16 * 1024 * 1024, // Hard ceiling; finer limit enforced by GlobalSafetyConfig
-    keepAliveTimeout: 65_000,
-    requestTimeout: 0, // Streaming LLM reasoning responses can stay open for minutes
-    connectionTimeout: 30_000,
-  });
+  const endpointMeta = {
+    splitMode: Boolean(options?.splitServers),
+    publicPort: options?.publicPort ?? null,
+    adminPort: options?.adminPort ?? null,
+    publicUrl: options?.publicUrl ?? null,
+  };
 
+  if (options?.splitServers) {
+    // 1. Public OpenAI Proxy Listener (NO /api/* admin endpoints, NO dashboard UI)
+    const publicApp = createFastifyInstance(logger);
+    await publicApp.register(cors, {
+      origin: true,
+      methods: ['GET', 'POST', 'OPTIONS'],
+      exposedHeaders: EXPOSED_PROXY_HEADERS,
+    });
+    publicApp.get('/health', async () => ({ status: 'ok' }));
+    registerOpenAIRoutes(publicApp, { store, proxy });
+    publicApp.setNotFoundHandler((_req, reply) =>
+      reply.status(404).send({ error: { message: 'Not found', type: 'not_found' } })
+    );
+
+    // 2. Private Admin Dashboard Listener (Admin API + UI + same-origin Playground proxy)
+    const adminApp = createFastifyInstance(logger);
+    await adminApp.register(cors, {
+      origin: true,
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      exposedHeaders: EXPOSED_PROXY_HEADERS,
+    });
+    registerAdminRoutes(adminApp, { store, limiter, egress, vpn, telemetry, endpointMeta });
+    registerOpenAIRoutes(adminApp, { store, proxy });
+    await attachDashboardStatic(adminApp, options?.webDistPath);
+
+    return {
+      app: publicApp,
+      adminApp,
+      store,
+      limiter,
+      egress,
+      vpn,
+      router,
+      telemetry,
+      proxy,
+      close: async () => {
+        router.stop();
+        telemetry.stop();
+        egress.destroyAll();
+        await Promise.all([publicApp.close(), adminApp.close()]);
+        store.close();
+      },
+    };
+  }
+
+  // Combined single-listener mode (used by unit tests / single-port setups)
+  const app = createFastifyInstance(logger);
   await app.register(cors, {
     origin: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    exposedHeaders: [
-      'x-deeproute-request-id',
-      'x-deeproute-provider',
-      'x-deeproute-account',
-      'x-deeproute-egress',
-      'x-deeproute-egress-ip',
-      'x-deeproute-attempts',
-      'x-deeproute-model',
-      'x-deeproute-data-trains',
-      'x-deeproute-data-stores',
-      'x-deeproute-off-peak',
-    ],
+    exposedHeaders: EXPOSED_PROXY_HEADERS,
   });
-
-  registerAdminRoutes(app, { store, limiter, egress, vpn, telemetry });
+  app.get('/health', async () => ({ status: 'ok' }));
+  registerAdminRoutes(app, { store, limiter, egress, vpn, telemetry, endpointMeta });
   registerOpenAIRoutes(app, { store, proxy });
-
-  // Serve built shadcn/ui web frontend in production if present
-  const webDist = options?.webDistPath;
-  if (webDist && fs.existsSync(webDist)) {
-    await app.register(fastifyStatic, {
-      root: webDist,
-      prefix: '/',
-      wildcard: false,
-    });
-    app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith('/api/') || req.url.startsWith('/v1/') || req.url.startsWith('/r/')) {
-        return reply.status(404).send({ error: 'Not found' });
-      }
-      return reply.sendFile('index.html');
-    });
-  }
+  await attachDashboardStatic(app, options?.webDistPath);
 
   return {
     app,
+    adminApp: null,
     store,
     limiter,
     egress,

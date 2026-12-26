@@ -213,9 +213,15 @@ export function registerAdminRoutes(
     egress: EgressManager;
     vpn: VpnManager;
     telemetry: TelemetryService;
+    endpointMeta?: {
+      splitMode: boolean;
+      publicPort: number | null;
+      adminPort: number | null;
+      publicUrl: string | null;
+    };
   }
 ): void {
-  const { store, limiter, egress, vpn, telemetry } = deps;
+  const { store, limiter, egress, vpn, telemetry, endpointMeta } = deps;
 
   // Optional Admin API token protection when DEEPROUTE_ADMIN_TOKEN is set
   app.addHook('onRequest', async (req, reply) => {
@@ -238,6 +244,10 @@ export function registerAdminRoutes(
     service: 'deeproute-ai-router',
     version: '1.0.0',
     uptimeSec: Math.floor(process.uptime()),
+    splitMode: endpointMeta?.splitMode ?? false,
+    publicPort: endpointMeta?.publicPort ?? null,
+    adminPort: endpointMeta?.adminPort ?? null,
+    publicUrl: endpointMeta?.publicUrl ?? null,
   }));
 
   app.get('/api/presets', async () => PROVIDER_PRESETS);

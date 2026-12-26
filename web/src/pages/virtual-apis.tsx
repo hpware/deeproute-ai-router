@@ -11,7 +11,7 @@ import { Card, CardContent, CardFooter } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
 import { VirtualApiDialog } from '@/components/virtual-api-dialog';
 import { useAction } from '@/hooks/use-action';
-import { api } from '@/lib/api';
+import { api, resolvePublicOrigin } from '@/lib/api';
 import { formatCompact, plural } from '@/lib/format';
 import { STRATEGIES } from '@/lib/routing';
 
@@ -51,7 +51,7 @@ export default function VirtualApisPage() {
 }
 
 function VirtualApiCard({ vapi, onEdit }: { vapi: VirtualApi; onEdit: () => void }) {
-  const { virtualApis } = useRouterData();
+  const { virtualApis, health } = useRouterData();
   const [showCode, setShowCode] = useState(false);
   const [busy, run] = useAction();
   const mutate = (fn: () => Promise<unknown>, message: string) =>
@@ -60,7 +60,7 @@ function VirtualApiCard({ vapi, onEdit }: { vapi: VirtualApi; onEdit: () => void
       await virtualApis.refresh();
     }, message);
 
-  const baseUrl = `${window.location.origin}/r/${vapi.slug}/v1`;
+  const baseUrl = `${resolvePublicOrigin(health.data)}/r/${vapi.slug}/v1`;
   const strategy =
     vapi.strategy === 'alternating'
       ? vapi.alternateEvery === 1

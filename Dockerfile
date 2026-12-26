@@ -28,6 +28,8 @@ FROM node:24-bookworm-slim AS runner
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=8787
+ENV ADMIN_HOST=0.0.0.0
+ENV ADMIN_PORT=8788
 ENV DEEPROUTE_DB_PATH=/data/deeproute.sqlite
 ENV DEEPROUTE_WEB_DIST=/app/web/dist
 ENV PNPM_HOME="/pnpm"
@@ -55,10 +57,10 @@ COPY --from=builder /app/web/dist ./web/dist
 RUN mkdir -p /data && chown -R node:node /data /app
 
 USER node
-EXPOSE 8787
+EXPOSE 8787 8788
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8787/api/health || exit 1
+  CMD curl -fsS http://127.0.0.1:8787/health || exit 1
 
 CMD ["node", "server/dist/server/src/index.js"]
