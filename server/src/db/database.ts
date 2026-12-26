@@ -321,20 +321,13 @@ export class RouterDatabase {
     if (providerCount === 0) {
       this.createProvider({
         id: 'prov_openrouter_free',
-        name: 'OpenRouter (Free DeepSeek)',
+        name: 'OpenRouter',
         slug: 'openrouter-free',
         category: 'deepseek-free',
         preset: 'openrouter',
         baseUrl: 'https://openrouter.ai/api/v1',
-        defaultModel: 'deepseek/deepseek-r1:free',
-        modelMap: {
-          'deepseek-chat': 'deepseek/deepseek-chat-v3-0324:free',
-          'deepseek-v3': 'deepseek/deepseek-chat-v3-0324:free',
-          'deepseek-v4.1-flash': 'deepseek/deepseek-v4.1-flash:free',
-          'deepseek-v4.1-flash-train': 'deepseek/deepseek-v4.1-flash:free',
-          'deepseek-reasoner': 'deepseek/deepseek-r1:free',
-          'deepseek-r1': 'deepseek/deepseek-r1:free',
-        },
+        defaultModel: '',
+        modelMap: {},
         defaultHeaders: {
           'HTTP-Referer': 'https://deeproute.local',
           'X-Title': 'DeepRoute AI Router',
@@ -353,19 +346,13 @@ export class RouterDatabase {
 
       this.createProvider({
         id: 'prov_nvidia_nim',
-        name: 'NVIDIA NIM (DeepSeek)',
+        name: 'NVIDIA NIM',
         slug: 'nvidia-nim',
         category: 'deepseek-free',
         preset: 'nvidia-nim',
         baseUrl: 'https://integrate.api.nvidia.com/v1',
-        defaultModel: 'deepseek-ai/deepseek-r1',
-        modelMap: {
-          'deepseek-chat': 'deepseek-ai/deepseek-v3.2',
-          'deepseek-v3': 'deepseek-ai/deepseek-v3.2',
-          'deepseek-v4.1-flash': 'deepseek-ai/deepseek-v4.1-flash',
-          'deepseek-reasoner': 'deepseek-ai/deepseek-r1',
-          'deepseek-r1': 'deepseek-ai/deepseek-r1',
-        },
+        defaultModel: '',
+        modelMap: {},
         defaultHeaders: {},
         limits: { rpm: 30 },
         dataPolicy: {
@@ -389,11 +376,7 @@ export class RouterDatabase {
         defaultModel: 'deepseek-chat',
         modelMap: {
           'deepseek-chat': 'deepseek-chat',
-          'deepseek-v3': 'deepseek-chat',
-          'deepseek-v4.1-flash': 'deepseek-v4.1-flash',
-          'deepseek-v4.1-flash-train': 'deepseek-v4.1-flash-train',
           'deepseek-reasoner': 'deepseek-reasoner',
-          'deepseek-r1': 'deepseek-reasoner',
         },
         defaultHeaders: {},
         dataPolicy: {
@@ -414,13 +397,8 @@ export class RouterDatabase {
         category: 'local',
         preset: 'ollama',
         baseUrl: 'http://127.0.0.1:11434/v1',
-        defaultModel: 'deepseek-r1:32b',
-        modelMap: {
-          'deepseek-r1': 'deepseek-r1:32b',
-          'deepseek-reasoner': 'deepseek-r1:32b',
-          'deepseek-chat': 'deepseek-v3',
-          'deepseek-v4.1-flash': 'deepseek-v4.1-flash',
-        },
+        defaultModel: '',
+        modelMap: {},
         defaultHeaders: {},
         limits: { maxConcurrency: 2 },
         dataPolicy: {

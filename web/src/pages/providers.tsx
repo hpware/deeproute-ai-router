@@ -254,8 +254,15 @@ function ProviderCard({
             {!provider.enabled && <Badge variant="warning">Off, not routed</Badge>}
           </div>
           <p className="mt-1 text-xs break-all text-muted-foreground">
-            <span className="font-mono">{provider.baseUrl}</span> · default{' '}
-            <span className="font-mono">{provider.defaultModel}</span> · {plural(aliases, 'model alias', 'model aliases')}
+            <span className="font-mono">{provider.baseUrl}</span> ·{' '}
+            {provider.defaultModel ? (
+              <>
+                default <span className="font-mono">{provider.defaultModel}</span>
+              </>
+            ) : (
+              'pass-through model'
+            )}{' '}
+            · {plural(aliases, 'model alias', 'model aliases')}
             {discoveredCount > 0 && (
               <>
                 {' '}·{' '}

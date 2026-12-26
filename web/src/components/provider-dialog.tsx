@@ -11,7 +11,7 @@ import {
   type ProviderPresetDefinition,
   type RateLimitConfig,
 } from '@deeproute/shared';
-import { ClockIcon } from 'lucide-react';
+import { ClockIcon, PlusIcon, RefreshCwIcon, SearchIcon, Trash2Icon } from 'lucide-react';
 import { LimitsFields } from '@/components/limits-fields';
 import { useRouterData } from '@/components/router-data';
 import { Field, fromPairs, NumberInput, PairEditor, Section, SwitchField, toPairs } from '@/components/shared';
@@ -69,7 +69,32 @@ export function ProviderDialog({
   }));
   const [modelPairs, setModelPairs] = useState(() => toPairs(initial.modelMap));
   const [headerPairs, setHeaderPairs] = useState(() => toPairs(initial.defaultHeaders));
+  const [liveModels, setLiveModels] = useState<string[]>(() => existing?.discoveredModels ?? []);
+  const [modelSearch, setModelSearch] = useState('');
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [probing, runProbe] = useAction();
   const [busy, run] = useAction();
+
+  const fetchLiveModels = () =>
+    void runProbe(async () => {
+      setProbeError(null);
+      const res = await api.probeModelsUrl({
+        baseUrl: form.baseUrl,
+        providerId: existing?.id,
+        preset: form.preset,
+        headers: fromPairs(headerPairs),
+      });
+      if (!res.reachable) {
+        setProbeError(res.error || 'Could not fetch models from endpoint');
+        throw new Error(res.error || 'Could not fetch models from endpoint');
+      }
+      setLiveModels(res.models);
+      if (existing) await providers.refresh();
+    }, 'Fetched live models');
+
+  const filteredLiveModels = liveModels.filter(
+    (m) => !modelSearch.trim() || m.toLowerCase().includes(modelSearch.trim().toLowerCase())
+  );
 
   const limits: RateLimitConfig = form.limits ?? DEFAULT_RATE_LIMITS;
   const dataPolicy: ProviderDataPolicy = form.dataPolicy ?? DEFAULT_PROVIDER_DATA_POLICY;
@@ -179,19 +204,96 @@ export function ProviderDialog({
 
             <Section
               title="Models"
-              description="Map requested aliases (like deepseek-v4.1-flash-train or deepseek-r1) to this provider's exact model ID. Anything not listed uses the default model."
+              description="Leave Default model blank to pass requested model IDs through as-is, or fetch live models from this provider to set a default or alias."
             >
-              <Field label="Default model">
-                {(id) => (
-                  <Input
-                    id={id}
-                    required
-                    className="font-mono text-[13px]"
-                    value={form.defaultModel}
-                    onChange={(e) => set({ defaultModel: e.target.value })}
-                  />
-                )}
-              </Field>
+              <div className="flex flex-wrap items-end gap-2">
+                <Field label="Default model (optional)" className="min-w-0 flex-1">
+                  {(id) => (
+                    <Input
+                      id={id}
+                      placeholder="Pass through requested model"
+                      className="font-mono text-[13px]"
+                      value={form.defaultModel}
+                      onChange={(e) => set({ defaultModel: e.target.value })}
+                    />
+                  )}
+                </Field>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={probing || !form.baseUrl}
+                  onClick={fetchLiveModels}
+                >
+                  <RefreshCwIcon className={probing ? 'animate-spin' : ''} /> Fetch live models
+                </Button>
+              </div>
+
+              {probeError && <p className="text-xs text-critical">{probeError}</p>}
+
+              {liveModels.length > 0 && (
+                <div className="grid gap-2 rounded-lg border bg-muted/30 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      {liveModels.length} live models from provider
+                    </span>
+                    <div className="relative w-48">
+                      <SearchIcon className="pointer-events-none absolute top-2 left-2.5 size-3.5 text-muted-foreground" />
+                      <Input
+                        type="search"
+                        placeholder="Filter (e.g. deepseek)"
+                        className="h-7 pl-8 text-xs"
+                        value={modelSearch}
+                        onChange={(e) => setModelSearch(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex max-h-40 flex-col gap-1 overflow-y-auto pr-1">
+                    {filteredLiveModels.slice(0, 50).map((m) => (
+                      <div
+                        key={m}
+                        className="flex items-center justify-between gap-2 rounded px-2 py-1 text-xs hover:bg-accent/50"
+                      >
+                        <span className="truncate font-mono">{m}</span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            onClick={() => set({ defaultModel: m })}
+                          >
+                            Set default
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            onClick={() =>
+                              setModelPairs((prev) => [
+                                ...prev,
+                                { key: m.split('/').pop() ?? m, value: m },
+                              ])
+                            }
+                          >
+                            <PlusIcon className="size-3" /> Alias
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                    {filteredLiveModels.length === 0 && (
+                      <p className="py-2 text-center text-xs text-muted-foreground">No matching models</p>
+                    )}
+                    {filteredLiveModels.length > 50 && (
+                      <p className="py-1 text-center text-[11px] text-muted-foreground">
+                        Showing first 50 of {filteredLiveModels.length} — type above to narrow
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <PairEditor
                 pairs={modelPairs}
                 onChange={setModelPairs}
@@ -199,6 +301,19 @@ export function ProviderDialog({
                 valueLabel="Provider model ID"
                 addLabel="Add model alias"
               />
+              {modelPairs.length > 0 && (
+                <div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2 text-xs text-muted-foreground"
+                    onClick={() => setModelPairs([])}
+                  >
+                    <Trash2Icon className="size-3.5" /> Clear all aliases
+                  </Button>
+                </div>
+              )}
             </Section>
 
             <Section

@@ -100,13 +100,21 @@ function extractModelIds(payload: unknown): string[] {
   return Array.from(new Set(models));
 }
 
-export async function discoverLocalModels(
-  store: RouterDatabase,
-  provider: Provider,
-  egress?: EgressManager
-): Promise<LocalDiscoveryResult> {
+export async function probeModelsAtUrl(options: {
+  baseUrl: string;
+  preset?: string;
+  headers?: Record<string, string>;
+  egress?: EgressManager;
+  egressProfile?: ReturnType<RouterDatabase['getEgressProfile']>;
+}): Promise<{
+  reachable: boolean;
+  latencyMs: number;
+  models: string[];
+  sourceUrl?: string;
+  error?: string;
+}> {
   const started = Date.now();
-  const base = provider.baseUrl.replace(/\/+$/, '');
+  const base = options.baseUrl.replace(/\/+$/, '');
   const urlsToTry: string[] = [];
   const addUrl = (u: string) => {
     if (!urlsToTry.includes(u)) urlsToTry.push(u);
@@ -116,18 +124,56 @@ export async function discoverLocalModels(
   try {
     origin = new URL(base).origin;
   } catch {
-    origin = null;
+    return {
+      reachable: false,
+      latencyMs: 0,
+      models: [],
+      error: `Invalid Base URL: ${options.baseUrl}`,
+    };
   }
 
-  if (provider.preset === 'ollama' && origin) {
+  if (options.preset === 'ollama') {
     addUrl(`${origin}/api/tags`);
   }
   addUrl(`${base}/models`);
-  if (origin) {
-    addUrl(`${origin}/api/models`);
-    addUrl(`${origin}/v1/models`);
+  addUrl(`${origin}/api/models`);
+  addUrl(`${origin}/v1/models`);
+
+  let lastError = 'Unreachable';
+
+  for (const url of urlsToTry) {
+    try {
+      const targetUrl = new URL(url);
+      const agent =
+        options.egress && options.egressProfile && options.egressProfile.enabled
+          ? options.egress.getAgentForUrl(options.egressProfile, targetUrl)
+          : undefined;
+      const payload = await fetchJson(url, { headers: options.headers, agent });
+      const uniqueModels = extractModelIds(payload);
+      return {
+        reachable: true,
+        latencyMs: Date.now() - started,
+        models: uniqueModels,
+        sourceUrl: url,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
   }
 
+  return {
+    reachable: false,
+    latencyMs: Date.now() - started,
+    models: [],
+    error: lastError,
+  };
+}
+
+export async function discoverLocalModels(
+  store: RouterDatabase,
+  provider: Provider,
+  egress?: EgressManager
+): Promise<LocalDiscoveryResult> {
   // Use an enabled account's API key, headers, and pinned egress profile when available
   const accounts = store
     .listAccounts()
@@ -147,49 +193,40 @@ export async function discoverLocalModels(
       ? store.getEgressProfile(authAccount.egressProfileId)
       : null;
 
-  let lastError = 'Unreachable';
+  const probed = await probeModelsAtUrl({
+    baseUrl: provider.baseUrl,
+    preset: provider.preset,
+    headers,
+    egress,
+    egressProfile,
+  });
 
-  for (const url of urlsToTry) {
-    try {
-      const targetUrl = new URL(url);
-      const agent =
-        egress && egressProfile && egressProfile.enabled
-          ? egress.getAgentForUrl(egressProfile, targetUrl)
-          : undefined;
-      const payload = await fetchJson(url, { headers, agent });
-      const uniqueModels = extractModelIds(payload);
-
-      const latencyMs = Date.now() - started;
-      store.updateProvider(provider.id, {
-        discoveredModels: uniqueModels,
-        lastHealthCheckAt: new Date().toISOString(),
-        lastHealthStatus: 'healthy',
-        lastLatencyMs: latencyMs,
-      });
-
-      return {
-        providerId: provider.id,
-        reachable: true,
-        latencyMs,
-        models: uniqueModels,
-      };
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-    }
+  if (probed.reachable) {
+    store.updateProvider(provider.id, {
+      discoveredModels: probed.models,
+      lastHealthCheckAt: new Date().toISOString(),
+      lastHealthStatus: 'healthy',
+      lastLatencyMs: probed.latencyMs,
+    });
+    return {
+      providerId: provider.id,
+      reachable: true,
+      latencyMs: probed.latencyMs,
+      models: probed.models,
+    };
   }
 
-  const latencyMs = Date.now() - started;
   store.updateProvider(provider.id, {
     lastHealthCheckAt: new Date().toISOString(),
     lastHealthStatus: 'offline',
-    lastLatencyMs: latencyMs,
+    lastLatencyMs: probed.latencyMs,
   });
 
   return {
     providerId: provider.id,
     reachable: false,
-    latencyMs,
+    latencyMs: probed.latencyMs,
     models: [],
-    error: lastError,
+    error: probed.error,
   };
 }

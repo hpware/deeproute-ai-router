@@ -6,7 +6,7 @@ import { PROVIDER_PRESETS } from '../db/presets.js';
 import type { TelemetryService } from '../db/telemetry.js';
 import type { EgressManager } from '../engine/egress.js';
 import type { SafetyLimiter } from '../engine/limiter.js';
-import { discoverLocalModels } from '../engine/local.js';
+import { discoverLocalModels, probeModelsAtUrl } from '../engine/local.js';
 import {
   buildPolicyRoutedWgQuickConfig,
   generateGluetunServiceYaml,
@@ -89,7 +89,7 @@ const providerCreateSchema = z.object({
     'custom',
   ]),
   baseUrl: z.string().url(),
-  defaultModel: z.string().min(1),
+  defaultModel: z.string().max(200).optional().default(''),
   modelMap: z.record(z.string(), z.string()).optional(),
   defaultHeaders: z.record(z.string(), z.string()).optional(),
   supportsStreaming: z.boolean().optional(),
@@ -297,6 +297,31 @@ export function registerAdminRoutes(
     });
     await Promise.all(workers);
     return { refreshed: results.length, results };
+  });
+
+  app.post('/api/models/probe-url', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      baseUrl?: string;
+      providerId?: string;
+      preset?: string;
+      headers?: Record<string, string>;
+    };
+    if (body.providerId) {
+      const provider = store.getProvider(body.providerId);
+      if (provider) {
+        const res = await discoverLocalModels(store, provider, egress);
+        return res;
+      }
+    }
+    if (!body.baseUrl || typeof body.baseUrl !== 'string') {
+      return reply.status(400).send({ error: 'baseUrl is required' });
+    }
+    return probeModelsAtUrl({
+      baseUrl: body.baseUrl,
+      preset: body.preset,
+      headers: body.headers,
+      egress,
+    });
   });
 
   // -------------------- Analytics & Logs --------------------

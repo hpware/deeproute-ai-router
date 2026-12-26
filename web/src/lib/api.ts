@@ -217,6 +217,19 @@ export const api = {
   models: () => request<ModelsCatalog>('GET', '/api/models'),
   refreshAllModels: () =>
     request<{ refreshed: number; results: LocalDiscoveryResult[] }>('POST', '/api/models/refresh'),
+  probeModelsUrl: (input: {
+    baseUrl: string;
+    providerId?: string;
+    preset?: string;
+    headers?: Record<string, string>;
+  }) =>
+    request<{
+      reachable: boolean;
+      latencyMs: number;
+      models: string[];
+      sourceUrl?: string;
+      error?: string;
+    }>('POST', '/api/models/probe-url', input),
 
   overview: (hours = 24) =>
     request<AnalyticsOverview>('GET', `/api/analytics/overview?hours=${hours}`),
