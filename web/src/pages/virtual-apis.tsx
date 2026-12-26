@@ -51,7 +51,7 @@ export default function VirtualApisPage() {
 }
 
 function VirtualApiCard({ vapi, onEdit }: { vapi: VirtualApi; onEdit: () => void }) {
-  const { virtualApis, health } = useRouterData();
+  const { virtualApis, subscriptionGroups, health } = useRouterData();
   const [showCode, setShowCode] = useState(false);
   const [busy, run] = useAction();
   const mutate = (fn: () => Promise<unknown>, message: string) =>
@@ -59,6 +59,10 @@ function VirtualApiCard({ vapi, onEdit }: { vapi: VirtualApi; onEdit: () => void
       await fn();
       await virtualApis.refresh();
     }, message);
+
+  const attachedGroups = (vapi.groupIds ?? [])
+    .map((id) => subscriptionGroups.data?.find((g) => g.id === id))
+    .filter((g): g is NonNullable<typeof g> => Boolean(g));
 
   const baseUrl = `${resolvePublicOrigin(health.data)}/r/${vapi.slug}/v1`;
   const strategy =
@@ -76,6 +80,11 @@ function VirtualApiCard({ vapi, onEdit }: { vapi: VirtualApi; onEdit: () => void
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-[15px] font-semibold">{vapi.name}</h2>
               <Badge>{strategy}</Badge>
+              {attachedGroups.map((g) => (
+                <Badge key={g.id} variant="outline">
+                  {g.name} ({g.accountIds.length})
+                </Badge>
+              ))}
               {vapi.privacyMode === 'no-training' && <Badge variant="good">No-training lock</Badge>}
               {vapi.privacyMode === 'zdr-only' && <Badge variant="good">ZDR / local only</Badge>}
               {!vapi.requireAuth && <Badge variant="warning">No key required</Badge>}

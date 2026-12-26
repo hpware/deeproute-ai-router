@@ -66,6 +66,23 @@ function safeHeaderValue(value: string): string {
   return /^[\x20-\x7E]*$/.test(value) ? value : encodeURIComponent(value);
 }
 
+function extractSessionKey(
+  request: FastifyRequest,
+  rawBody: Record<string, unknown>
+): string | null {
+  const hSession = request.headers['x-session-id'] ?? request.headers['anthropic-session-id'];
+  if (typeof hSession === 'string' && hSession.trim()) return hSession.trim().slice(0, 160);
+  if (typeof rawBody.prompt_cache_key === 'string' && rawBody.prompt_cache_key.trim()) {
+    return rawBody.prompt_cache_key.trim().slice(0, 160);
+  }
+  const meta = rawBody.metadata;
+  if (meta && typeof meta === 'object') {
+    const uid = (meta as { user_id?: unknown }).user_id;
+    if (typeof uid === 'string' && uid.trim()) return uid.trim().slice(0, 160);
+  }
+  return null;
+}
+
 export class ProxyExecutor {
   constructor(
     private readonly store: RouterDatabase,
@@ -79,7 +96,7 @@ export class ProxyExecutor {
     request: FastifyRequest,
     reply: FastifyReply,
     vapi: VirtualApi,
-    endpointPath: '/chat/completions' | '/completions' | '/embeddings'
+    endpointPath: '/chat/completions' | '/completions' | '/embeddings' | '/messages' | '/responses'
   ): Promise<void> {
     const requestId = `req_${crypto.randomBytes(8).toString('hex')}`;
     const startedAt = Date.now();
@@ -134,9 +151,10 @@ export class ProxyExecutor {
         ? rawBody.model.trim()
         : 'deepseek-chat';
     const isStream = Boolean(rawBody.stream) && endpointPath !== '/embeddings';
+    const sessionKey = extractSessionKey(request, rawBody);
 
     // 4. Select ordered route candidates
-    const candidates = this.router.selectCandidates(vapi, requestedModel);
+    const candidates = this.router.selectCandidates(vapi, requestedModel, Date.now(), sessionKey);
     if (candidates.length === 0) {
       reply.status(503).send({
         error: {
@@ -195,6 +213,8 @@ export class ProxyExecutor {
           vapi,
           candidate: activeCandidate,
           endpointPath,
+          incomingHeaders: request.headers,
+          sessionKey,
           rawBody,
           serialized,
           requestedModel,
@@ -211,14 +231,30 @@ export class ProxyExecutor {
         release();
 
         if (outcome.handled) {
+          if (
+            sessionKey &&
+            activeCandidate.groupId &&
+            activeCandidate.groupSessionAffinity
+          ) {
+            this.router.bindSession(
+              activeCandidate.groupId,
+              sessionKey,
+              activeCandidate.account.id,
+              activeCandidate.groupSessionTtlSec
+            );
+          }
           return;
         }
 
         // Retryable pre-stream failure -> record failure & continue to next candidate
         lastError = outcome.errorMessage;
         lastStatus = outcome.statusCode;
-        skippedReasons.push(`${candidate.account.label}:HTTP_${outcome.statusCode}`);
-        this.limiter.recordFailure(candidate.account.id, globalConfig, {
+        skippedReasons.push(`${activeCandidate.account.label}:HTTP_${outcome.statusCode}`);
+        const effectiveFailureConfig =
+          activeCandidate.groupCooldownMs && activeCandidate.groupCooldownMs > 0
+            ? { ...globalConfig, rateLimitCooldownMs: activeCandidate.groupCooldownMs }
+            : globalConfig;
+        this.limiter.recordFailure(activeCandidate.account.id, effectiveFailureConfig, {
           statusCode: outcome.statusCode,
           retryAfterHeader: outcome.retryAfterHeader,
           errorMessage: outcome.errorMessage,
@@ -280,6 +316,8 @@ export class ProxyExecutor {
     vapi: VirtualApi;
     candidate: RouteCandidate;
     endpointPath: string;
+    incomingHeaders: FastifyRequest['headers'];
+    sessionKey: string | null;
     rawBody: Record<string, unknown>;
     serialized?: string;
     requestedModel: string;
@@ -298,6 +336,7 @@ export class ProxyExecutor {
       vapi,
       candidate,
       endpointPath,
+      incomingHeaders,
       rawBody,
       requestedModel,
       isStream,
@@ -332,8 +371,14 @@ export class ProxyExecutor {
       }
     }
 
-    // Request stream usage metrics when supported by OpenAI-compatible servers
-    if (isStream && upstreamBody.stream_options === undefined && !candidate.provider.isLocal) {
+    // Request stream usage metrics when supported by OpenAI chat/completions servers
+    // (never inject stream_options on Anthropic /messages or OpenAI /responses)
+    if (
+      isStream &&
+      (endpointPath === '/chat/completions' || endpointPath === '/completions') &&
+      upstreamBody.stream_options === undefined &&
+      !candidate.provider.isLocal
+    ) {
       upstreamBody.stream_options = { include_usage: true };
     }
 
@@ -359,8 +404,29 @@ export class ProxyExecutor {
       ...candidate.account.customHeaders,
     };
 
+    // Forward Anthropic protocol headers on /messages requests
+    if (endpointPath === '/messages') {
+      for (const hName of ['anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access']) {
+        const val = incomingHeaders[hName];
+        if (typeof val === 'string' && val.trim() && !headers[hName]) {
+          headers[hName] = val.trim();
+        }
+      }
+      if (!headers['anthropic-version']) {
+        headers['anthropic-version'] = '2023-06-01';
+      }
+    }
+
     if (candidate.account.apiKey) {
-      headers.Authorization = `Bearer ${candidate.account.apiKey}`;
+      const isAnthropicApiKey =
+        (endpointPath === '/messages' || candidate.provider.apiFormat === 'anthropic') &&
+        candidate.account.authType !== 'oauth-sub' &&
+        candidate.account.apiKey.startsWith('sk-ant-api');
+      if (isAnthropicApiKey) {
+        headers['x-api-key'] = candidate.account.apiKey;
+      } else {
+        headers.Authorization = `Bearer ${candidate.account.apiKey}`;
+      }
     }
 
     const totalTimeoutMs =
@@ -435,6 +501,7 @@ export class ProxyExecutor {
             'x-deeproute-request-id': requestId,
             'x-deeproute-provider': safeHeaderValue(candidate.provider.name),
             'x-deeproute-account': safeHeaderValue(candidate.account.label),
+            ...(candidate.groupName ? { 'x-deeproute-group': safeHeaderValue(candidate.groupName) } : {}),
             'x-deeproute-egress': safeHeaderValue(egressName),
             'x-deeproute-egress-ip': safeHeaderValue(egressIp),
             'x-deeproute-attempts': String(attemptsMade),
@@ -482,7 +549,12 @@ export class ProxyExecutor {
                       prompt_tokens?: number;
                       completion_tokens?: number;
                       total_tokens?: number;
+                      input_tokens?: number;
+                      output_tokens?: number;
                     };
+                    message?: { usage?: { input_tokens?: number; output_tokens?: number } };
+                    response?: { usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } };
+                    delta?: { text?: string; thinking?: string };
                     choices?: Array<{
                       delta?: { content?: string; reasoning_content?: string };
                       text?: string;
@@ -494,6 +566,22 @@ export class ProxyExecutor {
                       completionTokens: Number(parsed.usage.completion_tokens ?? 0),
                       totalTokens: Number(parsed.usage.total_tokens ?? 0),
                     };
+                  } else if (parsed.message?.usage && typeof parsed.message.usage.input_tokens === 'number') {
+                    const pt = Number(parsed.message.usage.input_tokens ?? 0);
+                    const ct = Number(parsed.message.usage.output_tokens ?? 0);
+                    observedUsage = { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct };
+                  } else if (parsed.usage && typeof parsed.usage.output_tokens === 'number') {
+                    const pt = Number(parsed.usage.input_tokens ?? observedUsage?.promptTokens ?? 0);
+                    const ct = Number(parsed.usage.output_tokens ?? 0);
+                    observedUsage = { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct };
+                  } else if (parsed.response?.usage) {
+                    const pt = Number(parsed.response.usage.input_tokens ?? 0);
+                    const ct = Number(parsed.response.usage.output_tokens ?? 0);
+                    observedUsage = {
+                      promptTokens: pt,
+                      completionTokens: ct,
+                      totalTokens: Number(parsed.response.usage.total_tokens ?? pt + ct),
+                    };
                   }
                   const choice = parsed.choices?.[0];
                   if (choice?.delta?.content) streamedChars += choice.delta.content.length;
@@ -501,6 +589,8 @@ export class ProxyExecutor {
                     streamedChars += choice.delta.reasoning_content.length;
                   }
                   if (choice?.text) streamedChars += choice.text.length;
+                  if (parsed.delta?.text) streamedChars += parsed.delta.text.length;
+                  if (parsed.delta?.thinking) streamedChars += parsed.delta.thinking.length;
                 } catch {
                   // ignore partial or non-JSON SSE comments
                 }
@@ -600,26 +690,39 @@ export class ProxyExecutor {
                   prompt_tokens?: number;
                   completion_tokens?: number;
                   total_tokens?: number;
+                  input_tokens?: number;
+                  output_tokens?: number;
                 };
                 choices?: Array<{
                   message?: { content?: string; reasoning_content?: string };
                   text?: string;
                 }>;
+                content?: Array<{ text?: string }>;
+                output_text?: string;
                 error?: { message?: string };
               };
               if (statusCode >= 200 && statusCode < 300) {
                 if (parsed.usage && typeof parsed.usage.total_tokens === 'number') {
                   usage = {
-                    promptTokens: Number(parsed.usage.prompt_tokens ?? 0),
-                    completionTokens: Number(parsed.usage.completion_tokens ?? 0),
+                    promptTokens: Number(parsed.usage.prompt_tokens ?? parsed.usage.input_tokens ?? 0),
+                    completionTokens: Number(parsed.usage.completion_tokens ?? parsed.usage.output_tokens ?? 0),
                     totalTokens: Number(parsed.usage.total_tokens ?? 0),
                   };
+                } else if (
+                  parsed.usage &&
+                  (typeof parsed.usage.input_tokens === 'number' || typeof parsed.usage.output_tokens === 'number')
+                ) {
+                  const pt = Number(parsed.usage.input_tokens ?? 0);
+                  const ct = Number(parsed.usage.output_tokens ?? 0);
+                  usage = { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct };
                 } else {
                   const pt = estimatePromptTokens(rawBody);
                   const contentText =
                     (parsed.choices?.[0]?.message?.content ?? '') +
                     (parsed.choices?.[0]?.message?.reasoning_content ?? '') +
-                    (parsed.choices?.[0]?.text ?? '');
+                    (parsed.choices?.[0]?.text ?? '') +
+                    (parsed.content?.map((c) => c.text ?? '').join('') ?? '') +
+                    (parsed.output_text ?? '');
                   const ct = estimateTokensFromText(contentText);
                   usage = { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct };
                 }

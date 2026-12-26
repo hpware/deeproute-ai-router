@@ -1359,4 +1359,245 @@ describe('DeepRoute AI Router End-to-End', () => {
       await new Promise<void>((resolve) => cfServer.close(() => resolve()));
     }
   });
+
+  it('groups Claude Subs and GPT/Codex Subs (CLIProxyAPI import, fill-first, session affinity, /v1/messages & /v1/responses)', async () => {
+    // Mock upstream handling both Anthropic /v1/messages and OpenAI /v1/responses
+    let claudeSub1429 = false;
+    const claudeHits: Array<{ auth: string; version: string | undefined; model: string }> = [];
+    const gptHits: Array<{ auth: string; path: string; model: string }> = [];
+
+    const subUpstream = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        const auth = String(req.headers.authorization ?? req.headers['x-api-key'] ?? '');
+        const urlPath = req.url ?? '';
+
+        if (urlPath.endsWith('/messages')) {
+          claudeHits.push({
+            auth,
+            version: req.headers['anthropic-version'] as string | undefined,
+            model: String(body.model ?? ''),
+          });
+          // Simulate Sub #1 hitting rate limit once toggled
+          if (claudeSub1429 && auth.includes('claude-oauth-sub-1')) {
+            res.writeHead(429, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: '429 sub1' } }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'msg_123',
+              type: 'message',
+              role: 'assistant',
+              model: body.model,
+              content: [{ type: 'text', text: 'Hello from Claude Sub' }],
+              usage: { input_tokens: 120, output_tokens: 45 },
+            })
+          );
+          return;
+        }
+
+        if (urlPath.endsWith('/responses')) {
+          gptHits.push({ auth, path: urlPath, model: String(body.model ?? '') });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'resp_456',
+              object: 'response',
+              model: body.model,
+              output: [{ type: 'message', content: [{ type: 'output_text', text: 'Hello from GPT Sub' }] }],
+              usage: { input_tokens: 80, output_tokens: 20, total_tokens: 100 },
+            })
+          );
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => subUpstream.listen(0, '127.0.0.1', resolve));
+    const port = (subUpstream.address() as { port: number }).port;
+
+    try {
+      // Create mock Anthropic & OpenAI providers pointing to local test server
+      const claudeProv = ctx.store.createProvider({
+        name: 'Anthropic / Claude Subs',
+        slug: 'claude-subs-test',
+        category: 'cloud-api',
+        preset: 'anthropic',
+        apiFormat: 'anthropic',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        defaultModel: '',
+        defaultHeaders: { 'anthropic-version': '2023-06-01' },
+      });
+      const gptProv = ctx.store.createProvider({
+        name: 'OpenAI / GPT Codex Subs',
+        slug: 'gpt-subs-test',
+        category: 'cloud-api',
+        preset: 'openai',
+        apiFormat: 'openai',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        defaultModel: '',
+      });
+
+      // 1. Import CLIProxyAPI auth JSON payloads for 2 Claude subs + 2 GPT/Codex subs
+      const importClaudeRes = await fetch(`${routerUrl}/api/subscription-groups/import-cliproxy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: claudeProv.id,
+          items: [
+            {
+              filename: 'claude-sub1.json',
+              content: JSON.stringify({
+                type: 'claude',
+                email: 'alice@claude.test',
+                access_token: 'claude-oauth-sub-1',
+              }),
+            },
+            {
+              filename: 'claude-sub2.json',
+              content: JSON.stringify({
+                type: 'claude',
+                email: 'bob@claude.test',
+                access_token: 'claude-oauth-sub-2',
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(importClaudeRes.status, 201);
+      const importClaude = (await importClaudeRes.json()) as {
+        importedCount: number;
+        imported: Array<{ groupId: string; family: string; accountId: string }>;
+      };
+      assert.equal(importClaude.importedCount, 2);
+      assert.equal(importClaude.imported[0]!.family, 'claude');
+      const claudeGroupId = importClaude.imported[0]!.groupId;
+      assert.equal(importClaude.imported[1]!.groupId, claudeGroupId);
+
+      const importGptRes = await fetch(`${routerUrl}/api/subscription-groups/import-cliproxy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: gptProv.id,
+          items: [
+            {
+              filename: 'codex-sub1.json',
+              content: JSON.stringify({
+                type: 'codex',
+                email: 'dev1@openai.test',
+                token: { access_token: 'gpt-oauth-sub-1' },
+              }),
+            },
+            {
+              filename: 'codex-sub2.json',
+              content: JSON.stringify({
+                type: 'codex',
+                email: 'dev2@openai.test',
+                token: { access_token: 'gpt-oauth-sub-2' },
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(importGptRes.status, 201);
+      const importGpt = (await importGptRes.json()) as {
+        importedCount: number;
+        imported: Array<{ groupId: string; family: string }>;
+      };
+      assert.equal(importGpt.importedCount, 2);
+      assert.equal(importGpt.imported[0]!.family, 'gpt');
+      const gptGroupId = importGpt.imported[0]!.groupId;
+
+      // 2. Attach BOTH Claude Subs and GPT Subs to one unified Virtual API
+      const unifiedVapi = ctx.store.createVirtualApi({
+        name: 'CLIProxy Unified Subs',
+        slug: 'unified-subs',
+        strategy: 'fill-first',
+        groupIds: [claudeGroupId, gptGroupId],
+        fallbackToLocal: false,
+      });
+
+      // 3. Claude Code /v1/messages requests -> route to Claude Subs, fill-first + sticky session on Sub #1
+      for (let turn = 1; turn <= 2; turn++) {
+        const res = await fetch(`${routerUrl}/r/unified-subs/v1/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${unifiedVapi.apiKey}`,
+            'anthropic-version': '2023-06-01',
+            'x-session-id': 'claude-code-sess-42',
+          },
+          body: JSON.stringify({
+            model: 'claude-sonnet-4-6',
+            max_tokens: 256,
+            messages: [{ role: 'user', content: `Turn ${turn}` }],
+          }),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(decodeURIComponent(res.headers.get('x-deeproute-group') || ''), 'Claude Subs');
+        assert.equal(
+          decodeURIComponent(res.headers.get('x-deeproute-account') || ''),
+          'Claude (alice@claude.test)'
+        );
+      }
+      assert.equal(claudeHits.length, 2);
+      assert.equal(claudeHits[0]!.version, '2023-06-01');
+      assert.equal(claudeHits[0]!.auth, 'Bearer claude-oauth-sub-1');
+      assert.equal(claudeHits[1]!.auth, 'Bearer claude-oauth-sub-1');
+
+      // 4. Simulate 429 on Claude Sub #1 -> automatic failover to Claude Sub #2 in the same request!
+      claudeSub1429 = true;
+      const spilloverRes = await fetch(`${routerUrl}/r/unified-subs/v1/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${unifiedVapi.apiKey}`,
+          'anthropic-version': '2023-06-01',
+          'x-session-id': 'claude-code-sess-42',
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-6',
+          max_tokens: 256,
+          messages: [{ role: 'user', content: 'Turn 3 spillover' }],
+        }),
+      });
+      assert.equal(spilloverRes.status, 200);
+      assert.equal(
+        decodeURIComponent(spilloverRes.headers.get('x-deeproute-account') || ''),
+        'Claude (bob@claude.test)'
+      );
+      assert.equal(spilloverRes.headers.get('x-deeproute-attempts'), '2');
+
+      // 5. Codex / OpenAI /v1/responses request on the SAME Virtual API -> matches GPT / Codex Subs!
+      const codexRes = await fetch(`${routerUrl}/r/unified-subs/v1/responses`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${unifiedVapi.apiKey}`,
+          'x-session-id': 'codex-sess-99',
+        },
+        body: JSON.stringify({
+          model: 'gpt-5.3-codex',
+          input: 'Write a hello world',
+        }),
+      });
+      assert.equal(codexRes.status, 200);
+      assert.equal(decodeURIComponent(codexRes.headers.get('x-deeproute-group') || ''), 'GPT / Codex Subs');
+      assert.equal(
+        decodeURIComponent(codexRes.headers.get('x-deeproute-account') || ''),
+        'GPT (dev1@openai.test)'
+      );
+      assert.equal(gptHits.length, 1);
+      assert.equal(gptHits[0]!.auth, 'Bearer gpt-oauth-sub-1');
+    } finally {
+      await new Promise<void>((resolve) => subUpstream.close(() => resolve()));
+    }
+  });
 });

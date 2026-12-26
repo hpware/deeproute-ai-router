@@ -25,6 +25,10 @@ export const STRATEGIES: Record<RoutingStrategy, { label: string; summary: strin
     label: 'Local first',
     summary: 'Fills local models first and spills over to cloud accounts.',
   },
+  'fill-first': {
+    label: 'Fill first (CLIProxyAPI)',
+    summary: 'Drains the first account for prompt cache hits before spilling to the next.',
+  },
 };
 
 export const STRATEGY_ORDER = Object.keys(STRATEGIES) as RoutingStrategy[];
@@ -111,6 +115,8 @@ export function predictSequence(
       const first = primary.find((l) => l.account.isLocal) ?? primary[0]!;
       return steps.map(() => first.index);
     }
+    case 'fill-first':
+      return steps.map(() => primary[0]!.index);
     case 'least-loaded':
       return n === 1 ? steps.map(() => primary[0]!.index) : null;
   }

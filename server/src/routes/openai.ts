@@ -97,7 +97,7 @@ export function registerOpenAIRoutes(
   const handle = async (
     req: FastifyRequest,
     reply: FastifyReply,
-    endpointPath: '/chat/completions' | '/completions' | '/embeddings',
+    endpointPath: '/chat/completions' | '/completions' | '/embeddings' | '/messages' | '/responses',
     slug?: string
   ) => {
     const resolved = resolveVirtualApi(store, req, slug);
@@ -112,11 +112,13 @@ export function registerOpenAIRoutes(
     await proxy.handleProxyRequest(req, reply, resolved.vapi, endpointPath);
   };
 
-  // Standard OpenAI paths (authenticated via Virtual API key)
+  // Standard OpenAI, Anthropic (/v1/messages), and Codex Responses (/v1/responses) paths
   app.get('/v1/models', async () => buildModelsList(store));
   app.post('/v1/chat/completions', async (req, reply) => handle(req, reply, '/chat/completions'));
   app.post('/v1/completions', async (req, reply) => handle(req, reply, '/completions'));
   app.post('/v1/embeddings', async (req, reply) => handle(req, reply, '/embeddings'));
+  app.post('/v1/messages', async (req, reply) => handle(req, reply, '/messages'));
+  app.post('/v1/responses', async (req, reply) => handle(req, reply, '/responses'));
 
   // Named Virtual API slug paths (/r/:slug/v1/*)
   app.get('/r/:slug/v1/models', async (req, reply) => {
@@ -143,5 +145,15 @@ export function registerOpenAIRoutes(
   app.post('/r/:slug/v1/embeddings', async (req, reply) => {
     const { slug } = req.params as { slug: string };
     return handle(req, reply, '/embeddings', slug);
+  });
+
+  app.post('/r/:slug/v1/messages', async (req, reply) => {
+    const { slug } = req.params as { slug: string };
+    return handle(req, reply, '/messages', slug);
+  });
+
+  app.post('/r/:slug/v1/responses', async (req, reply) => {
+    const { slug } = req.params as { slug: string };
+    return handle(req, reply, '/responses', slug);
   });
 }

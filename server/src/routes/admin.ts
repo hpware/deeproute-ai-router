@@ -83,6 +83,9 @@ const providerCreateSchema = z.object({
     'nvidia-nim',
     'chutes',
     'cloudflare',
+    'cliproxyapi',
+    'anthropic',
+    'openai',
     'groq',
     'cerebras',
     'sambanova',
@@ -94,6 +97,7 @@ const providerCreateSchema = z.object({
     'llamacpp',
     'custom',
   ]),
+  apiFormat: z.enum(['openai', 'anthropic', 'cliproxyapi']).optional(),
   baseUrl: z
     .string()
     .min(1)
@@ -123,6 +127,9 @@ const accountCreateSchema = z.object({
   providerId: z.string().min(1),
   label: z.string().min(1).max(120),
   apiKey: z.string().optional(),
+  authType: z.enum(['api-key', 'oauth-sub']).optional(),
+  accountEmail: z.string().max(160).nullable().optional(),
+  tokenExpiresAt: z.string().max(64).nullable().optional(),
   externalAccountId: z.string().max(120).nullable().optional(),
   egressProfileId: z.string().nullable().optional(),
   customHeaders: z.record(z.string(), z.string()).optional(),
@@ -157,6 +164,7 @@ const virtualApiCreateSchema = z.object({
     .enum([
       'alternating',
       'round-robin',
+      'fill-first',
       'weighted',
       'priority-failover',
       'least-loaded',
@@ -165,6 +173,7 @@ const virtualApiCreateSchema = z.object({
     .optional(),
   alternateEvery: z.number().int().min(1).max(1000).optional(),
   targets: z.array(virtualApiTargetSchema).optional(),
+  groupIds: z.array(z.string()).optional(),
   egressRotationIds: z.array(z.string()).optional(),
   fallbackToLocal: z.boolean().optional(),
   privacyMode: z.enum(['any', 'no-training', 'zdr-only']).optional(),
@@ -172,6 +181,40 @@ const virtualApiCreateSchema = z.object({
   maxRetries: z.number().int().min(0).max(20).optional(),
   limits: rateLimitsSchema,
   enabled: z.boolean().optional(),
+});
+
+const subscriptionGroupCreateSchema = z.object({
+  name: z.string().min(1).max(120),
+  slug: z
+    .string()
+    .min(1)
+    .max(80)
+    .regex(/^[a-z0-9-]+$/i, 'Slug must contain only letters, numbers, and hyphens'),
+  family: z.enum(['claude', 'gpt', 'deepseek', 'mixed']).optional(),
+  description: z.string().max(400).nullable().optional(),
+  strategy: z.enum(['fill-first', 'round-robin', 'alternating', 'least-loaded']).optional(),
+  modelPatterns: z.array(z.string().min(1).max(120)).optional(),
+  accountIds: z.array(z.string()).optional(),
+  sessionAffinity: z.boolean().optional(),
+  sessionAffinityTtlSec: z.number().int().min(60).max(86_400).optional(),
+  cooldownSec: z.number().int().min(0).max(86_400).optional(),
+  enabled: z.boolean().optional(),
+});
+
+const cliproxyImportSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        filename: z.string().max(200).optional(),
+        content: z.string().min(2).max(200_000),
+      })
+    )
+    .min(1)
+    .max(50),
+  familyOverride: z.enum(['claude', 'gpt', 'auto']).optional(),
+  groupId: z.string().optional(),
+  providerId: z.string().optional(),
+  egressProfileId: z.string().nullable().optional(),
 });
 
 const vpnProfileCreateSchema = z.object({
@@ -211,6 +254,9 @@ function toPublicAccount(rec: AccountRecord, limiter: SafetyLimiter): Account {
     label: rec.label,
     apiKeyMasked: maskApiKey(rec.apiKey),
     hasApiKey: rec.apiKey.length > 0,
+    authType: rec.authType ?? 'api-key',
+    accountEmail: rec.accountEmail ?? null,
+    tokenExpiresAt: rec.tokenExpiresAt ?? null,
     externalAccountId: rec.externalAccountId ?? null,
     egressProfileId: rec.egressProfileId,
     egressProfileName: rec.egressProfileName,
@@ -748,6 +794,219 @@ export function registerAdminRoutes(
     const ok = store.deleteVirtualApi(id);
     if (!ok) return reply.status(404).send({ error: 'Virtual API not found' });
     return { deleted: true };
+  });
+
+  // -------------------- Subscription Groups (Claude Subs / GPT Subs / CLIProxyAPI) --------------------
+
+  app.get('/api/subscription-groups', async () => store.listSubscriptionGroups());
+
+  app.post('/api/subscription-groups', async (req, reply) => {
+    const parsed = subscriptionGroupCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const created = store.createSubscriptionGroup(parsed.data);
+      return reply.status(201).send(created);
+    } catch (err) {
+      return reply.status(409).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put('/api/subscription-groups/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = subscriptionGroupCreateSchema.partial().safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const updated = store.updateSubscriptionGroup(id, parsed.data);
+      if (!updated) return reply.status(404).send({ error: 'Subscription group not found' });
+      return updated;
+    } catch (err) {
+      return reply.status(409).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/subscription-groups/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const ok = store.deleteSubscriptionGroup(id);
+    if (!ok) return reply.status(404).send({ error: 'Subscription group not found' });
+    return { deleted: true };
+  });
+
+  /**
+   * Imports CLIProxyAPI auth JSON files (e.g. claude-*.json, codex-*.json, chatgpt-*.json),
+   * creates/reuses the appropriate Claude Subs or GPT Subs provider & SubscriptionGroup,
+   * and attaches each imported subscription account to that group.
+   */
+  app.post('/api/subscription-groups/import-cliproxy', async (req, reply) => {
+    const parsed = cliproxyImportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+
+    const imported: Array<{ accountId: string; label: string; family: 'claude' | 'gpt'; groupId: string }> = [];
+    const errors: Array<{ filename: string; error: string }> = [];
+
+    const ensureProviderForFamily = (family: 'claude' | 'gpt'): string => {
+      if (parsed.data.providerId && store.getProvider(parsed.data.providerId)) {
+        return parsed.data.providerId;
+      }
+      const existing = store
+        .listProviders()
+        .find((p) => (family === 'claude' ? p.preset === 'anthropic' : p.preset === 'openai'));
+      if (existing) return existing.id;
+
+      const created = store.createProvider(
+        family === 'claude'
+          ? {
+              name: 'Anthropic / Claude Subs',
+              slug: `claude-subs-${Date.now().toString(36).slice(-4)}`,
+              category: 'cloud-api',
+              preset: 'anthropic',
+              apiFormat: 'anthropic',
+              baseUrl: 'https://api.anthropic.com/v1',
+              defaultModel: '',
+              defaultHeaders: { 'anthropic-version': '2023-06-01' },
+            }
+          : {
+              name: 'OpenAI / GPT Codex Subs',
+              slug: `gpt-subs-${Date.now().toString(36).slice(-4)}`,
+              category: 'cloud-api',
+              preset: 'openai',
+              apiFormat: 'openai',
+              baseUrl: 'https://api.openai.com/v1',
+              defaultModel: '',
+            }
+      );
+      return created.id;
+    };
+
+    const ensureGroupForFamily = (family: 'claude' | 'gpt') => {
+      if (parsed.data.groupId) {
+        const g = store.getSubscriptionGroup(parsed.data.groupId);
+        if (g) return g;
+      }
+      const existing = store.listSubscriptionGroups().find((g) => g.family === family);
+      if (existing) return existing;
+
+      const baseSlug = family === 'claude' ? 'claude-subs' : 'gpt-subs';
+      const slug = store.getSubscriptionGroupBySlug(baseSlug)
+        ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
+        : baseSlug;
+      return store.createSubscriptionGroup({
+        name: family === 'claude' ? 'Claude Subs' : 'GPT / Codex Subs',
+        slug,
+        family,
+        description:
+          family === 'claude'
+            ? 'Grouped Claude subscriptions (fill-first + sticky sessions for Claude Code prompt cache).'
+            : 'Grouped ChatGPT / Codex subscriptions (fill-first + sticky sessions).',
+        strategy: 'fill-first',
+        modelPatterns:
+          family === 'claude' ? ['claude-*'] : ['gpt-*', 'o1*', 'o3*', 'o4*', 'codex*'],
+        accountIds: [],
+        sessionAffinity: true,
+        sessionAffinityTtlSec: 1800,
+        cooldownSec: 60,
+        enabled: true,
+      });
+    };
+
+    for (let i = 0; i < parsed.data.items.length; i++) {
+      const item = parsed.data.items[i]!;
+      const fname = item.filename || `cliproxy-${i + 1}.json`;
+      try {
+        const raw = JSON.parse(item.content) as Record<string, unknown>;
+        const rawType = String(raw.type ?? raw.provider ?? raw.service ?? '').toLowerCase();
+        const fnameLower = fname.toLowerCase();
+
+        // Extract bearer/access token from standard CLIProxyAPI auth JSON fields
+        const tokenObj = (raw.token && typeof raw.token === 'object' ? raw.token : null) as Record<
+          string,
+          unknown
+        > | null;
+        const accessToken = String(
+          raw.access_token ??
+            raw.accessToken ??
+            tokenObj?.access_token ??
+            tokenObj?.accessToken ??
+            raw.api_key ??
+            raw.apiKey ??
+            ''
+        ).trim();
+
+        if (!accessToken) {
+          errors.push({ filename: fname, error: 'Missing access_token / api_key in JSON' });
+          continue;
+        }
+
+        const detectedFamily: 'claude' | 'gpt' =
+          parsed.data.familyOverride && parsed.data.familyOverride !== 'auto'
+            ? parsed.data.familyOverride
+            : rawType.includes('claude') ||
+                rawType.includes('anthropic') ||
+                fnameLower.includes('claude') ||
+                accessToken.startsWith('sk-ant-')
+              ? 'claude'
+              : 'gpt';
+
+        const email =
+          typeof raw.email === 'string' && raw.email.trim()
+            ? raw.email.trim()
+            : typeof raw.account_email === 'string' && raw.account_email.trim()
+              ? raw.account_email.trim()
+              : null;
+
+        const expiresRaw = raw.expired ?? raw.expires_at ?? raw.expiresAt ?? tokenObj?.expiry;
+        const tokenExpiresAt =
+          typeof expiresRaw === 'string' && expiresRaw.trim()
+            ? expiresRaw.trim()
+            : typeof expiresRaw === 'number' && Number.isFinite(expiresRaw)
+              ? new Date(expiresRaw > 1e12 ? expiresRaw : expiresRaw * 1000).toISOString()
+              : null;
+
+        const label =
+          (typeof raw.label === 'string' && raw.label.trim()) ||
+          (email ? `${detectedFamily === 'claude' ? 'Claude' : 'GPT'} (${email})` : fname.replace(/\.json$/i, ''));
+
+        const providerId = ensureProviderForFamily(detectedFamily);
+        const group = ensureGroupForFamily(detectedFamily);
+
+        const account = store.createAccount({
+          providerId,
+          label,
+          apiKey: accessToken,
+          authType: 'oauth-sub',
+          accountEmail: email,
+          tokenExpiresAt,
+          egressProfileId: parsed.data.egressProfileId ?? null,
+          enabled: true,
+        });
+
+        const nextAccountIds = Array.from(new Set([...group.accountIds, account.id]));
+        store.updateSubscriptionGroup(group.id, { accountIds: nextAccountIds });
+
+        imported.push({
+          accountId: account.id,
+          label: account.label,
+          family: detectedFamily,
+          groupId: group.id,
+        });
+      } catch (err) {
+        errors.push({
+          filename: fname,
+          error: err instanceof Error ? err.message : 'Invalid JSON',
+        });
+      }
+    }
+
+    return reply.status(imported.length > 0 ? 201 : 400).send({
+      importedCount: imported.length,
+      imported,
+      errors,
+    });
   });
 
   // -------------------- Global Safety Limits --------------------

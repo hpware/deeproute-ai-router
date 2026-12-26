@@ -6,6 +6,7 @@ import type {
   GlobalSafetyConfig,
   Provider,
   ProviderPresetDefinition,
+  SubscriptionGroup,
   VirtualApi,
 } from '@deeproute/shared';
 import { useResource, type Resource } from '@/hooks/use-resource';
@@ -20,6 +21,7 @@ interface RouterData {
   accounts: Resource<Account[]>;
   egress: Resource<EgressProfile[]>;
   virtualApis: Resource<VirtualApi[]>;
+  subscriptionGroups: Resource<SubscriptionGroup[]>;
   safety: Resource<GlobalSafetyConfig>;
 }
 
@@ -38,11 +40,22 @@ export function RouterDataProvider({ children }: { children: ReactNode }) {
   const accounts = useResource(api.accounts, LIVE_MS);
   const egress = useResource(api.egress, CONFIG_MS);
   const virtualApis = useResource(api.virtualApis, LIVE_MS);
+  const subscriptionGroups = useResource(api.subscriptionGroups, CONFIG_MS);
   const safety = useResource(api.safety, CONFIG_MS);
 
   const value = useMemo(
-    () => ({ health, overview, presets, providers, accounts, egress, virtualApis, safety }),
-    [health, overview, presets, providers, accounts, egress, virtualApis, safety]
+    () => ({
+      health,
+      overview,
+      presets,
+      providers,
+      accounts,
+      egress,
+      virtualApis,
+      subscriptionGroups,
+      safety,
+    }),
+    [health, overview, presets, providers, accounts, egress, virtualApis, subscriptionGroups, safety]
   );
   return <RouterDataContext value={value}>{children}</RouterDataContext>;
 }

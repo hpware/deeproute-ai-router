@@ -12,6 +12,7 @@ const Traffic = lazy(() => import('@/pages/traffic'));
 const PAGES: Record<string, ComponentType> = {
   overview: Overview,
   'virtual-apis': lazy(() => import('@/pages/virtual-apis')),
+  subscriptions: lazy(() => import('@/pages/subscriptions')),
   providers: lazy(() => import('@/pages/providers')),
   egress: lazy(() => import('@/pages/egress')),
   local: lazy(() => import('@/pages/local-models')),

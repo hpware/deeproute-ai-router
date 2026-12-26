@@ -5,10 +5,12 @@ import type {
   EgressProbeResult,
   EgressProfile,
   GlobalSafetyConfig,
+  GroupRoutingStrategy,
   LocalDiscoveryResult,
   OffPeakSchedule,
   PrivacyMode,
   Provider,
+  ProviderApiFormat,
   ProviderCategory,
   ProviderDataPolicy,
   ProviderPreset,
@@ -16,6 +18,8 @@ import type {
   RateLimitConfig,
   RequestLogEntry,
   RoutingStrategy,
+  SubscriptionFamily,
+  SubscriptionGroup,
   VirtualApi,
   VirtualApiTarget,
   VpnProfile,
@@ -90,6 +94,7 @@ export interface ProviderInput {
   slug: string;
   category: ProviderCategory;
   preset: ProviderPreset;
+  apiFormat?: ProviderApiFormat;
   baseUrl: string;
   defaultModel: string;
   modelMap: Record<string, string>;
@@ -126,6 +131,7 @@ export interface VirtualApiInput {
   strategy: RoutingStrategy;
   alternateEvery: number;
   targets: VirtualApiTarget[];
+  groupIds: string[];
   egressRotationIds: string[];
   fallbackToLocal: boolean;
   privacyMode: PrivacyMode;
@@ -133,6 +139,34 @@ export interface VirtualApiInput {
   maxRetries: number;
   limits: RateLimitConfig;
   enabled: boolean;
+}
+
+export interface SubscriptionGroupInput {
+  name: string;
+  slug: string;
+  family: SubscriptionFamily;
+  description: string | null;
+  strategy: GroupRoutingStrategy;
+  modelPatterns: string[];
+  accountIds: string[];
+  sessionAffinity: boolean;
+  sessionAffinityTtlSec: number;
+  cooldownSec: number;
+  enabled: boolean;
+}
+
+export interface CliProxyImportInput {
+  items: Array<{ filename?: string; content: string }>;
+  familyOverride?: 'auto' | 'claude' | 'gpt';
+  groupId?: string | null;
+  providerId?: string | null;
+  egressProfileId?: string | null;
+}
+
+export interface CliProxyImportResult {
+  importedCount: number;
+  imported: Array<{ accountId: string; label: string; family: 'claude' | 'gpt'; groupId: string }>;
+  errors: Array<{ filename: string; error: string }>;
 }
 
 export class ApiError extends Error {
@@ -288,6 +322,16 @@ export const api = {
   deleteVirtualApi: (id: string) =>
     request<{ deleted: boolean }>('DELETE', `/api/virtual-apis/${seg(id)}`),
 
+  subscriptionGroups: () => request<SubscriptionGroup[]>('GET', '/api/subscription-groups'),
+  createSubscriptionGroup: (input: SubscriptionGroupInput) =>
+    request<SubscriptionGroup>('POST', '/api/subscription-groups', input),
+  updateSubscriptionGroup: (id: string, patch: Partial<SubscriptionGroupInput>) =>
+    request<SubscriptionGroup>('PUT', `/api/subscription-groups/${seg(id)}`, patch),
+  deleteSubscriptionGroup: (id: string) =>
+    request<{ deleted: boolean }>('DELETE', `/api/subscription-groups/${seg(id)}`),
+  importCliProxyAuth: (input: CliProxyImportInput) =>
+    request<CliProxyImportResult>('POST', '/api/subscription-groups/import-cliproxy', input),
+
   safety: () => request<GlobalSafetyConfig>('GET', '/api/safety'),
   updateSafety: (patch: Partial<GlobalSafetyConfig>) =>
     request<GlobalSafetyConfig>('PUT', '/api/safety', patch),
@@ -300,6 +344,7 @@ export interface ServedBy {
   requestId: string | null;
   provider: string;
   account: string;
+  group: string | null;
   egress: string;
   egressIp: string | null;
   model: string;
@@ -359,6 +404,7 @@ function readServedBy(headers: Headers): ServedBy | null {
     requestId: headers.get('x-deeproute-request-id'),
     provider: readHeader(headers, 'x-deeproute-provider') ?? '',
     account,
+    group: readHeader(headers, 'x-deeproute-group'),
     egress: readHeader(headers, 'x-deeproute-egress') ?? '',
     egressIp: headers.get('x-deeproute-egress-ip'),
     model: readHeader(headers, 'x-deeproute-model') ?? '',

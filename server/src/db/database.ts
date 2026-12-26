@@ -11,15 +11,19 @@ import {
   type EgressProfile,
   type EgressStatus,
   type GlobalSafetyConfig,
+  type GroupRoutingStrategy,
   type OffPeakSchedule,
   type PrivacyMode,
   type Provider,
+  type ProviderApiFormat,
   type ProviderCategory,
   type ProviderDataPolicy,
   type ProviderPreset,
   type RateLimitConfig,
   type RequestLogEntry,
   type RoutingStrategy,
+  type SubscriptionFamily,
+  type SubscriptionGroup,
   type VirtualApi,
   type VirtualApiTarget,
   type VpnProfile,
@@ -149,6 +153,7 @@ export class RouterDatabase {
         slug TEXT NOT NULL UNIQUE,
         category TEXT NOT NULL,
         preset TEXT NOT NULL,
+        api_format TEXT NOT NULL DEFAULT 'openai',
         base_url TEXT NOT NULL,
         default_model TEXT NOT NULL,
         model_map_json TEXT NOT NULL DEFAULT '{}',
@@ -172,6 +177,9 @@ export class RouterDatabase {
         provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
         label TEXT NOT NULL,
         api_key TEXT NOT NULL DEFAULT '',
+        auth_type TEXT NOT NULL DEFAULT 'api-key',
+        account_email TEXT,
+        token_expires_at TEXT,
         external_account_id TEXT,
         egress_profile_id TEXT REFERENCES egress_profiles(id) ON DELETE SET NULL,
         custom_headers_json TEXT NOT NULL DEFAULT '{}',
@@ -197,6 +205,7 @@ export class RouterDatabase {
         strategy TEXT NOT NULL DEFAULT 'alternating',
         alternate_every INTEGER NOT NULL DEFAULT 1,
         targets_json TEXT NOT NULL DEFAULT '[]',
+        group_ids_json TEXT NOT NULL DEFAULT '[]',
         egress_rotation_json TEXT NOT NULL DEFAULT '[]',
         fallback_to_local INTEGER NOT NULL DEFAULT 1,
         privacy_mode TEXT NOT NULL DEFAULT 'any',
@@ -207,6 +216,23 @@ export class RouterDatabase {
         request_counter INTEGER NOT NULL DEFAULT 0,
         total_requests INTEGER NOT NULL DEFAULT 0,
         total_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS subscription_groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        family TEXT NOT NULL DEFAULT 'mixed',
+        description TEXT,
+        strategy TEXT NOT NULL DEFAULT 'fill-first',
+        model_patterns_json TEXT NOT NULL DEFAULT '[]',
+        account_ids_json TEXT NOT NULL DEFAULT '[]',
+        session_affinity INTEGER NOT NULL DEFAULT 1,
+        session_affinity_ttl_sec INTEGER NOT NULL DEFAULT 1800,
+        cooldown_sec INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -285,10 +311,15 @@ export class RouterDatabase {
     // Safe forward migrations for existing Proxmox SQLite databases
     this.ensureColumn('egress_profiles', 'last_error', 'TEXT');
     this.ensureColumn('accounts', 'external_account_id', 'TEXT');
+    this.ensureColumn('accounts', 'auth_type', "TEXT NOT NULL DEFAULT 'api-key'");
+    this.ensureColumn('accounts', 'account_email', 'TEXT');
+    this.ensureColumn('accounts', 'token_expires_at', 'TEXT');
+    this.ensureColumn('providers', 'api_format', "TEXT NOT NULL DEFAULT 'openai'");
     this.ensureColumn('providers', 'limits_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('providers', 'data_policy_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('providers', 'off_peak_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('virtual_apis', 'privacy_mode', "TEXT NOT NULL DEFAULT 'any'");
+    this.ensureColumn('virtual_apis', 'group_ids_json', "TEXT NOT NULL DEFAULT '[]'");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -746,6 +777,7 @@ export class RouterDatabase {
       slug: String(row.slug),
       category: String(row.category) as ProviderCategory,
       preset: String(row.preset) as ProviderPreset,
+      apiFormat: (row.api_format ? String(row.api_format) : 'openai') as ProviderApiFormat,
       baseUrl: String(row.base_url),
       defaultModel: String(row.default_model),
       modelMap: safeJsonParse<Record<string, string>>(row.model_map_json, {}),
@@ -791,6 +823,7 @@ export class RouterDatabase {
     slug: string;
     category: ProviderCategory;
     preset: ProviderPreset;
+    apiFormat?: ProviderApiFormat;
     baseUrl: string;
     defaultModel: string;
     modelMap?: Record<string, string>;
@@ -811,13 +844,20 @@ export class RouterDatabase {
       : DEFAULT_PROVIDER_DATA_POLICY;
     const dataPolicy: ProviderDataPolicy = { ...defaultPolicy, ...(input.dataPolicy ?? {}) };
     const offPeak: OffPeakSchedule = { ...DEFAULT_OFF_PEAK_SCHEDULE, ...(input.offPeak ?? {}) };
+    const apiFormat: ProviderApiFormat =
+      input.apiFormat ??
+      (input.preset === 'anthropic'
+        ? 'anthropic'
+        : input.preset === 'cliproxyapi'
+          ? 'cliproxyapi'
+          : 'openai');
     this.db
       .prepare(
         `INSERT INTO providers
-        (id, name, slug, category, preset, base_url, default_model, model_map_json, default_headers_json,
+        (id, name, slug, category, preset, api_format, base_url, default_model, model_map_json, default_headers_json,
          supports_streaming, is_local, enabled, limits_json, data_policy_json, off_peak_json,
          discovered_models_json, last_health_status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unknown', ?, ?)`
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unknown', ?, ?)`
       )
       .run(
         id,
@@ -825,6 +865,7 @@ export class RouterDatabase {
         input.slug,
         input.category,
         input.preset,
+        apiFormat,
         input.baseUrl.replace(/\/+$/, ''),
         input.defaultModel,
         JSON.stringify(input.modelMap ?? {}),
@@ -848,6 +889,7 @@ export class RouterDatabase {
       slug: string;
       category: ProviderCategory;
       preset: ProviderPreset;
+      apiFormat: ProviderApiFormat;
       baseUrl: string;
       defaultModel: string;
       modelMap: Record<string, string>;
@@ -887,7 +929,7 @@ export class RouterDatabase {
     this.db
       .prepare(
         `UPDATE providers SET
-          name = ?, slug = ?, category = ?, preset = ?, base_url = ?, default_model = ?,
+          name = ?, slug = ?, category = ?, preset = ?, api_format = ?, base_url = ?, default_model = ?,
           model_map_json = ?, default_headers_json = ?, supports_streaming = ?, is_local = ?,
           enabled = ?, limits_json = ?, data_policy_json = ?, off_peak_json = ?, discovered_models_json = ?,
           last_health_check_at = ?, last_health_status = ?, last_latency_ms = ?, updated_at = ?
@@ -898,6 +940,7 @@ export class RouterDatabase {
         next.slug,
         next.category,
         next.preset,
+        next.apiFormat ?? 'openai',
         next.baseUrl,
         next.defaultModel,
         JSON.stringify(next.modelMap),
@@ -935,6 +978,9 @@ export class RouterDatabase {
       isLocal: row.provider_is_local !== undefined ? Boolean(row.provider_is_local) : undefined,
       label: String(row.label),
       apiKey: String(row.api_key ?? ''),
+      authType: (row.auth_type === 'oauth-sub' ? 'oauth-sub' : 'api-key') as 'api-key' | 'oauth-sub',
+      accountEmail: row.account_email ? String(row.account_email) : null,
+      tokenExpiresAt: row.token_expires_at ? String(row.token_expires_at) : null,
       externalAccountId: row.external_account_id ? String(row.external_account_id) : null,
       egressProfileId: row.egress_profile_id ? String(row.egress_profile_id) : null,
       egressProfileName: row.egress_name ? String(row.egress_name) : null,
@@ -984,6 +1030,9 @@ export class RouterDatabase {
     providerId: string;
     label: string;
     apiKey?: string;
+    authType?: 'api-key' | 'oauth-sub';
+    accountEmail?: string | null;
+    tokenExpiresAt?: string | null;
     externalAccountId?: string | null;
     egressProfileId?: string | null;
     customHeaders?: Record<string, string>;
@@ -999,15 +1048,19 @@ export class RouterDatabase {
     this.db
       .prepare(
         `INSERT INTO accounts
-        (id, provider_id, label, api_key, external_account_id, egress_profile_id, custom_headers_json, model_override,
+        (id, provider_id, label, api_key, auth_type, account_email, token_expires_at, external_account_id,
+         egress_profile_id, custom_headers_json, model_override,
          priority, weight, enabled, limits_json, total_requests, total_tokens, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
       )
       .run(
         id,
         input.providerId,
         input.label,
         input.apiKey ?? '',
+        input.authType ?? 'api-key',
+        input.accountEmail ?? null,
+        input.tokenExpiresAt ?? null,
         input.externalAccountId ?? null,
         input.egressProfileId ?? null,
         JSON.stringify(input.customHeaders ?? {}),
@@ -1028,6 +1081,9 @@ export class RouterDatabase {
       providerId: string;
       label: string;
       apiKey: string;
+      authType: 'api-key' | 'oauth-sub';
+      accountEmail: string | null;
+      tokenExpiresAt: string | null;
       externalAccountId: string | null;
       egressProfileId: string | null;
       customHeaders: Record<string, string>;
@@ -1055,7 +1111,8 @@ export class RouterDatabase {
     this.db
       .prepare(
         `UPDATE accounts SET
-          provider_id = ?, label = ?, api_key = ?, external_account_id = ?, egress_profile_id = ?, custom_headers_json = ?,
+          provider_id = ?, label = ?, api_key = ?, auth_type = ?, account_email = ?, token_expires_at = ?,
+          external_account_id = ?, egress_profile_id = ?, custom_headers_json = ?,
           model_override = ?, priority = ?, weight = ?, enabled = ?, limits_json = ?, updated_at = ?
          WHERE id = ?`
       )
@@ -1063,6 +1120,9 @@ export class RouterDatabase {
         next.providerId,
         next.label,
         next.apiKey,
+        next.authType ?? 'api-key',
+        next.accountEmail ?? null,
+        next.tokenExpiresAt ?? null,
         next.externalAccountId ?? null,
         next.egressProfileId,
         JSON.stringify(next.customHeaders),
@@ -1095,6 +1155,7 @@ export class RouterDatabase {
       strategy: String(row.strategy) as RoutingStrategy,
       alternateEvery: Math.max(1, Number(row.alternate_every ?? 1)),
       targets: safeJsonParse<VirtualApiTarget[]>(row.targets_json, []),
+      groupIds: safeJsonParse<string[]>(row.group_ids_json, []),
       egressRotationIds: safeJsonParse<string[]>(row.egress_rotation_json, []),
       fallbackToLocal: Boolean(row.fallback_to_local),
       privacyMode: (row.privacy_mode ? String(row.privacy_mode) : 'any') as PrivacyMode,
@@ -1143,6 +1204,7 @@ export class RouterDatabase {
     strategy?: RoutingStrategy;
     alternateEvery?: number;
     targets?: VirtualApiTarget[];
+    groupIds?: string[];
     egressRotationIds?: string[];
     fallbackToLocal?: boolean;
     privacyMode?: PrivacyMode;
@@ -1158,10 +1220,10 @@ export class RouterDatabase {
     this.db
       .prepare(
         `INSERT INTO virtual_apis
-        (id, name, slug, api_key, description, strategy, alternate_every, targets_json,
+        (id, name, slug, api_key, description, strategy, alternate_every, targets_json, group_ids_json,
          egress_rotation_json, fallback_to_local, privacy_mode, require_auth, max_retries, limits_json,
          enabled, request_counter, total_requests, total_tokens, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`
       )
       .run(
         id,
@@ -1172,6 +1234,7 @@ export class RouterDatabase {
         input.strategy ?? 'alternating',
         Math.max(1, input.alternateEvery ?? 1),
         JSON.stringify(input.targets ?? []),
+        JSON.stringify(input.groupIds ?? []),
         JSON.stringify(input.egressRotationIds ?? []),
         input.fallbackToLocal === false ? 0 : 1,
         input.privacyMode ?? 'any',
@@ -1195,6 +1258,7 @@ export class RouterDatabase {
       strategy: RoutingStrategy;
       alternateEvery: number;
       targets: VirtualApiTarget[];
+      groupIds: string[];
       egressRotationIds: string[];
       fallbackToLocal: boolean;
       privacyMode: PrivacyMode;
@@ -1219,7 +1283,7 @@ export class RouterDatabase {
       .prepare(
         `UPDATE virtual_apis SET
           name = ?, slug = ?, api_key = ?, description = ?, strategy = ?, alternate_every = ?,
-          targets_json = ?, egress_rotation_json = ?, fallback_to_local = ?, privacy_mode = ?,
+          targets_json = ?, group_ids_json = ?, egress_rotation_json = ?, fallback_to_local = ?, privacy_mode = ?,
           require_auth = ?, max_retries = ?, limits_json = ?, enabled = ?, updated_at = ?
          WHERE id = ?`
       )
@@ -1231,6 +1295,7 @@ export class RouterDatabase {
         next.strategy,
         Math.max(1, next.alternateEvery),
         JSON.stringify(next.targets),
+        JSON.stringify(next.groupIds),
         JSON.stringify(next.egressRotationIds),
         next.fallbackToLocal ? 1 : 0,
         next.privacyMode,
@@ -1242,6 +1307,144 @@ export class RouterDatabase {
         id
       );
     return this.getVirtualApi(id);
+  }
+
+  // -------------------- Subscription Groups (Claude Subs / GPT Subs / CLIProxyAPI) --------------------
+
+  private mapSubscriptionGroupRow(row: Record<string, unknown>): SubscriptionGroup {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      slug: String(row.slug),
+      family: String(row.family || 'mixed') as SubscriptionFamily,
+      description: row.description ? String(row.description) : null,
+      strategy: String(row.strategy || 'fill-first') as GroupRoutingStrategy,
+      modelPatterns: safeJsonParse<string[]>(row.model_patterns_json, []),
+      accountIds: safeJsonParse<string[]>(row.account_ids_json, []),
+      sessionAffinity: Boolean(row.session_affinity),
+      sessionAffinityTtlSec: Math.max(60, Number(row.session_affinity_ttl_sec ?? 1800)),
+      cooldownSec: Math.max(0, Number(row.cooldown_sec ?? 0)),
+      enabled: Boolean(row.enabled),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  public listSubscriptionGroups(): SubscriptionGroup[] {
+    const rows = this.db
+      .prepare('SELECT * FROM subscription_groups ORDER BY family ASC, created_at ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapSubscriptionGroupRow(r));
+  }
+
+  public getSubscriptionGroup(id: string): SubscriptionGroup | null {
+    const row = this.db
+      .prepare('SELECT * FROM subscription_groups WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapSubscriptionGroupRow(row) : null;
+  }
+
+  public getSubscriptionGroupBySlug(slug: string): SubscriptionGroup | null {
+    const row = this.db
+      .prepare('SELECT * FROM subscription_groups WHERE slug = ?')
+      .get(slug) as Record<string, unknown> | undefined;
+    return row ? this.mapSubscriptionGroupRow(row) : null;
+  }
+
+  public createSubscriptionGroup(input: {
+    id?: string;
+    name: string;
+    slug: string;
+    family?: SubscriptionFamily;
+    description?: string | null;
+    strategy?: GroupRoutingStrategy;
+    modelPatterns?: string[];
+    accountIds?: string[];
+    sessionAffinity?: boolean;
+    sessionAffinityTtlSec?: number;
+    cooldownSec?: number;
+    enabled?: boolean;
+  }): SubscriptionGroup {
+    const id = input.id || generateId('grp');
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO subscription_groups
+        (id, name, slug, family, description, strategy, model_patterns_json, account_ids_json,
+         session_affinity, session_affinity_ttl_sec, cooldown_sec, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.name,
+        input.slug,
+        input.family ?? 'mixed',
+        input.description ?? null,
+        input.strategy ?? 'fill-first',
+        JSON.stringify(input.modelPatterns ?? []),
+        JSON.stringify(input.accountIds ?? []),
+        input.sessionAffinity === false ? 0 : 1,
+        Math.max(60, input.sessionAffinityTtlSec ?? 1800),
+        Math.max(0, input.cooldownSec ?? 0),
+        input.enabled === false ? 0 : 1,
+        now,
+        now
+      );
+    return this.getSubscriptionGroup(id)!;
+  }
+
+  public updateSubscriptionGroup(
+    id: string,
+    patch: Partial<{
+      name: string;
+      slug: string;
+      family: SubscriptionFamily;
+      description: string | null;
+      strategy: GroupRoutingStrategy;
+      modelPatterns: string[];
+      accountIds: string[];
+      sessionAffinity: boolean;
+      sessionAffinityTtlSec: number;
+      cooldownSec: number;
+      enabled: boolean;
+    }>
+  ): SubscriptionGroup | null {
+    const existing = this.getSubscriptionGroup(id);
+    if (!existing) return null;
+    const next = {
+      ...existing,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `UPDATE subscription_groups SET
+          name = ?, slug = ?, family = ?, description = ?, strategy = ?,
+          model_patterns_json = ?, account_ids_json = ?, session_affinity = ?,
+          session_affinity_ttl_sec = ?, cooldown_sec = ?, enabled = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        next.name,
+        next.slug,
+        next.family,
+        next.description,
+        next.strategy,
+        JSON.stringify(next.modelPatterns),
+        JSON.stringify(next.accountIds),
+        next.sessionAffinity ? 1 : 0,
+        Math.max(60, next.sessionAffinityTtlSec),
+        Math.max(0, next.cooldownSec),
+        next.enabled ? 1 : 0,
+        next.updatedAt,
+        id
+      );
+    return this.getSubscriptionGroup(id);
+  }
+
+  public deleteSubscriptionGroup(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM subscription_groups WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
   }
 
   public rotateVirtualApiKey(id: string): VirtualApi | null {

@@ -5,6 +5,7 @@ import {
   CpuIcon,
   GlobeIcon,
   KeyRoundIcon,
+  LayersIcon,
   MenuIcon,
   MoonIcon,
   OctagonPauseIcon,
@@ -29,6 +30,7 @@ import { cn } from '@/lib/utils';
 const NAV: Array<{ path: string; label: string; icon: LucideIcon; also?: string }> = [
   { path: 'overview', label: 'Overview', icon: ChartColumnIcon },
   { path: 'virtual-apis', label: 'Virtual APIs', icon: SplitIcon },
+  { path: 'subscriptions', label: 'Subscription groups', icon: LayersIcon },
   { path: 'providers', label: 'Providers & accounts', icon: KeyRoundIcon },
   { path: 'egress', label: 'Egress, IPs & VPNs', icon: GlobeIcon },
   { path: 'local', label: 'Local models', icon: CpuIcon },

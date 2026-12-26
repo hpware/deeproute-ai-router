@@ -1,4 +1,11 @@
-import type { EgressProfile, PrivacyMode, Provider, VirtualApi, VirtualApiTarget } from '@deeproute/shared';
+import type {
+  EgressProfile,
+  PrivacyMode,
+  Provider,
+  SubscriptionGroup,
+  VirtualApi,
+  VirtualApiTarget,
+} from '@deeproute/shared';
 import type { AccountRecord, RouterDatabase } from '../db/database.js';
 import { isOffPeakActive, type SafetyLimiter } from './limiter.js';
 
@@ -11,6 +18,24 @@ export interface RouteCandidate {
   upstreamModel: string;
   isFallback: boolean;
   offPeakActive: boolean;
+  groupId?: string | null;
+  groupName?: string | null;
+  groupSessionAffinity?: boolean;
+  groupSessionTtlSec?: number;
+  groupCooldownMs?: number;
+}
+
+function matchesGlobPattern(value: string, pattern: string): boolean {
+  const v = value.trim().toLowerCase();
+  const p = pattern.trim().toLowerCase();
+  if (!p || p === '*') return true;
+  const escaped = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`).test(v);
+}
+
+export function matchesGroupModelPatterns(model: string, patterns: string[]): boolean {
+  if (!patterns || patterns.length === 0) return true;
+  return patterns.some((pat) => matchesGlobPattern(model, pat));
 }
 
 export class RoutingEngine {
@@ -21,8 +46,11 @@ export class RoutingEngine {
     providers: Map<string, Provider>;
     accounts: Map<string, AccountRecord>;
     egressMap: Map<string, EgressProfile>;
+    groups: Map<string, SubscriptionGroup>;
   };
   private readonly routeCounters = new Map<string, number>();
+  private readonly groupCounters = new Map<string, number>();
+  private readonly sessionBindings = new Map<string, { accountId: string; expiresAt: number }>();
   private readonly dirtyCounters = new Set<string>();
   private readonly egressCounters = new Map<string, number>();
   private readonly weightedState = new Map<string, Map<string, number>>();
@@ -49,6 +77,7 @@ export class RoutingEngine {
       providers: new Map(this.store.listProviders().map(p => [p.id, p])),
       accounts: new Map(this.store.listAccounts().map(a => [a.id, a])),
       egressMap: new Map(this.store.listEgressProfiles().map(e => [e.id, e])),
+      groups: new Map(this.store.listSubscriptionGroups().map(g => [g.id, g])),
     };
     // A rollback does not undo total_changes. Never cache uncommitted rows.
     if (!this.store.db.isTransaction) this.snapshot = snapshot;
@@ -161,18 +190,54 @@ export class RoutingEngine {
     return true;
   }
 
+  public bindSession(groupId: string, sessionKey: string, accountId: string, ttlSec = 1800): void {
+    if (!groupId || !sessionKey || !accountId) return;
+    const key = `${groupId}:${sessionKey}`;
+    const now = Date.now();
+    this.sessionBindings.set(key, { accountId, expiresAt: now + Math.max(60, ttlSec) * 1000 });
+    if (this.sessionBindings.size > 10_000) {
+      for (const [k, v] of this.sessionBindings) {
+        if (v.expiresAt <= now) this.sessionBindings.delete(k);
+        if (this.sessionBindings.size <= 8000) break;
+      }
+      while (this.sessionBindings.size > 10_000) {
+        const oldest = this.sessionBindings.keys().next().value;
+        if (!oldest) break;
+        this.sessionBindings.delete(oldest);
+      }
+    }
+  }
+
+  private getStickyAccountId(groupId: string, sessionKey: string, nowMs: number): string | null {
+    const key = `${groupId}:${sessionKey}`;
+    const binding = this.sessionBindings.get(key);
+    if (!binding) return null;
+    if (binding.expiresAt <= nowMs) {
+      this.sessionBindings.delete(key);
+      return null;
+    }
+    return binding.accountId;
+  }
+
+  private nextGroupCounter(groupId: string): number {
+    const current = this.groupCounters.get(groupId) ?? 0;
+    this.groupCounters.set(groupId, current + 1);
+    return current;
+  }
+
   /**
    * Builds an ordered list of candidate upstreams for the current request,
-   * applying the Virtual API's routing strategy (including "alternating" /
-   * route every other request), egress IP/VPN binding/rotation, data privacy
-   * locks, off-peak scheduling, and local fallback.
+   * applying Subscription Groups (Claude subs / GPT subs with fill-first &
+   * sticky sessions), Virtual API strategies, egress IP/VPN binding/rotation,
+   * data privacy locks, off-peak scheduling, and local fallback.
    */
   public selectCandidates(
     vapi: VirtualApi,
     requestedModel: string,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    sessionKey?: string | null
   ): RouteCandidate[] {
-    const { providers, accounts, egressMap } = this.routingSnapshot();
+    const { providers, accounts, egressMap, groups } = this.routingSnapshot();
 
     // Per-request privacy hint via model suffix (e.g. deepseek-v4.1-flash-private / -no-train)
     const requestRequiresNoTrain = /-(no-train|private)$/i.test(requestedModel);
@@ -186,7 +251,8 @@ export class RoutingEngine {
     const buildCandidate = (
       account: AccountRecord,
       target: VirtualApiTarget | null,
-      isFallback: boolean
+      isFallback: boolean,
+      group?: SubscriptionGroup | null
     ): RouteCandidate | null => {
       if (!account.enabled) return null;
       const provider = providers.get(account.providerId);
@@ -241,13 +307,84 @@ export class RoutingEngine {
         upstreamModel: this.resolveUpstreamModel(requestedModel, target, account, provider),
         isFallback,
         offPeakActive,
+        groupId: group?.id ?? null,
+        groupName: group?.name ?? null,
+        groupSessionAffinity: group?.sessionAffinity ?? false,
+        groupSessionTtlSec: group?.sessionAffinityTtlSec ?? 1800,
+        groupCooldownMs: group && group.cooldownSec > 0 ? group.cooldownSec * 1000 : 0,
       };
     };
 
+    // 1. Resolve attached Subscription Groups (Claude Subs, GPT Subs, etc.) matching requestedModel
+    const groupCandidates: RouteCandidate[] = [];
+    const attachedGroups = (vapi.groupIds ?? [])
+      .map((id) => groups.get(id))
+      .filter((g): g is SubscriptionGroup => Boolean(g && g.enabled));
+
+    if (attachedGroups.length > 0) {
+      const specificMatches = attachedGroups.filter(
+        (g) => g.modelPatterns.length > 0 && matchesGroupModelPatterns(requestedModel, g.modelPatterns)
+      );
+      const catchAllMatches = attachedGroups.filter((g) => g.modelPatterns.length === 0);
+      const matchedGroups = specificMatches.length > 0 ? specificMatches : catchAllMatches;
+
+      for (const grp of matchedGroups) {
+        const members: RouteCandidate[] = [];
+        for (const accId of grp.accountIds) {
+          const acc = accounts.get(accId);
+          if (!acc) continue;
+          const cand = buildCandidate(acc, null, false, grp);
+          if (cand) members.push(cand);
+        }
+        if (members.length === 0) continue;
+
+        let orderedMembers: RouteCandidate[];
+        switch (grp.strategy) {
+          case 'round-robin':
+          case 'alternating': {
+            const idx = this.nextGroupCounter(grp.id) % members.length;
+            orderedMembers = [...members.slice(idx), ...members.slice(0, idx)];
+            break;
+          }
+          case 'least-loaded': {
+            const scored = members.map((candidate, idx) => {
+              const rt = this.limiter.getAccountRuntime(candidate.account.id);
+              const cap = Math.max(1, candidate.account.limits.maxConcurrency || 16);
+              return { candidate, load: rt.activeConcurrency / cap, latency: rt.emaLatencyMs ?? 500, idx };
+            });
+            scored.sort((a, b) => a.load - b.load || a.latency - b.latency || a.idx - b.idx);
+            orderedMembers = scored.map((s) => s.candidate);
+            break;
+          }
+          case 'fill-first':
+          default: {
+            orderedMembers = members;
+            break;
+          }
+        }
+
+        if (grp.sessionAffinity && sessionKey) {
+          const stickyId = this.getStickyAccountId(grp.id, sessionKey, nowMs);
+          if (stickyId) {
+            const stickyIdx = orderedMembers.findIndex((c) => c.account.id === stickyId);
+            if (stickyIdx > 0) {
+              const [sticky] = orderedMembers.splice(stickyIdx, 1);
+              orderedMembers.unshift(sticky!);
+            }
+          }
+        }
+
+        groupCandidates.push(...orderedMembers);
+      }
+      if (groupCandidates.length > 0) {
+        this.nextCounter(vapi);
+      }
+    }
+
     // If user configured explicit targets on the Virtual API, use them;
-    // otherwise automatically include all enabled non-local accounts (plus local if no cloud accounts).
+    // otherwise (when no subscription groups are attached) automatically include all enabled accounts.
     let configuredTargets: VirtualApiTarget[] = [...vapi.targets].sort((a, b) => a.order - b.order);
-    if (configuredTargets.length === 0) {
+    if (configuredTargets.length === 0 && attachedGroups.length === 0) {
       const enabledAccounts = Array.from(accounts.values()).filter((a) => {
         const p = providers.get(a.providerId);
         return a.enabled && p && p.enabled;
@@ -332,6 +469,11 @@ export class RoutingEngine {
           ];
           break;
         }
+        case 'fill-first': {
+          this.nextCounter(vapi);
+          orderedPrimary = primaryItems.map((x) => x.candidate);
+          break;
+        }
         case 'priority-failover': {
           this.nextCounter(vapi);
           orderedPrimary = [...primaryItems]
@@ -386,8 +528,13 @@ export class RoutingEngine {
       orderedPrimary = [...boosted, ...rest];
     }
 
-    const result: RouteCandidate[] = [...orderedPrimary, ...explicitFallbacks];
-    const seenIds = new Set(result.map((c) => c.account.id));
+    const result: RouteCandidate[] = [];
+    const seenIds = new Set<string>();
+    for (const c of [...groupCandidates, ...orderedPrimary, ...explicitFallbacks]) {
+      if (seenIds.has(c.account.id)) continue;
+      seenIds.add(c.account.id);
+      result.push(c);
+    }
 
     // Append enabled local model accounts as automatic spillover if fallbackToLocal is on
     if (vapi.fallbackToLocal) {

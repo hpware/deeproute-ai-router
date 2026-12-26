@@ -32,6 +32,7 @@ const EXPOSED_PROXY_HEADERS = [
   'x-deeproute-request-id',
   'x-deeproute-provider',
   'x-deeproute-account',
+  'x-deeproute-group',
   'x-deeproute-egress',
   'x-deeproute-egress-ip',
   'x-deeproute-attempts',

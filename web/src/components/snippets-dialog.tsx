@@ -14,6 +14,7 @@ import { resolvePublicOrigin } from '@/lib/api';
 
 function buildSnippets(vapi: VirtualApi, key: string, origin: string) {
   const baseUrl = `${origin}/r/${vapi.slug}/v1`;
+  const claudeBaseUrl = `${origin}/r/${vapi.slug}`;
   const auth = vapi.requireAuth ? ` \\\n  -H "Authorization: Bearer ${key}"` : '';
   return {
     curl: `curl ${baseUrl}/chat/completions \\
@@ -21,6 +22,21 @@ function buildSnippets(vapi: VirtualApi, key: string, origin: string) {
   -d '{
     "model": "deepseek-r1",
     "messages": [{ "role": "user", "content": "Hello" }]
+  }'`,
+    claudeCode: `# Point Claude Code at DeepRoute (/v1/messages + Claude Subs group)
+export ANTHROPIC_BASE_URL="${claudeBaseUrl}"
+export ANTHROPIC_AUTH_TOKEN="${vapi.requireAuth ? key : 'not-needed'}"
+
+claude`,
+    codexCli: `# Point Codex / OpenAI Responses clients at DeepRoute (/v1/responses + GPT Subs group)
+export OPENAI_BASE_URL="${baseUrl}"
+export OPENAI_API_KEY="${vapi.requireAuth ? key : 'not-needed'}"
+
+curl ${baseUrl}/responses \\
+  -H "Content-Type: application/json"${auth} \\
+  -d '{
+    "model": "gpt-5.3-codex",
+    "input": "Hello from DeepRoute"
   }'`,
     typescript: `import OpenAI from 'openai';
 
@@ -53,7 +69,13 @@ print(reply.choices[0].message.content)`,
   };
 }
 
-const LABELS = { curl: 'curl', typescript: 'OpenAI SDK (TypeScript)', python: 'OpenAI SDK (Python)' };
+const LABELS = {
+  curl: 'curl',
+  claudeCode: 'Claude Code',
+  codexCli: 'Codex / Responses',
+  typescript: 'OpenAI SDK (TS)',
+  python: 'OpenAI SDK (Python)',
+};
 
 export function SnippetsDialog({ vapi, onClose }: { vapi: VirtualApi; onClose: () => void }) {
   const { health } = useRouterData();

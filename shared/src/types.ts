@@ -28,6 +28,9 @@ export type ProviderPreset =
   | 'nvidia-nim'
   | 'chutes'
   | 'cloudflare'
+  | 'cliproxyapi'
+  | 'anthropic'
+  | 'openai'
   | 'groq'
   | 'cerebras'
   | 'sambanova'
@@ -38,6 +41,8 @@ export type ProviderPreset =
   | 'vllm'
   | 'llamacpp'
   | 'custom';
+
+export type ProviderApiFormat = 'openai' | 'anthropic' | 'cliproxyapi';
 
 export interface ProviderDataPolicy {
   /** Provider stores prompts and/or completions */
@@ -87,6 +92,8 @@ export interface Provider {
   slug: string;
   category: ProviderCategory;
   preset: ProviderPreset;
+  /** Upstream protocol style: 'openai' (default), 'anthropic' (/v1/messages), or 'cliproxyapi' (multi-protocol) */
+  apiFormat?: ProviderApiFormat;
   baseUrl: string;
   defaultModel: string;
   modelMap: Record<string, string>;
@@ -153,6 +160,12 @@ export interface Account {
   label: string;
   apiKeyMasked: string;
   hasApiKey: boolean;
+  /** Credential kind: standard API key or imported CLIProxyAPI OAuth subscription token */
+  authType?: 'api-key' | 'oauth-sub';
+  /** Optional email/identifier for subscription accounts (e.g. Claude Pro/Max or ChatGPT Plus/Pro) */
+  accountEmail?: string | null;
+  /** Optional ISO timestamp when an imported OAuth subscription token expires */
+  tokenExpiresAt?: string | null;
   /** Optional provider-side account/tenant ID (e.g. Cloudflare Account ID for `{accountId}` in baseUrl) */
   externalAccountId?: string | null;
   egressProfileId: string | null;
@@ -171,10 +184,37 @@ export interface Account {
 export type RoutingStrategy =
   | 'alternating'
   | 'round-robin'
+  | 'fill-first'
   | 'weighted'
   | 'priority-failover'
   | 'least-loaded'
   | 'local-first';
+
+export type SubscriptionFamily = 'claude' | 'gpt' | 'deepseek' | 'mixed';
+
+export type GroupRoutingStrategy = 'fill-first' | 'round-robin' | 'alternating' | 'least-loaded';
+
+export interface SubscriptionGroup {
+  id: string;
+  name: string;
+  slug: string;
+  family: SubscriptionFamily;
+  description: string | null;
+  strategy: GroupRoutingStrategy;
+  /** Model glob patterns handled by this group, e.g. ["claude-*"] or ["gpt-*", "o3*", "codex*"] */
+  modelPatterns: string[];
+  /** Ordered member account IDs in this subscription group */
+  accountIds: string[];
+  /** Pin multi-turn Claude Code / Codex sessions to one sub for prompt-cache continuity */
+  sessionAffinity: boolean;
+  /** Sticky session TTL in seconds (default 1800 = 30 min) */
+  sessionAffinityTtlSec: number;
+  /** Optional per-group 429/transient cooldown in seconds (0 = inherit global) */
+  cooldownSec: number;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface VirtualApiTarget {
   accountId: string;
@@ -194,6 +234,8 @@ export interface VirtualApi {
   /** For alternating strategy: switch target after every N requests (1 = every other request) */
   alternateEvery: number;
   targets: VirtualApiTarget[];
+  /** Subscription groups (e.g. Claude Subs, GPT Subs) attached to this Virtual API */
+  groupIds: string[];
   /** Optional pool of egress profile IDs to rotate when an account has no pinned egress */
   egressRotationIds: string[];
   /** Automatically spill over to enabled local model accounts when all cloud targets fail/limit */
@@ -353,6 +395,7 @@ export interface ProviderPresetDefinition {
   preset: ProviderPreset;
   name: string;
   category: ProviderCategory;
+  apiFormat?: ProviderApiFormat;
   baseUrl: string;
   defaultModel: string;
   modelMap: Record<string, string>;

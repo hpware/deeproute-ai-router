@@ -42,6 +42,7 @@ const NEW_ROUTE: VirtualApiInput = {
   strategy: 'alternating',
   alternateEvery: 1,
   targets: [],
+  groupIds: [],
   egressRotationIds: [],
   fallbackToLocal: true,
   privacyMode: 'any',
@@ -62,6 +63,7 @@ export function VirtualApiDialog({ vapi, onClose }: { vapi?: VirtualApi; onClose
           strategy: vapi.strategy,
           alternateEvery: vapi.alternateEvery,
           targets: [...vapi.targets].sort((a, b) => a.order - b.order),
+          groupIds: vapi.groupIds ?? [],
           egressRotationIds: vapi.egressRotationIds,
           fallbackToLocal: vapi.fallbackToLocal,
           privacyMode: vapi.privacyMode ?? 'any',
@@ -173,6 +175,16 @@ export function VirtualApiDialog({ vapi, onClose }: { vapi?: VirtualApi; onClose
                 alternateEvery={form.alternateEvery}
                 onStrategy={(strategy) => set({ strategy })}
                 onAlternateEvery={(alternateEvery) => set({ alternateEvery })}
+              />
+            </Section>
+
+            <Section
+              title="Subscription groups"
+              description="Attach Claude Subs, GPT/Codex Subs, or custom groups. Incoming requests automatically match by model pattern (e.g. claude-* → Claude Subs, gpt-* → GPT Subs)."
+            >
+              <SubscriptionGroupPicker
+                selected={form.groupIds}
+                onChange={(groupIds) => set({ groupIds })}
               />
             </Section>
 
@@ -495,6 +507,63 @@ function TargetEditor({
           </p>
         )
       )}
+    </div>
+  );
+}
+
+function SubscriptionGroupPicker({
+  selected,
+  onChange,
+}: {
+  selected: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const { subscriptionGroups } = useRouterData();
+  const list = subscriptionGroups.data ?? [];
+
+  if (list.length === 0) {
+    return (
+      <p className="text-[13px] text-muted-foreground">
+        No subscription groups created yet. Add Claude Subs or GPT/Codex Subs under{' '}
+        <a href="#/subscriptions" className="underline underline-offset-2">
+          Subscription groups
+        </a>
+        .
+      </p>
+    );
+  }
+
+  return (
+    <div className="grid gap-2 sm:grid-cols-2">
+      {list.map((g) => {
+        const checked = selected.includes(g.id);
+        return (
+          <label
+            key={g.id}
+            className="flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 hover:bg-accent/30"
+          >
+            <Checkbox
+              className="mt-0.5"
+              checked={checked}
+              onCheckedChange={(v) =>
+                onChange(v === true ? [...selected, g.id] : selected.filter((id) => id !== g.id))
+              }
+            />
+            <span className="min-w-0 flex-1">
+              <span className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium">
+                <span className="truncate">{g.name}</span>
+                <Badge variant="outline" className="text-[10px]">
+                  {g.strategy}
+                </Badge>
+              </span>
+              <span className="mt-0.5 block truncate font-mono text-xs text-muted-foreground">
+                {g.modelPatterns.join(', ') || '*'} · {g.accountIds.length} subs
+              </span>
+            </span>
+            {!g.enabled && <Badge variant="outline">Off</Badge>}
+          </label>
+        );
+      })}
     </div>
   );
 }
