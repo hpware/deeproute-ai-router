@@ -1,0 +1,176 @@
+@import 'tailwindcss';
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * Buttons and chrome stay neutral on purpose: color is reserved for
+ * lanes (which account served a request) and status (is it healthy).
+ */
+:root {
+  color-scheme: light;
+  --radius: 0.5rem;
+  --background: #f3f5f8;
+  --foreground: #161c27;
+  --card: #ffffff;
+  --card-foreground: #161c27;
+  --popover: #ffffff;
+  --popover-foreground: #161c27;
+  --primary: #1b2331;
+  --primary-foreground: #f6f8fb;
+  --secondary: #e8ecf2;
+  --secondary-foreground: #1b2331;
+  --muted: #eef1f5;
+  --muted-foreground: #586477;
+  --accent: #e6eaf1;
+  --accent-foreground: #161c27;
+  --destructive: #c42f30;
+  --destructive-foreground: #ffffff;
+  --border: #dbe0e8;
+  --input: #c9d0db;
+  --ring: #257de0;
+  --sidebar: #eaeef3;
+
+  /* Status: always paired with an icon or label */
+  --good: #006c10;
+  --warning: #875400;
+  --critical: #b92b2c;
+  --critical-mark: #dc3c3d;
+
+  /* Lanes: fixed order, validated for color-blind separation */
+  --lane-1: #257de0;
+  --lane-2: #f47230;
+  --lane-3: #00b894;
+  --lane-4: #f2a600;
+  --lane-5: #ee7fac;
+  --lane-6: #008a17;
+  --lane-7: #6a4ce2;
+  --lane-8: #ec4647;
+  --grid: #e5e9ef;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #0d1219;
+  --foreground: #e8ecf3;
+  --card: #151b26;
+  --card-foreground: #e8ecf3;
+  --popover: #1a2130;
+  --popover-foreground: #e8ecf3;
+  --primary: #e8ecf3;
+  --primary-foreground: #131925;
+  --secondary: #222b3a;
+  --secondary-foreground: #e8ecf3;
+  --muted: #1b2230;
+  --muted-foreground: #96a2b6;
+  --accent: #222b3a;
+  --accent-foreground: #f3f6fa;
+  --destructive: #cf3a3b;
+  --destructive-foreground: #ffffff;
+  --border: #252e3d;
+  --input: #344054;
+  --ring: #519ced;
+  --sidebar: #10161f;
+
+  --good: #53c556;
+  --warning: #fbb315;
+  --critical: #f58181;
+  --critical-mark: #dc3c3d;
+
+  --lane-1: #338ced;
+  --lane-2: #e76624;
+  --lane-3: #00a888;
+  --lane-4: #d28e05;
+  --lane-5: #e24d8b;
+  --lane-6: #0aac23;
+  --lane-7: #9887ef;
+  --lane-8: #eb6263;
+  --grid: #253041;
+}
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 3px);
+  --radius-md: calc(var(--radius) - 1px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-good: var(--good);
+  --color-warning: var(--warning);
+  --color-critical: var(--critical);
+
+  --animate-fade-in: fade-in 140ms ease-out;
+  --animate-fade-out: fade-out 100ms ease-in;
+  --animate-pop-in: pop-in 160ms cubic-bezier(0.2, 0.9, 0.3, 1);
+  --animate-pop-out: pop-out 100ms ease-in;
+  --animate-slide-in: slide-in 200ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+}
+@keyframes fade-out {
+  to { opacity: 0; }
+}
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(4px) scale(0.985); }
+}
+@keyframes pop-out {
+  to { opacity: 0; transform: scale(0.985); }
+}
+@keyframes slide-in {
+  from { transform: translateX(-100%); }
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-size: 14px;
+  }
+  button:not(:disabled),
+  [role='button']:not(:disabled) {
+    cursor: pointer;
+  }
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+  /* Limits and counts are typed, not nudged */
+  input[type='number'] {
+    appearance: textfield;
+  }
+  input[type='number']::-webkit-inner-spin-button {
+    appearance: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

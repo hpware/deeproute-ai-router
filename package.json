@@ -1,0 +1,19 @@
+{
+  "name": "deeproute-ai-router",
+  "version": "1.0.0",
+  "private": true,
+  "description": "High-throughput AI Router for DeepSeek, Free API providers, multi-account/multi-IP egress, and local models",
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,magenta \"pnpm --filter @deeproute/server dev\" \"pnpm --filter @deeproute/web dev\"",
+    "dev:server": "pnpm --filter @deeproute/server dev",
+    "dev:web": "pnpm --filter @deeproute/web dev",
+    "build": "pnpm --filter @deeproute/server build && pnpm --filter @deeproute/web build",
+    "start": "pnpm --filter @deeproute/server start",
+    "bench": "pnpm --filter @deeproute/server build && node server/dist/server/src/test/bench.js",
+    "test": "pnpm --filter @deeproute/server test",
+    "typecheck": "pnpm --filter @deeproute/server typecheck && pnpm --filter @deeproute/web typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

@@ -1,0 +1,1091 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { after, before, describe, it } from 'node:test';
+import { createRouterApp, type RouterAppContext } from '../app.js';
+import { isOffPeakActive } from '../engine/limiter.js';
+
+interface MockServer {
+  server: http.Server;
+  url: string;
+  hits: Array<{ path: string; auth?: string; body: Record<string, unknown> }>;
+  setBehavior: (
+    fn: (req: http.IncomingMessage, body: Record<string, unknown>, res: http.ServerResponse) => void
+  ) => void;
+  close: () => Promise<void>;
+}
+
+async function startMockUpstream(defaultName: string): Promise<MockServer> {
+  const hits: MockServer['hits'] = [];
+  let behavior: (
+    req: http.IncomingMessage,
+    body: Record<string, unknown>,
+    res: http.ServerResponse
+  ) => void = (_req, body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        id: `chatcmpl_${defaultName}`,
+        object: 'chat.completion',
+        model: body.model,
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: `hello from ${defaultName} (${String(body.model)})`,
+            },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 50,
+          total_tokens: 150,
+        },
+      })
+    );
+  };
+
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/api/tags') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          models: [{ name: 'deepseek-r1:32b' }, { name: 'deepseek-r1:70b' }],
+        })
+      );
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+      } catch {
+        parsed = {};
+      }
+      hits.push({
+        path: req.url || '',
+        auth: req.headers.authorization,
+        body: parsed,
+      });
+      behavior(req, parsed, res);
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  return {
+    server,
+    url: `http://127.0.0.1:${port}`,
+    hits,
+    setBehavior: (fn) => {
+      behavior = fn;
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+describe('DeepRoute AI Router End-to-End', () => {
+  let ctx: RouterAppContext;
+  let upstreamA: MockServer;
+  let upstreamB: MockServer;
+  let localOllama: MockServer;
+  let routerUrl: string;
+
+  before(async () => {
+    upstreamA = await startMockUpstream('provider-A');
+    upstreamB = await startMockUpstream('provider-B');
+    localOllama = await startMockUpstream('local-ollama');
+
+    ctx = await createRouterApp({
+      dbPath: ':memory:',
+      seedDefaults: false,
+      telemetryFlushMs: 0,
+    });
+    await ctx.app.listen({ port: 0, host: '127.0.0.1' });
+    const addr = ctx.app.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    routerUrl = `http://127.0.0.1:${port}`;
+  });
+
+  after(async () => {
+    await ctx.close();
+    await upstreamA.close();
+    await upstreamB.close();
+    await localOllama.close();
+  });
+
+  it('routes every other request (alternating) across providers/accounts with model mapping', async () => {
+    const pA = ctx.store.createProvider({
+      name: 'OpenRouter Free',
+      slug: 'openrouter-a',
+      category: 'deepseek-free',
+      preset: 'openrouter',
+      baseUrl: `${upstreamA.url}/v1`,
+      defaultModel: 'deepseek/deepseek-r1:free',
+      modelMap: { 'deepseek-r1': 'deepseek/deepseek-r1:free' },
+    });
+    const pB = ctx.store.createProvider({
+      name: 'NVIDIA NIM',
+      slug: 'nvidia-b',
+      category: 'deepseek-free',
+      preset: 'nvidia-nim',
+      baseUrl: `${upstreamB.url}/v1`,
+      defaultModel: 'deepseek-ai/deepseek-r1',
+      modelMap: { 'deepseek-r1': 'deepseek-ai/deepseek-r1' },
+    });
+
+    const accA = ctx.store.createAccount({
+      providerId: pA.id,
+      label: 'OR-Acct-1',
+      apiKey: 'sk-or-test-1',
+    });
+    const accB = ctx.store.createAccount({
+      providerId: pB.id,
+      label: 'NIM-Acct-1',
+      apiKey: 'nvapi-test-2',
+    });
+
+    const vapi = ctx.store.createVirtualApi({
+      name: 'DeepSeek Alternator',
+      slug: 'ds-alt',
+      strategy: 'alternating',
+      alternateEvery: 1,
+      targets: [
+        { accountId: accA.id, weight: 1, order: 0 },
+        { accountId: accB.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+    });
+
+    const routedAccounts: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const res = await fetch(`${routerUrl}/r/${vapi.slug}/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${vapi.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: 'deepseek-r1',
+          messages: [{ role: 'user', content: `Ping ${i}` }],
+        }),
+      });
+      assert.equal(res.status, 200);
+      routedAccounts.push(res.headers.get('x-deeproute-account') || '');
+      const json = (await res.json()) as { model: string };
+      if (i % 2 === 0) {
+        assert.equal(json.model, 'deepseek/deepseek-r1:free');
+      } else {
+        assert.equal(json.model, 'deepseek-ai/deepseek-r1');
+      }
+    }
+
+    assert.deepEqual(routedAccounts, ['OR-Acct-1', 'NIM-Acct-1', 'OR-Acct-1', 'NIM-Acct-1']);
+    assert.equal(upstreamA.hits[0]?.auth, 'Bearer sk-or-test-1');
+    assert.equal(upstreamB.hits[0]?.auth, 'Bearer nvapi-test-2');
+  });
+
+  it('fails over on HTTP 429, applies cooldown, and spills over to local models', async () => {
+    const pLocal = ctx.store.createProvider({
+      name: 'Ollama Local',
+      slug: 'ollama-test',
+      category: 'local',
+      preset: 'ollama',
+      baseUrl: `${localOllama.url}/v1`,
+      defaultModel: 'deepseek-r1:32b',
+      isLocal: true,
+    });
+    ctx.store.createAccount({
+      providerId: pLocal.id,
+      label: 'Local-GPU-1',
+      apiKey: '',
+    });
+
+    // Test local model auto-discovery via /api/tags
+    const discRes = await fetch(`${routerUrl}/api/providers/${pLocal.id}/discover`, {
+      method: 'POST',
+    });
+    assert.equal(discRes.status, 200);
+    const disc = (await discRes.json()) as { reachable: boolean; models: string[] };
+    assert.equal(disc.reachable, true);
+    assert.deepEqual(disc.models, ['deepseek-r1:32b', 'deepseek-r1:70b']);
+
+    // Force BOTH cloud upstreams to return 429 so request must spill over to Local Ollama
+    upstreamA.setBehavior((_req, _body, res) => {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '30' });
+      res.end(JSON.stringify({ error: { message: 'Rate limit exceeded' } }));
+    });
+    upstreamB.setBehavior((_req, _body, res) => {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '30' });
+      res.end(JSON.stringify({ error: { message: 'Rate limit exceeded' } }));
+    });
+
+    const vapi = ctx.store.getVirtualApiBySlug('ds-alt')!;
+    ctx.store.updateVirtualApi(vapi.id, { fallbackToLocal: true, maxRetries: 4 });
+
+    const res = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${vapi.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'deepseek-r1',
+        messages: [{ role: 'user', content: 'Need fallback to local!' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-deeproute-account'), 'Local-GPU-1');
+    assert.equal(res.headers.get('x-deeproute-attempts'), '3');
+
+    // Reset accounts for subsequent tests
+    ctx.limiter.resetAllAccounts();
+    upstreamA.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_a_reset',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+        })
+      );
+    });
+  });
+
+  it('streams SSE responses with DeepSeek reasoning_content and extracts usage', async () => {
+    const pStream = ctx.store.createProvider({
+      name: 'DeepSeek Stream Mock',
+      slug: 'ds-stream',
+      category: 'cloud-api',
+      preset: 'deepseek',
+      baseUrl: `${upstreamB.url}/v1`,
+      defaultModel: 'deepseek-reasoner',
+    });
+    const accStream = ctx.store.createAccount({
+      providerId: pStream.id,
+      label: 'DS-Stream-Acct',
+      apiKey: 'sk-ds-stream',
+    });
+    const vapiStream = ctx.store.createVirtualApi({
+      name: 'Stream Route',
+      slug: 'stream-route',
+      targets: [{ accountId: accStream.id, weight: 1, order: 0 }],
+      fallbackToLocal: false,
+    });
+
+    upstreamB.setBehavior((_req, _body, res) => {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+      });
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Thinking...' } }] })}\n\n`
+      );
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: '42' } }] })}\n\n`
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [],
+          usage: { prompt_tokens: 200, completion_tokens: 300, total_tokens: 500 },
+        })}\n\n`
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+
+    const res = await fetch(`${routerUrl}/r/stream-route/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${vapiStream.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'deepseek-reasoner',
+        stream: true,
+        messages: [{ role: 'user', content: 'What is 6*7?' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const sseText = await res.text();
+    assert.ok(sseText.includes('reasoning_content'));
+    assert.ok(sseText.includes('"42"'));
+    assert.ok(sseText.includes('[DONE]'));
+
+    ctx.telemetry.flush();
+    const logs = ctx.store.listRequestLogs(5);
+    assert.equal(logs[0]?.stream, true);
+    assert.equal(logs[0]?.totalTokens, 500);
+  });
+
+  it('enforces max_tokens clamp, route RPM limits, global kill switch, and 1B+ token accounting', async () => {
+    let observedMaxTokens: unknown = null;
+    upstreamB.setBehavior((_req, body, res) => {
+      observedMaxTokens = body.max_tokens;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_big',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'huge' }, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 750_000_000,
+            completion_tokens: 500_000_000,
+            total_tokens: 1_250_000_000, // 1.25 billion tokens!
+          },
+        })
+      );
+    });
+
+    const vapiLimited = ctx.store.createVirtualApi({
+      name: 'Limited Route',
+      slug: 'limited-route',
+      targets: ctx.store.getVirtualApiBySlug('stream-route')!.targets,
+      fallbackToLocal: false,
+      limits: { rpm: 1, maxTokensPerRequest: 2048 },
+    });
+
+    // First request succeeds, clamps max_tokens from 999999 -> 2048, records 1.25B tokens
+    const res1 = await fetch(`${routerUrl}/r/limited-route/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${vapiLimited.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        max_tokens: 999_999,
+        messages: [{ role: 'user', content: 'Clamp test' }],
+      }),
+    });
+    assert.equal(res1.status, 200);
+    assert.equal(observedMaxTokens, 2048);
+
+    // Second request immediately triggers route RPM limit (429)
+    const res2 = await fetch(`${routerUrl}/r/limited-route/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${vapiLimited.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: 'Should be rate limited' }],
+      }),
+    });
+    assert.equal(res2.status, 429);
+
+    // Verify 64-bit 1B+ token analytics overview
+    const overview = ctx.telemetry.getOverview(24);
+    assert.ok(overview.totalTokensAllTime >= 1_250_000_000);
+    assert.equal(overview.billionTokenProgressPct, 100);
+
+    // Verify global kill switch blocks requests with 503
+    ctx.store.updateGlobalConfig({ globalKillSwitch: true });
+    const resKill = await fetch(`${routerUrl}/r/stream-route/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ctx.store.getVirtualApiBySlug('stream-route')!.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: 'Blocked' }],
+      }),
+    });
+    assert.equal(resKill.status, 503);
+    // Lift globalTpm for subsequent test since we just logged 1.25B tokens in the 60s window
+    ctx.store.updateGlobalConfig({ globalKillSwitch: false, globalTpm: 0 });
+  });
+
+  it('routes outbound traffic through configured HTTP Proxy egress profile', async () => {
+    // Spin up a real local HTTP forward proxy to verify proxy egress path
+    let proxiedRequests = 0;
+    const proxyServer = http.createServer((clientReq, clientRes) => {
+      proxiedRequests += 1;
+      const targetUrl = new URL(clientReq.url!);
+      const fwd = http.request(
+        targetUrl,
+        {
+          method: clientReq.method,
+          headers: clientReq.headers,
+        },
+        (upstreamRes) => {
+          clientRes.writeHead(upstreamRes.statusCode ?? 200, upstreamRes.headers);
+          upstreamRes.pipe(clientRes);
+        }
+      );
+      clientReq.pipe(fwd);
+    });
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (proxyServer.address() as { port: number }).port;
+
+    try {
+      const egress = ctx.store.createEgressProfile({
+        name: 'VPN Gluetun HTTP Proxy',
+        kind: 'http-proxy',
+        proxyUrl: `http://127.0.0.1:${proxyPort}`,
+        region: 'eu-central-vpn',
+      });
+
+      const pProxy = ctx.store.createProvider({
+        name: 'Proxied DeepSeek',
+        slug: 'proxied-ds',
+        category: 'deepseek-free',
+        preset: 'chutes',
+        baseUrl: `${upstreamA.url}/v1`,
+        defaultModel: 'deepseek-ai/DeepSeek-V3',
+      });
+
+      const accProxy = ctx.store.createAccount({
+        providerId: pProxy.id,
+        label: 'VPN-Account-1',
+        apiKey: 'sk-vpn-1',
+        egressProfileId: egress.id,
+      });
+
+      const vapiProxy = ctx.store.createVirtualApi({
+        name: 'VPN Route',
+        slug: 'vpn-route',
+        targets: [{ accountId: accProxy.id, weight: 1, order: 0 }],
+        fallbackToLocal: false,
+      });
+
+      const res = await fetch(`${routerUrl}/r/vpn-route/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${vapiProxy.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: 'deepseek-chat',
+          messages: [{ role: 'user', content: 'Via VPN proxy!' }],
+        }),
+      });
+
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('x-deeproute-egress'), 'VPN Gluetun HTTP Proxy');
+      assert.equal(proxiedRequests, 1);
+    } finally {
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+    }
+  });
+
+  it('handles 60 simultaneous concurrent requests (streaming + JSON) with alternating split and zero leaked concurrency', async () => {
+    const CONCURRENCY = 60;
+    // Hold replies until all requests arrive, even on a busy CI worker.
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const timeout = setTimeout(release, 5000);
+    timeout.unref();
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    const delayedResponder = (tag: string) => (_req: http.IncomingMessage, body: Record<string, unknown>, res: http.ServerResponse) => {
+      inFlight += 1;
+      if (inFlight > peakInFlight) peakInFlight = inFlight;
+
+      if (inFlight === CONCURRENCY) {
+        clearTimeout(timeout);
+        release();
+      }
+      void gate.then(() => {
+        if (body.stream) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `stream-${tag}` } }] })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            })}\n\n`
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: `chatcmpl_conc_${tag}`,
+              object: 'chat.completion',
+              model: body.model,
+              choices: [{ index: 0, message: { role: 'assistant', content: `json-${tag}` }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            })
+          );
+        }
+        inFlight -= 1;
+      });
+    };
+
+    upstreamA.setBehavior(delayedResponder('A'));
+    upstreamB.setBehavior(delayedResponder('B'));
+
+    const accounts = ctx.store.listAccounts();
+    const accA = accounts.find((a) => a.label === 'OR-Acct-1')!;
+    const accB = accounts.find((a) => a.label === 'NIM-Acct-1')!;
+
+    const vapiLoad = ctx.store.createVirtualApi({
+      name: 'High Concurrency Alternator',
+      slug: 'conc-60',
+      strategy: 'alternating',
+      alternateEvery: 1,
+      targets: [
+        { accountId: accA.id, weight: 1, order: 0 },
+        { accountId: accB.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+      limits: { maxConcurrency: 100, rpm: 1000 },
+    });
+
+    const results = await Promise.all(
+      Array.from({ length: CONCURRENCY }, async (_, i) => {
+        const res = await fetch(`${routerUrl}/r/conc-60/v1/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${vapiLoad.apiKey}`,
+          },
+          body: JSON.stringify({
+            model: 'deepseek-r1',
+            stream: i % 2 === 0,
+            messages: [{ role: 'user', content: `Concurrent #${i}` }],
+          }),
+        });
+        const text = await res.text();
+        return {
+          status: res.status,
+          account: res.headers.get('x-deeproute-account'),
+          bodyOk: text.length > 0,
+        };
+      })
+    );
+
+    assert.equal(results.length, CONCURRENCY);
+    for (const r of results) {
+      assert.equal(r.status, 200);
+      assert.equal(r.bodyOk, true);
+    }
+
+    const countA = results.filter((r) => r.account === 'OR-Acct-1').length;
+    const countB = results.filter((r) => r.account === 'NIM-Acct-1').length;
+    assert.equal(countA, 30);
+    assert.equal(countB, 30);
+    assert.equal(peakInFlight, CONCURRENCY);
+
+    // Ensure zero leaked concurrency counters after burst finishes
+    assert.equal(ctx.limiter.getGlobalRuntime().activeConcurrency, 0);
+    ctx.router.flushCounters();
+    ctx.telemetry.flush();
+  });
+
+  it('rotates requests across 5 bind-ip egress interfaces and manages built-in WireGuard VPN profiles', async () => {
+    // 1. Create 5 bind-ip egress profiles simulating 5 Proxmox node exit interfaces
+    const fiveProfiles = Array.from({ length: 5 }, (_, i) =>
+      ctx.store.createEgressProfile({
+        name: `NIC ens${18 + i} (Exit #${i + 1})`,
+        kind: 'bind-ip',
+        bindIp: '127.0.0.1', // loopback valid on test host; verifies per-profile agent + rotation
+        region: `ens${18 + i}`,
+      })
+    );
+
+    const accounts = ctx.store.listAccounts();
+    const accA = accounts.find((a) => a.label === 'OR-Acct-1')!;
+
+    const vapiFiveNic = ctx.store.createVirtualApi({
+      name: '5-Interface Exit Pool',
+      slug: 'five-nic-pool',
+      strategy: 'round-robin',
+      targets: [{ accountId: accA.id, weight: 1, order: 0 }],
+      egressRotationIds: fiveProfiles.map((p) => p.id),
+      fallbackToLocal: false,
+    });
+
+    upstreamA.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_5nic',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        })
+      );
+    });
+
+    const seenExits: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const res = await fetch(`${routerUrl}/r/five-nic-pool/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${vapiFiveNic.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: 'deepseek-r1',
+          messages: [{ role: 'user', content: `NIC hop ${i}` }],
+        }),
+      });
+      assert.equal(res.status, 200);
+      seenExits.push(res.headers.get('x-deeproute-egress') || '');
+    }
+
+    assert.deepEqual(seenExits, [
+      'NIC ens18 (Exit #1)',
+      'NIC ens19 (Exit #2)',
+      'NIC ens20 (Exit #3)',
+      'NIC ens21 (Exit #4)',
+      'NIC ens22 (Exit #5)',
+      'NIC ens18 (Exit #1)',
+      'NIC ens19 (Exit #2)',
+      'NIC ens20 (Exit #3)',
+      'NIC ens21 (Exit #4)',
+      'NIC ens22 (Exit #5)',
+    ]);
+
+    // 2. Test built-in WireGuard VPN profile creation, sanitization, redaction & PBR export
+    const sampleWgConf = [
+      '[Interface]',
+      'PrivateKey = SUPER_SECRET_WG_PRIVATE_KEY_123456=',
+      'Address = 10.66.0.2/32',
+      'DNS = 1.1.1.1',
+      'PostUp = echo SHOULD_BE_STRIPPED',
+      '[Peer]',
+      'PublicKey = PEER_PUBLIC_KEY_ABCDEF=',
+      'Endpoint = 198.51.100.10:51820',
+      'AllowedIPs = 0.0.0.0/0',
+    ].join('\n');
+
+    const vpnCreateRes = await fetch(`${routerUrl}/api/vpn-profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Mullvad NL-01',
+        protocol: 'wireguard',
+        region: 'nl-ams',
+        providerHint: 'mullvad',
+        rawConfig: sampleWgConf,
+        autoCreateEgress: true,
+      }),
+    });
+    assert.equal(vpnCreateRes.status, 201);
+    const createdVpn = (await vpnCreateRes.json()) as {
+      id: string;
+      interfaceName: string;
+      routingTable: number;
+      tunnelIp: string;
+      endpoint: string;
+      egressProfileId: string;
+      configPreview: string;
+    };
+    assert.equal(createdVpn.tunnelIp, '10.66.0.2');
+    assert.equal(createdVpn.endpoint, '198.51.100.10:51820');
+    assert.ok(createdVpn.egressProfileId);
+    assert.ok(!createdVpn.configPreview.includes('SUPER_SECRET_WG_PRIVATE_KEY'));
+    assert.ok(!createdVpn.configPreview.includes('SHOULD_BE_STRIPPED'));
+
+    const exportRes = await fetch(`${routerUrl}/api/vpn-profiles/${createdVpn.id}/export`);
+    assert.equal(exportRes.status, 200);
+    const exported = (await exportRes.json()) as {
+      wgQuickConfig: string;
+      gluetunComposeYaml: string;
+    };
+    assert.ok(exported.wgQuickConfig.includes(`Table = ${createdVpn.routingTable}`));
+    assert.ok(exported.wgQuickConfig.includes(`ip rule add from 10.66.0.2/32 table ${createdVpn.routingTable}`));
+    assert.ok(!exported.wgQuickConfig.includes('SHOULD_BE_STRIPPED'));
+    assert.ok(exported.gluetunComposeYaml.includes('qmcgaw/gluetun:latest'));
+  });
+
+  it('safely encodes non-Latin account labels in response headers and fails closed on disabled pinned egress', async () => {
+    const disabledEgress = ctx.store.createEgressProfile({
+      name: 'Disabled VPN',
+      kind: 'socks5-proxy',
+      proxyUrl: 'socks5h://127.0.0.1:19999',
+      enabled: false,
+    });
+
+    const prov = ctx.store.listProviders().find((p) => p.slug === 'openrouter-a')!;
+    const accPinnedOff = ctx.store.createAccount({
+      providerId: prov.id,
+      label: 'Pinned-Off-VPN',
+      apiKey: 'sk-pinned-off',
+      egressProfileId: disabledEgress.id,
+    });
+    const accUnicode = ctx.store.createAccount({
+      providerId: prov.id,
+      label: '主要帳號',
+      apiKey: 'sk-unicode',
+    });
+
+    const vapiFailClosed = ctx.store.createVirtualApi({
+      name: 'Fail Closed Route',
+      slug: 'fail-closed-test',
+      strategy: 'priority-failover',
+      targets: [{ accountId: accPinnedOff.id, weight: 1, order: 0 }],
+      fallbackToLocal: false,
+    });
+
+    // Disabled pinned egress must NOT leak out host IP -> must return 503
+    const resLeak = await fetch(`${routerUrl}/r/fail-closed-test/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${vapiFailClosed.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'deepseek-r1',
+        messages: [{ role: 'user', content: 'Must not leak' }],
+      }),
+    });
+    assert.equal(resLeak.status, 503);
+
+    // Non-Latin account label ("主要帳號") must succeed without ERR_INVALID_CHAR
+    const vapiUnicode = ctx.store.createVirtualApi({
+      name: 'Unicode Header Route',
+      slug: 'unicode-test',
+      targets: [{ accountId: accUnicode.id, weight: 1, order: 0 }],
+      fallbackToLocal: false,
+    });
+    const resUni = await fetch(`${routerUrl}/r/unicode-test/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${vapiUnicode.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'deepseek-r1',
+        messages: [{ role: 'user', content: 'Hello unicode' }],
+      }),
+    });
+    assert.equal(resUni.status, 200);
+    assert.equal(decodeURIComponent(resUni.headers.get('x-deeproute-account') || ''), '主要帳號');
+  });
+
+  it('enforces provider RPM/TPD locks (e.g. 200k tokens/day), data privacy & -train aliases, and off-peak hours', async () => {
+    // 1. Unit-verify off-peak midnight wrap-around (DeepSeek 16:30 -> 00:30 UTC)
+    const dsSchedule = {
+      enabled: true,
+      startUtc: '16:30',
+      endUtc: '00:30',
+      mode: 'off-peak-only' as const,
+      offPeakLimitMultiplier: 2,
+    };
+    assert.equal(isOffPeakActive(dsSchedule, Date.parse('2026-12-25T23:00:00Z')), true);
+    assert.equal(isOffPeakActive(dsSchedule, Date.parse('2026-12-25T00:15:00Z')), true);
+    assert.equal(isOffPeakActive(dsSchedule, Date.parse('2026-12-25T12:00:00Z')), false);
+
+    // 2. Create a training provider with a 200k TPD lock + deepseek-v4.1-flash-train mapping
+    const provTrain = ctx.store.createProvider({
+      name: 'Free Train Provider',
+      slug: 'free-train-prov',
+      category: 'deepseek-free',
+      preset: 'openrouter',
+      baseUrl: `${upstreamA.url}/v1`,
+      defaultModel: 'deepseek-v4.1-flash-train',
+      modelMap: {
+        'deepseek-v4.1-flash-train': 'deepseek/deepseek-v4.1-flash-train',
+        'deepseek-v4.1-flash': 'deepseek/deepseek-v4.1-flash-train',
+      },
+      limits: { rpm: 30, tpd: 200_000 },
+      dataPolicy: {
+        storesData: true,
+        trainsOnData: true,
+        zeroDataRetention: false,
+        notes: 'Free tier trains on prompts',
+      },
+    });
+
+    // And a ZDR / no-training backup provider
+    const provZdr = ctx.store.createProvider({
+      name: 'ZDR Private Provider',
+      slug: 'zdr-private-prov',
+      category: 'cloud-api',
+      preset: 'nvidia-nim',
+      baseUrl: `${upstreamB.url}/v1`,
+      defaultModel: 'deepseek-v4.1-flash',
+      modelMap: {
+        'deepseek-v4.1-flash': 'nvidia/deepseek-v4.1-flash',
+      },
+      limits: { rpm: 30, tpd: 5_000_000 },
+      dataPolicy: {
+        storesData: false,
+        trainsOnData: false,
+        zeroDataRetention: true,
+        notes: 'Zero retention',
+      },
+    });
+
+    const accTrain = ctx.store.createAccount({
+      providerId: provTrain.id,
+      label: 'Train-Acct',
+      apiKey: 'sk-train',
+      priority: 1,
+    });
+    const accZdr = ctx.store.createAccount({
+      providerId: provZdr.id,
+      label: 'ZDR-Acct',
+      apiKey: 'sk-zdr',
+      priority: 2,
+    });
+
+    // Respond with 210,000 tokens from upstreamA so provTrain immediately hits its 200k TPD lock
+    upstreamA.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_tpd',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'from train' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 150_000, completion_tokens: 60_000, total_tokens: 210_000 },
+        })
+      );
+    });
+    upstreamB.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_zdr',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'from zdr' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 50, completion_tokens: 50, total_tokens: 100 },
+        })
+      );
+    });
+
+    // Route allowing training: 1st request uses Train-Acct (deepseek-v4.1-flash-train), consumes 210k > 200k TPD lock
+    const vapiAny = ctx.store.createVirtualApi({
+      name: 'Priority Any Privacy',
+      slug: 'priv-any',
+      strategy: 'priority-failover',
+      privacyMode: 'any',
+      targets: [
+        { accountId: accTrain.id, weight: 1, order: 0 },
+        { accountId: accZdr.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+    });
+
+    const r1 = await fetch(`${routerUrl}/r/priv-any/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiAny.apiKey}` },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash-train',
+        messages: [{ role: 'user', content: 'First call' }],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get('x-deeproute-account'), 'Train-Acct');
+    assert.equal(r1.headers.get('x-deeproute-model'), 'deepseek/deepseek-v4.1-flash-train');
+    assert.equal(r1.headers.get('x-deeproute-data-trains'), 'true');
+    assert.equal(r1.headers.get('x-deeproute-data-stores'), 'true');
+
+    // 2nd request: provTrain is now locked by its 200k TPD cap -> automatically fails over to ZDR-Acct!
+    const r2 = await fetch(`${routerUrl}/r/priv-any/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiAny.apiKey}` },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash-train',
+        messages: [{ role: 'user', content: 'Second call after 200k TPD lock' }],
+      }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get('x-deeproute-account'), 'ZDR-Acct');
+    assert.equal(r2.headers.get('x-deeproute-model'), 'nvidia/deepseek-v4.1-flash');
+    assert.equal(r2.headers.get('x-deeproute-data-trains'), 'false');
+
+    // 3. No-training Virtual API lock skips provTrain even with fresh limits
+    const vapiNoTrain = ctx.store.createVirtualApi({
+      name: 'No Training Route',
+      slug: 'priv-no-train',
+      strategy: 'priority-failover',
+      privacyMode: 'no-training',
+      targets: [
+        { accountId: accTrain.id, weight: 1, order: 0 },
+        { accountId: accZdr.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+    });
+    const r3 = await fetch(`${routerUrl}/r/priv-no-train/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiNoTrain.apiKey}` },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'Private prompt' }],
+      }),
+    });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.headers.get('x-deeproute-account'), 'ZDR-Acct');
+    assert.equal(r3.headers.get('x-deeproute-data-trains'), 'false');
+
+    // 4. Off-peak-only lock skips a provider outside its UTC window
+    const nowUtcHour = new Date().getUTCHours();
+    // Pick a 1-hour window guaranteed to be outside the current UTC hour
+    const lockedStart = `${String((nowUtcHour + 3) % 24).padStart(2, '0')}:00`;
+    const lockedEnd = `${String((nowUtcHour + 4) % 24).padStart(2, '0')}:00`;
+    const provOffPeakLocked = ctx.store.createProvider({
+      name: 'Off-Peak Only Provider',
+      slug: 'off-peak-locked',
+      category: 'cloud-api',
+      preset: 'deepseek',
+      baseUrl: `${upstreamA.url}/v1`,
+      defaultModel: 'deepseek-chat',
+      offPeak: {
+        enabled: true,
+        startUtc: lockedStart,
+        endUtc: lockedEnd,
+        mode: 'off-peak-only',
+        offPeakLimitMultiplier: 1,
+      },
+    });
+    const accOffPeak = ctx.store.createAccount({
+      providerId: provOffPeakLocked.id,
+      label: 'OffPeak-Only-Acct',
+      apiKey: 'sk-op',
+    });
+    const vapiOffPeak = ctx.store.createVirtualApi({
+      name: 'Off-Peak Test Route',
+      slug: 'off-peak-route',
+      strategy: 'priority-failover',
+      targets: [
+        { accountId: accOffPeak.id, weight: 1, order: 0 },
+        { accountId: accZdr.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+    });
+    const r4 = await fetch(`${routerUrl}/r/off-peak-route/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiOffPeak.apiKey}` },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'Outside off-peak' }],
+      }),
+    });
+    assert.equal(r4.status, 200);
+    assert.equal(r4.headers.get('x-deeproute-account'), 'ZDR-Acct');
+  });
+
+  it('rotates evenly across 5 exits with 5 unpinned targets and rejects invalid off-peak times', async () => {
+    // 1. Regression for 5-target / 5-exit modulo skew
+    const fiveExits = Array.from({ length: 5 }, (_, i) =>
+      ctx.store.createEgressProfile({
+        name: `MultiTarget-Exit-${i + 1}`,
+        kind: 'bind-ip',
+        bindIp: '127.0.0.1',
+        region: `nic-${i + 1}`,
+      })
+    );
+    const prov = ctx.store.listProviders().find((p) => p.slug === 'openrouter-a')!;
+    const fiveAccounts = Array.from({ length: 5 }, (_, i) =>
+      ctx.store.createAccount({
+        providerId: prov.id,
+        label: `Pool-Acct-${i + 1}`,
+        apiKey: `sk-pool-${i + 1}`,
+        priority: i + 1,
+      })
+    );
+
+    const vapi5x5 = ctx.store.createVirtualApi({
+      name: '5x5 Priority Exit Pool',
+      slug: 'five-by-five',
+      strategy: 'priority-failover',
+      targets: fiveAccounts.map((a, order) => ({ accountId: a.id, weight: 1, order })),
+      egressRotationIds: fiveExits.map((e) => e.id),
+      fallbackToLocal: false,
+    });
+
+    upstreamA.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_5x5',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        })
+      );
+    });
+
+    const exitsUsed: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const res = await fetch(`${routerUrl}/r/five-by-five/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapi5x5.apiKey}` },
+        body: JSON.stringify({ model: 'deepseek-r1', messages: [{ role: 'user', content: `5x5 ${i}` }] }),
+      });
+      assert.equal(res.status, 200);
+      exitsUsed.push(res.headers.get('x-deeproute-egress') || '');
+    }
+
+    assert.deepEqual(exitsUsed, [
+      'MultiTarget-Exit-1',
+      'MultiTarget-Exit-2',
+      'MultiTarget-Exit-3',
+      'MultiTarget-Exit-4',
+      'MultiTarget-Exit-5',
+      'MultiTarget-Exit-1',
+      'MultiTarget-Exit-2',
+      'MultiTarget-Exit-3',
+      'MultiTarget-Exit-4',
+      'MultiTarget-Exit-5',
+    ]);
+
+    // 2. Regression for invalid off-peak UTC times (e.g. "25:61", "24:00")
+    assert.equal(
+      isOffPeakActive({
+        enabled: true,
+        startUtc: '25:61',
+        endUtc: '00:30',
+        mode: 'off-peak-only',
+        offPeakLimitMultiplier: 1,
+      }),
+      false
+    );
+    assert.equal(
+      isOffPeakActive({
+        enabled: true,
+        startUtc: '16:30',
+        endUtc: '24:00',
+        mode: 'off-peak-only',
+        offPeakLimitMultiplier: 1,
+      }),
+      false
+    );
+
+    const badOffPeakRes = await fetch(`${routerUrl}/api/providers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Bad Schedule Provider',
+        slug: 'bad-schedule-prov',
+        category: 'cloud-api',
+        preset: 'custom',
+        baseUrl: `${upstreamA.url}/v1`,
+        defaultModel: 'deepseek-chat',
+        offPeak: {
+          enabled: true,
+          startUtc: '25:61',
+          endUtc: '00:30',
+          mode: 'off-peak-only',
+          offPeakLimitMultiplier: 1,
+        },
+      }),
+    });
+    assert.equal(badOffPeakRes.status, 400);
+  });
+});

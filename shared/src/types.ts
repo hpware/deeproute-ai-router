@@ -1,0 +1,372 @@
+export type EgressKind = 'direct' | 'bind-ip' | 'http-proxy' | 'socks5-proxy';
+
+export type EgressStatus = 'unknown' | 'healthy' | 'degraded' | 'offline';
+
+export interface EgressProfile {
+  id: string;
+  name: string;
+  kind: EgressKind;
+  proxyUrl: string | null;
+  bindIp: string | null;
+  region: string | null;
+  notes: string | null;
+  enabled: boolean;
+  lastCheckedAt: string | null;
+  lastObservedIp: string | null;
+  lastLatencyMs: number | null;
+  lastStatus: EgressStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ProviderCategory = 'deepseek-free' | 'cloud-api' | 'local';
+
+export type ProviderPreset =
+  | 'deepseek'
+  | 'openrouter'
+  | 'nvidia-nim'
+  | 'chutes'
+  | 'groq'
+  | 'cerebras'
+  | 'sambanova'
+  | 'together'
+  | 'siliconflow'
+  | 'ollama'
+  | 'lmstudio'
+  | 'vllm'
+  | 'llamacpp'
+  | 'custom';
+
+export interface ProviderDataPolicy {
+  /** Provider stores prompts and/or completions */
+  storesData: boolean;
+  /** Provider trains or fine-tunes models on your requests/responses */
+  trainsOnData: boolean;
+  /** Provider guarantees zero data retention (or runs 100% locally) */
+  zeroDataRetention: boolean;
+  /** Human-readable privacy notes (e.g., "Free tier logs & trains; -train alias") */
+  notes: string | null;
+}
+
+export type PrivacyMode = 'any' | 'no-training' | 'zdr-only';
+
+export const DEFAULT_PROVIDER_DATA_POLICY: ProviderDataPolicy = {
+  storesData: false,
+  trainsOnData: false,
+  zeroDataRetention: false,
+  notes: null,
+};
+
+export type OffPeakMode = 'always' | 'off-peak-only' | 'prefer-off-peak';
+
+export interface OffPeakSchedule {
+  enabled: boolean;
+  /** UTC start time in 24h HH:MM format, e.g. "16:30" */
+  startUtc: string;
+  /** UTC end time in 24h HH:MM format, e.g. "00:30" (supports midnight wrap) */
+  endUtc: string;
+  /** 'off-peak-only' locks provider outside window; 'prefer-off-peak' boosts priority during window */
+  mode: OffPeakMode;
+  /** Optional multiplier applied to RPM/TPM/TPD limits during off-peak window (default 1) */
+  offPeakLimitMultiplier: number;
+}
+
+export const DEFAULT_OFF_PEAK_SCHEDULE: OffPeakSchedule = {
+  enabled: false,
+  startUtc: '16:30',
+  endUtc: '00:30',
+  mode: 'off-peak-only',
+  offPeakLimitMultiplier: 1,
+};
+
+export interface Provider {
+  id: string;
+  name: string;
+  slug: string;
+  category: ProviderCategory;
+  preset: ProviderPreset;
+  baseUrl: string;
+  defaultModel: string;
+  modelMap: Record<string, string>;
+  defaultHeaders: Record<string, string>;
+  supportsStreaming: boolean;
+  isLocal: boolean;
+  enabled: boolean;
+  /** Provider-wide rate/token locks (e.g., 30 RPM, 200k TPD across all accounts on this provider) */
+  limits: RateLimitConfig;
+  /** Data retention & model training disclosure for this provider */
+  dataPolicy: ProviderDataPolicy;
+  /** Optional off-peak routing window (e.g., DeepSeek 16:30-00:30 UTC) */
+  offPeak: OffPeakSchedule;
+  discoveredModels: string[];
+  lastHealthCheckAt: string | null;
+  lastHealthStatus: 'unknown' | 'healthy' | 'offline';
+  lastLatencyMs: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RateLimitConfig {
+  /** Requests per minute (0 = unlimited) */
+  rpm: number;
+  /** Requests per day (0 = unlimited) */
+  rpd: number;
+  /** Tokens per minute (0 = unlimited) */
+  tpm: number;
+  /** Tokens per day (0 = unlimited) */
+  tpd: number;
+  /** Max concurrent in-flight requests (0 = unlimited) */
+  maxConcurrency: number;
+  /** Max tokens clamp per single request (0 = inherit global) */
+  maxTokensPerRequest: number;
+  /** Total request timeout in ms (0 = inherit global) */
+  timeoutMs: number;
+  /** Time-to-first-byte timeout in ms (0 = inherit global) */
+  ttftTimeoutMs: number;
+}
+
+export type CircuitState = 'closed' | 'open' | 'half-open';
+
+export interface AccountRuntimeState {
+  activeConcurrency: number;
+  circuitState: CircuitState;
+  consecutiveFailures: number;
+  cooldownUntil: number | null;
+  lastError: string | null;
+  rpmUsed: number;
+  rpdUsed: number;
+  tpmUsed: number;
+  tpdUsed: number;
+  totalRequests: number;
+  totalTokens: number;
+  emaLatencyMs: number | null;
+}
+
+export interface Account {
+  id: string;
+  providerId: string;
+  providerName?: string;
+  providerPreset?: ProviderPreset;
+  isLocal?: boolean;
+  label: string;
+  apiKeyMasked: string;
+  hasApiKey: boolean;
+  egressProfileId: string | null;
+  egressProfileName?: string | null;
+  customHeaders: Record<string, string>;
+  modelOverride: string | null;
+  priority: number;
+  weight: number;
+  enabled: boolean;
+  limits: RateLimitConfig;
+  runtime: AccountRuntimeState;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type RoutingStrategy =
+  | 'alternating'
+  | 'round-robin'
+  | 'weighted'
+  | 'priority-failover'
+  | 'least-loaded'
+  | 'local-first';
+
+export interface VirtualApiTarget {
+  accountId: string;
+  weight: number;
+  order: number;
+  modelOverride?: string | null;
+  fallbackOnly?: boolean;
+}
+
+export interface VirtualApi {
+  id: string;
+  name: string;
+  slug: string;
+  apiKey: string;
+  description: string | null;
+  strategy: RoutingStrategy;
+  /** For alternating strategy: switch target after every N requests (1 = every other request) */
+  alternateEvery: number;
+  targets: VirtualApiTarget[];
+  /** Optional pool of egress profile IDs to rotate when an account has no pinned egress */
+  egressRotationIds: string[];
+  /** Automatically spill over to enabled local model accounts when all cloud targets fail/limit */
+  fallbackToLocal: boolean;
+  /** Data privacy lock: 'any' | 'no-training' (blocks trainsOnData) | 'zdr-only' (blocks storesData & trainsOnData) */
+  privacyMode: PrivacyMode;
+  requireAuth: boolean;
+  maxRetries: number;
+  limits: RateLimitConfig;
+  enabled: boolean;
+  requestCounter: number;
+  totalRequests: number;
+  totalTokens: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GlobalSafetyConfig {
+  globalKillSwitch: boolean;
+  globalRpm: number;
+  globalTpm: number;
+  globalTpd: number;
+  globalMaxConcurrency: number;
+  maxRequestBodyBytes: number;
+  maxTokensClamp: number;
+  defaultTimeoutMs: number;
+  defaultTtftTimeoutMs: number;
+  circuitBreakerThreshold: number;
+  circuitBreakerCooldownMs: number;
+  rateLimitCooldownMs: number;
+  logRetentionRows: number;
+  ipProbeUrl: string;
+}
+
+export interface UsageBucket {
+  bucketTs: string;
+  requests: number;
+  errors: number;
+  failovers: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  avgLatencyMs: number;
+}
+
+export interface ProviderBreakdown {
+  providerId: string;
+  providerName: string;
+  isLocal: boolean;
+  requests: number;
+  errors: number;
+  totalTokens: number;
+  avgLatencyMs: number;
+}
+
+export interface EgressBreakdown {
+  egressProfileId: string;
+  egressName: string;
+  kind: EgressKind;
+  lastObservedIp: string | null;
+  requests: number;
+  errors: number;
+  totalTokens: number;
+}
+
+export interface AnalyticsOverview {
+  totalTokensAllTime: number;
+  totalPromptTokensAllTime: number;
+  totalCompletionTokensAllTime: number;
+  totalRequestsAllTime: number;
+  billionTokenTarget: number;
+  billionTokenProgressPct: number;
+  tokensPerMinuteCurrent: number;
+  requestsPerMinuteCurrent: number;
+  activeConcurrency: number;
+  successRate24h: number;
+  avgLatencyMs24h: number;
+  failoverCount24h: number;
+  activeProviders: number;
+  healthyAccounts: number;
+  cooledDownAccounts: number;
+  openCircuitAccounts: number;
+  localAccounts: number;
+  activeEgressProfiles: number;
+  globalKillSwitch: boolean;
+  buckets: UsageBucket[];
+  byProvider: ProviderBreakdown[];
+  byEgress: EgressBreakdown[];
+}
+
+export interface RequestLogEntry {
+  id: number;
+  requestId: string;
+  timestamp: string;
+  virtualApiId: string | null;
+  virtualApiSlug: string | null;
+  providerId: string | null;
+  providerName: string | null;
+  accountId: string | null;
+  accountLabel: string | null;
+  egressProfileId: string | null;
+  egressName: string | null;
+  requestedModel: string;
+  upstreamModel: string | null;
+  statusCode: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  latencyMs: number;
+  ttftMs: number | null;
+  stream: boolean;
+  attempts: number;
+  failoverReason: string | null;
+  errorMessage: string | null;
+  isLocal: boolean;
+}
+
+export interface LocalDiscoveryResult {
+  providerId: string;
+  reachable: boolean;
+  latencyMs: number;
+  models: string[];
+  error?: string;
+}
+
+export interface EgressProbeResult {
+  egressProfileId: string;
+  healthy: boolean;
+  observedIp: string | null;
+  latencyMs: number;
+  error?: string;
+}
+
+export type VpnProtocol = 'wireguard' | 'openvpn' | 'gluetun-proxy';
+export type VpnProfileStatus = 'saved' | 'connected' | 'disconnected' | 'error';
+
+export interface VpnProfile {
+  id: string;
+  name: string;
+  protocol: VpnProtocol;
+  interfaceName: string;
+  routingTable: number;
+  tunnelIp: string | null;
+  endpoint: string | null;
+  region: string | null;
+  providerHint: string | null;
+  egressProfileId: string | null;
+  status: VpnProfileStatus;
+  lastError: string | null;
+  hasConfig: boolean;
+  configPreview: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProviderPresetDefinition {
+  preset: ProviderPreset;
+  name: string;
+  category: ProviderCategory;
+  baseUrl: string;
+  defaultModel: string;
+  modelMap: Record<string, string>;
+  defaultHeaders: Record<string, string>;
+  isLocal: boolean;
+  limits?: Partial<RateLimitConfig>;
+  dataPolicy: ProviderDataPolicy;
+  offPeak?: Partial<OffPeakSchedule>;
+  notes: string;
+}
+
+export const DEFAULT_RATE_LIMITS: RateLimitConfig = {
+  rpm: 0,
+  rpd: 0,
+  tpm: 0,
+  tpd: 0,
+  maxConcurrency: 0,
+  maxTokensPerRequest: 0,
+  timeoutMs: 0,
+  ttftTimeoutMs: 0,
+};

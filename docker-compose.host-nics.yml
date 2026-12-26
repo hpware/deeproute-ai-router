@@ -1,0 +1,55 @@
+name: deeproute-multi-nic
+
+# Use this compose file on a Proxmox VM or LXC that has 5 network interfaces
+# (each with a different IP exit) and/or native WireGuard VPN profiles.
+#
+# Launch:
+#   docker compose -f docker-compose.host-nics.yml up -d --build
+#
+# Because network_mode is "host":
+#   1. DeepRoute directly sees all 5 NICs / VPN interfaces on the Proxmox node.
+#   2. Click "Sync Host Interfaces" (or POST /api/egress/sync-interfaces) to
+#      register all 5 exit IPs automatically as bind-ip Egress Profiles.
+#   3. Native WireGuard VPN profiles added in DeepRoute can be brought up live
+#      with isolated source-based routing tables (51820, 51821, ...).
+services:
+  deeproute:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: deeproute-ai-router:latest
+    container_name: deeproute
+    restart: unless-stopped
+    network_mode: host
+    # Run as root only when using built-in live wg-quick VPN bring-up;
+    # comment out `user: "0:0"` if using host NICs only without wg-quick.
+    user: "0:0"
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    environment:
+      - HOST=0.0.0.0
+      - PORT=${DEEPROUTE_PORT:-8787}
+      - TZ=${TZ:-UTC}
+      - DEEPROUTE_ADMIN_TOKEN=${DEEPROUTE_ADMIN_TOKEN:-}
+      - DEEPROUTE_DB_PATH=/data/deeproute.sqlite
+      - DEEPROUTE_WEB_DIST=/app/web/dist
+    volumes:
+      - deeproute_data:/data
+    ulimits:
+      # Handles 50-250+ simultaneous streaming requests cleanly
+      nofile:
+        soft: 65536
+        hard: 65536
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  deeproute_data:

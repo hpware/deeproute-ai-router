@@ -1,0 +1,138 @@
+name: deeproute
+
+services:
+  deeproute:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: deeproute-ai-router:latest
+    container_name: deeproute
+    restart: unless-stopped
+    ports:
+      - "${DEEPROUTE_PORT:-8787}:8787"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8787
+      - TZ=${TZ:-UTC}
+      - DEEPROUTE_ADMIN_TOKEN=${DEEPROUTE_ADMIN_TOKEN:-}
+      - DEEPROUTE_DB_PATH=/data/deeproute.sqlite
+      - DEEPROUTE_WEB_DIST=/app/web/dist
+    volumes:
+      - deeproute_data:/data
+    extra_hosts:
+      # Reach Ollama / vLLM / LM Studio running on your Proxmox host or VM
+      - "host.docker.internal:host-gateway"
+    ulimits:
+      # Raised FD limit for high-concurrency 1B+ token streaming workloads
+      nofile:
+        soft: 65536
+        hard: 65536
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - deeproute_net
+
+  # ---------------------------------------------------------------------------
+  # Optional Multi-VPN Egress Pool (enable with: docker compose --profile vpn up -d)
+  # Each Gluetun container opens an isolated VPN tunnel and exposes an HTTP proxy
+  # on the private Docker network. Add them in DeepRoute -> Egress / IPs & VPNs:
+  #   - http://vpn-egress-1:8888
+  #   - http://vpn-egress-2:8888
+  # ---------------------------------------------------------------------------
+  vpn-egress-1:
+    image: qmcgaw/gluetun:latest
+    container_name: deeproute-vpn-1
+    profiles: ["vpn"]
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=${VPN_1_PROVIDER:-custom}
+      - VPN_TYPE=${VPN_1_TYPE:-wireguard}
+      - WIREGUARD_PRIVATE_KEY=${VPN_1_WG_PRIVATE_KEY:-}
+      - WIREGUARD_ADDRESSES=${VPN_1_WG_ADDRESSES:-}
+      - WIREGUARD_PUBLIC_KEY=${VPN_1_WG_PUBLIC_KEY:-}
+      - WIREGUARD_ENDPOINT_IP=${VPN_1_WG_ENDPOINT_IP:-}
+      - WIREGUARD_ENDPOINT_PORT=${VPN_1_WG_ENDPOINT_PORT:-51820}
+      - SERVER_COUNTRIES=${VPN_1_COUNTRIES:-}
+      - HTTPPROXY=on
+      - HTTPPROXY_LISTENING_ADDRESS=:8888
+      - HTTPPROXY_USER=${VPN_PROXY_USER:-}
+      - HTTPPROXY_PASSWORD=${VPN_PROXY_PASS:-}
+      - TZ=${TZ:-UTC}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - deeproute_net
+
+  vpn-egress-2:
+    image: qmcgaw/gluetun:latest
+    container_name: deeproute-vpn-2
+    profiles: ["vpn"]
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=${VPN_2_PROVIDER:-custom}
+      - VPN_TYPE=${VPN_2_TYPE:-wireguard}
+      - WIREGUARD_PRIVATE_KEY=${VPN_2_WG_PRIVATE_KEY:-}
+      - WIREGUARD_ADDRESSES=${VPN_2_WG_ADDRESSES:-}
+      - WIREGUARD_PUBLIC_KEY=${VPN_2_WG_PUBLIC_KEY:-}
+      - WIREGUARD_ENDPOINT_IP=${VPN_2_WG_ENDPOINT_IP:-}
+      - WIREGUARD_ENDPOINT_PORT=${VPN_2_WG_ENDPOINT_PORT:-51820}
+      - SERVER_COUNTRIES=${VPN_2_COUNTRIES:-}
+      - HTTPPROXY=on
+      - HTTPPROXY_LISTENING_ADDRESS=:8888
+      - HTTPPROXY_USER=${VPN_PROXY_USER:-}
+      - HTTPPROXY_PASSWORD=${VPN_PROXY_PASS:-}
+      - TZ=${TZ:-UTC}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - deeproute_net
+
+  # ---------------------------------------------------------------------------
+  # Optional Local Model Engine (enable with: docker compose --profile local up -d)
+  # Add as an Ollama provider in DeepRoute -> Local Models:
+  #   Base URL: http://ollama:11434/v1
+  # ---------------------------------------------------------------------------
+  ollama:
+    image: ollama/ollama:latest
+    container_name: deeproute-ollama
+    profiles: ["local"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    # Uncomment for Proxmox NVIDIA GPU passthrough (requires nvidia-container-toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    networks:
+      - deeproute_net
+
+volumes:
+  deeproute_data:
+  ollama_models:
+
+networks:
+  deeproute_net:
+    driver: bridge

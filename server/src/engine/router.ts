@@ -1,0 +1,408 @@
+import type { EgressProfile, PrivacyMode, Provider, VirtualApi, VirtualApiTarget } from '@deeproute/shared';
+import type { AccountRecord, RouterDatabase } from '../db/database.js';
+import { isOffPeakActive, type SafetyLimiter } from './limiter.js';
+
+export interface RouteCandidate {
+  account: AccountRecord;
+  provider: Provider;
+  egressProfile: EgressProfile | null;
+  /** True when egress should be drawn lazily from the Virtual API rotation pool on actual attempt */
+  useEgressPool: boolean;
+  upstreamModel: string;
+  isFallback: boolean;
+  offPeakActive: boolean;
+}
+
+export class RoutingEngine {
+  private readonly readVersion;
+  private snapshot?: {
+    writes: number;
+    version: number;
+    providers: Map<string, Provider>;
+    accounts: Map<string, AccountRecord>;
+    egressMap: Map<string, EgressProfile>;
+  };
+  private readonly routeCounters = new Map<string, number>();
+  private readonly dirtyCounters = new Set<string>();
+  private readonly egressCounters = new Map<string, number>();
+  private readonly weightedState = new Map<string, Map<string, number>>();
+  private counterFlushTimer: NodeJS.Timeout | null = null;
+
+  constructor(
+    private readonly store: RouterDatabase,
+    private readonly limiter: SafetyLimiter
+  ) {
+    // total_changes covers this connection (including cascades), data_version covers other writers.
+    this.readVersion = store.db.prepare(
+      'SELECT total_changes() AS writes, data_version AS version FROM pragma_data_version'
+    );
+    this.counterFlushTimer = setInterval(() => this.flushCounters(), 1000);
+    this.counterFlushTimer.unref();
+  }
+
+  private routingSnapshot() {
+    const { writes, version } = this.readVersion.get() as { writes: number; version: number };
+    if (this.snapshot?.writes === writes && this.snapshot.version === version) return this.snapshot;
+    const snapshot = {
+      writes,
+      version,
+      providers: new Map(this.store.listProviders().map(p => [p.id, p])),
+      accounts: new Map(this.store.listAccounts().map(a => [a.id, a])),
+      egressMap: new Map(this.store.listEgressProfiles().map(e => [e.id, e])),
+    };
+    // A rollback does not undo total_changes. Never cache uncommitted rows.
+    if (!this.store.db.isTransaction) this.snapshot = snapshot;
+    return snapshot;
+  }
+
+  public flushCounters(): void {
+    if (this.dirtyCounters.size === 0) return;
+    const ids = Array.from(this.dirtyCounters);
+    this.dirtyCounters.clear();
+    const stmt = this.store.db.prepare('UPDATE virtual_apis SET request_counter = ? WHERE id = ?');
+    this.store.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const id of ids) {
+        const val = this.routeCounters.get(id);
+        if (val !== undefined) {
+          stmt.run(val, id);
+        }
+      }
+      this.store.db.exec('COMMIT');
+    } catch {
+      this.store.db.exec('ROLLBACK');
+    }
+  }
+
+  public stop(): void {
+    if (this.counterFlushTimer) {
+      clearInterval(this.counterFlushTimer);
+      this.counterFlushTimer = null;
+    }
+    this.flushCounters();
+  }
+
+  private nextCounter(vapi: VirtualApi): number {
+    const current = this.routeCounters.get(vapi.id) ?? vapi.requestCounter;
+    const next = current + 1;
+    this.routeCounters.set(vapi.id, next);
+    this.dirtyCounters.add(vapi.id);
+    return current;
+  }
+
+  private nextEgressFromPool(
+    vapi: VirtualApi,
+    egressMap: Map<string, EgressProfile>
+  ): EgressProfile | null {
+    const enabledPool: EgressProfile[] = [];
+    const healthyPool: EgressProfile[] = [];
+    for (const id of vapi.egressRotationIds) {
+      const e = egressMap.get(id);
+      if (!e || !e.enabled) continue;
+      enabledPool.push(e);
+      if (e.lastStatus !== 'offline') healthyPool.push(e);
+    }
+
+    const activePool = healthyPool.length > 0 ? healthyPool : enabledPool;
+    if (activePool.length === 0) return null;
+
+    const idx = this.egressCounters.get(vapi.id) ?? 0;
+    this.egressCounters.set(vapi.id, idx + 1);
+    return activePool[idx % activePool.length]!;
+  }
+
+  /**
+   * Resolves the egress profile for an actual outbound attempt. Advancing the
+   * Virtual API's rotation pool here (instead of during candidate list building)
+   * prevents N-target / N-exit modulo skew where every request hits exit #1.
+   */
+  public resolveAttemptEgress(vapi: VirtualApi, candidate: RouteCandidate): EgressProfile | null {
+    if (!candidate.useEgressPool) {
+      return candidate.egressProfile;
+    }
+    const { egressMap } = this.routingSnapshot();
+    return this.nextEgressFromPool(vapi, egressMap) ?? candidate.egressProfile;
+  }
+
+  private resolveUpstreamModel(
+    requestedModel: string,
+    target: VirtualApiTarget | null,
+    account: AccountRecord,
+    provider: Provider
+  ): string {
+    if (target?.modelOverride) return target.modelOverride;
+    if (account.modelOverride) return account.modelOverride;
+    if (requestedModel && provider.modelMap[requestedModel]) {
+      return provider.modelMap[requestedModel]!;
+    }
+    // Strip privacy / train suffixes when checking fallback alias (e.g. deepseek-v4.1-flash-train or -private)
+    const stripped = requestedModel.replace(/-(no-train|private|train)$/i, '');
+    if (stripped && stripped !== requestedModel && provider.modelMap[stripped]) {
+      return provider.modelMap[stripped]!;
+    }
+    // If client explicitly requested one of the provider's discovered models, pass it through
+    if (requestedModel && provider.discoveredModels.includes(requestedModel)) {
+      return requestedModel;
+    }
+    if (stripped && provider.discoveredModels.includes(stripped)) {
+      return stripped;
+    }
+    return provider.defaultModel || stripped || requestedModel;
+  }
+
+  private providerAllowedByPrivacy(provider: Provider, effectiveMode: PrivacyMode): boolean {
+    if (provider.isLocal) return true;
+    if (effectiveMode === 'no-training') {
+      return !provider.dataPolicy.trainsOnData;
+    }
+    if (effectiveMode === 'zdr-only') {
+      return !provider.dataPolicy.trainsOnData && !provider.dataPolicy.storesData;
+    }
+    return true;
+  }
+
+  /**
+   * Builds an ordered list of candidate upstreams for the current request,
+   * applying the Virtual API's routing strategy (including "alternating" /
+   * route every other request), egress IP/VPN binding/rotation, data privacy
+   * locks, off-peak scheduling, and local fallback.
+   */
+  public selectCandidates(
+    vapi: VirtualApi,
+    requestedModel: string,
+    nowMs = Date.now()
+  ): RouteCandidate[] {
+    const { providers, accounts, egressMap } = this.routingSnapshot();
+
+    // Per-request privacy hint via model suffix (e.g. deepseek-v4.1-flash-private / -no-train)
+    const requestRequiresNoTrain = /-(no-train|private)$/i.test(requestedModel);
+    const effectivePrivacy: PrivacyMode =
+      vapi.privacyMode === 'zdr-only'
+        ? 'zdr-only'
+        : vapi.privacyMode === 'no-training' || requestRequiresNoTrain
+          ? 'no-training'
+          : 'any';
+
+    const buildCandidate = (
+      account: AccountRecord,
+      target: VirtualApiTarget | null,
+      isFallback: boolean
+    ): RouteCandidate | null => {
+      if (!account.enabled) return null;
+      const provider = providers.get(account.providerId);
+      if (!provider || !provider.enabled) return null;
+
+      // Enforce data privacy & training lock
+      if (!this.providerAllowedByPrivacy(provider, effectivePrivacy)) {
+        return null;
+      }
+
+      // Enforce off-peak window lock
+      const offPeakActive = isOffPeakActive(provider.offPeak, nowMs);
+      if (provider.offPeak?.enabled && provider.offPeak.mode === 'off-peak-only' && !offPeakActive) {
+        return null;
+      }
+
+      let egressProfile: EgressProfile | null = null;
+      let useEgressPool = false;
+      if (!provider.isLocal) {
+        // Fail-closed for explicitly pinned VPN/IP egress: if an account is pinned
+        // to a specific egress profile and that profile is disabled or missing,
+        // skip the account rather than leaking traffic out the host IP.
+        const hasSpecificPin =
+          account.egressProfileId && account.egressProfileId !== 'egress_direct';
+        if (hasSpecificPin) {
+          const pinned = egressMap.get(account.egressProfileId!);
+          if (!pinned || !pinned.enabled) {
+            return null;
+          }
+          egressProfile = pinned;
+        } else if (vapi.egressRotationIds.length > 0) {
+          useEgressPool = true;
+          if (account.egressProfileId) {
+            const fallbackPinned = egressMap.get(account.egressProfileId);
+            if (fallbackPinned && fallbackPinned.enabled) {
+              egressProfile = fallbackPinned;
+            }
+          }
+        } else if (account.egressProfileId) {
+          const fallbackPinned = egressMap.get(account.egressProfileId);
+          if (fallbackPinned && fallbackPinned.enabled) {
+            egressProfile = fallbackPinned;
+          }
+        }
+      }
+
+      return {
+        account,
+        provider,
+        egressProfile,
+        useEgressPool,
+        upstreamModel: this.resolveUpstreamModel(requestedModel, target, account, provider),
+        isFallback,
+        offPeakActive,
+      };
+    };
+
+    // If user configured explicit targets on the Virtual API, use them;
+    // otherwise automatically include all enabled non-local accounts (plus local if no cloud accounts).
+    let configuredTargets: VirtualApiTarget[] = [...vapi.targets].sort((a, b) => a.order - b.order);
+    if (configuredTargets.length === 0) {
+      const enabledAccounts = Array.from(accounts.values()).filter((a) => {
+        const p = providers.get(a.providerId);
+        return a.enabled && p && p.enabled;
+      });
+      const cloudAccounts = enabledAccounts.filter((a) => !providers.get(a.providerId)?.isLocal);
+      const sourceList = cloudAccounts.length > 0 ? cloudAccounts : enabledAccounts;
+      configuredTargets = sourceList.map((a, i) => ({
+        accountId: a.id,
+        weight: a.weight,
+        order: i,
+        fallbackOnly: false,
+      }));
+    }
+
+    const primaryItems: Array<{ target: VirtualApiTarget; candidate: RouteCandidate }> = [];
+    const explicitFallbacks: RouteCandidate[] = [];
+
+    for (const target of configuredTargets) {
+      const acc = accounts.get(target.accountId);
+      if (!acc) continue;
+      const cand = buildCandidate(acc, target, Boolean(target.fallbackOnly));
+      if (!cand) continue;
+      if (target.fallbackOnly) {
+        explicitFallbacks.push(cand);
+      } else {
+        primaryItems.push({ target, candidate: cand });
+      }
+    }
+
+    let orderedPrimary: RouteCandidate[] = [];
+
+    if (primaryItems.length > 0) {
+      switch (vapi.strategy) {
+        case 'alternating': {
+          const count = this.nextCounter(vapi);
+          const step = Math.max(1, vapi.alternateEvery);
+          const startIdx = Math.floor(count / step) % primaryItems.length;
+          orderedPrimary = [
+            ...primaryItems.slice(startIdx),
+            ...primaryItems.slice(0, startIdx),
+          ].map((x) => x.candidate);
+          break;
+        }
+        case 'round-robin': {
+          const count = this.nextCounter(vapi);
+          const startIdx = count % primaryItems.length;
+          orderedPrimary = [
+            ...primaryItems.slice(startIdx),
+            ...primaryItems.slice(0, startIdx),
+          ].map((x) => x.candidate);
+          break;
+        }
+        case 'weighted': {
+          // Smooth weighted round-robin (Nginx algorithm) for deterministic fair splits
+          let state = this.weightedState.get(vapi.id);
+          if (!state) {
+            state = new Map<string, number>();
+            this.weightedState.set(vapi.id, state);
+          }
+          let totalWeight = 0;
+          let bestIdx = 0;
+          let bestCurrent = -Infinity;
+
+          primaryItems.forEach((item, idx) => {
+            const w = Math.max(1, item.target.weight || item.candidate.account.weight || 1);
+            totalWeight += w;
+            const cur = (state!.get(item.candidate.account.id) ?? 0) + w;
+            state!.set(item.candidate.account.id, cur);
+            if (cur > bestCurrent) {
+              bestCurrent = cur;
+              bestIdx = idx;
+            }
+          });
+
+          const winner = primaryItems[bestIdx]!;
+          state.set(winner.candidate.account.id, (state.get(winner.candidate.account.id) ?? 0) - totalWeight);
+          this.nextCounter(vapi);
+
+          orderedPrimary = [
+            winner.candidate,
+            ...primaryItems.filter((_, idx) => idx !== bestIdx).map((x) => x.candidate),
+          ];
+          break;
+        }
+        case 'priority-failover': {
+          this.nextCounter(vapi);
+          orderedPrimary = [...primaryItems]
+            .sort((a, b) => a.candidate.account.priority - b.candidate.account.priority)
+            .map((x) => x.candidate);
+          break;
+        }
+        case 'least-loaded': {
+          this.nextCounter(vapi);
+          const scored = primaryItems.map((item, idx) => {
+            const rt = this.limiter.getAccountRuntime(item.candidate.account.id);
+            const cap = Math.max(1, item.candidate.account.limits.maxConcurrency || 16);
+            return {
+              candidate: item.candidate,
+              load: rt.activeConcurrency / cap,
+              latency: rt.emaLatencyMs ?? 500,
+              idx,
+            };
+          });
+          scored.sort((a, b) => a.load - b.load || a.latency - b.latency || a.idx - b.idx);
+          orderedPrimary = scored.map((s) => s.candidate);
+          break;
+        }
+        case 'local-first': {
+          this.nextCounter(vapi);
+          const localOnes = primaryItems
+            .filter((x) => x.candidate.provider.isLocal)
+            .map((x) => x.candidate);
+          const cloudOnes = primaryItems
+            .filter((x) => !x.candidate.provider.isLocal)
+            .map((x) => x.candidate);
+          orderedPrimary = [...localOnes, ...cloudOnes];
+          break;
+        }
+        default: {
+          orderedPrimary = primaryItems.map((x) => x.candidate);
+        }
+      }
+    }
+
+    // If any primary provider has prefer-off-peak active right now, boost those ahead of normal targets
+    const hasPreferBoost = orderedPrimary.some(
+      (c) => c.offPeakActive && c.provider.offPeak?.mode === 'prefer-off-peak'
+    );
+    if (hasPreferBoost && vapi.strategy !== 'alternating' && vapi.strategy !== 'round-robin') {
+      const boosted = orderedPrimary.filter(
+        (c) => c.offPeakActive && c.provider.offPeak?.mode === 'prefer-off-peak'
+      );
+      const rest = orderedPrimary.filter(
+        (c) => !(c.offPeakActive && c.provider.offPeak?.mode === 'prefer-off-peak')
+      );
+      orderedPrimary = [...boosted, ...rest];
+    }
+
+    const result: RouteCandidate[] = [...orderedPrimary, ...explicitFallbacks];
+    const seenIds = new Set(result.map((c) => c.account.id));
+
+    // Append enabled local model accounts as automatic spillover if fallbackToLocal is on
+    if (vapi.fallbackToLocal) {
+      for (const acc of accounts.values()) {
+        if (seenIds.has(acc.id)) continue;
+        const prov = providers.get(acc.providerId);
+        if (!prov || !prov.isLocal || !prov.enabled || !acc.enabled) continue;
+        const cand = buildCandidate(acc, null, true);
+        if (cand) {
+          result.push(cand);
+          seenIds.add(acc.id);
+        }
+      }
+    }
+
+    return result;
+  }
+}
