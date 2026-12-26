@@ -10,13 +10,20 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
-import { ApiError, sendChat, type ChatUsage, type ServedBy } from '@/lib/api';
+import { ApiError, api, sendChat, type ChatUsage, type ServedBy } from '@/lib/api';
 import { formatInt, formatMs, plural } from '@/lib/format';
 import { laneColor, resolveLanes } from '@/lib/routing';
 
 const BURST = 4;
 const MAX_RUNS = 24;
-const COMMON_MODELS = ['deepseek-r1', 'deepseek-chat', 'deepseek-reasoner', 'deepseek-v3'];
+const COMMON_MODELS = [
+  'deepseek-r1',
+  'deepseek-chat',
+  'deepseek-reasoner',
+  'deepseek-v3',
+  'deepseek-v4.1-flash',
+  'deepseek-v4.1-flash-train',
+];
 
 interface Run {
   id: number;
@@ -42,8 +49,22 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   const [stream, setStream] = useState(true);
   const [maxTokens, setMaxTokens] = useState(512);
   const [runs, setRuns] = useState<Run[]>([]);
+  const [apiModels, setApiModels] = useState<string[]>([]);
   const nextId = useRef(1);
   const controllers = useRef(new Map<number, AbortController>());
+
+  useEffect(() => {
+    let active = true;
+    api
+      .models()
+      .then((res) => {
+        if (active) setApiModels(res.models);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [providers.data]);
 
   useEffect(() => {
     if (initialSlug) setSlug(initialSlug);
@@ -146,6 +167,7 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   const models = [
     ...new Set([
       ...COMMON_MODELS,
+      ...apiModels,
       ...(providers.data ?? []).flatMap((p) => [...Object.keys(p.modelMap), ...p.discoveredModels]),
     ]),
   ];

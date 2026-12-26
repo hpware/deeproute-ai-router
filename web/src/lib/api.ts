@@ -197,9 +197,26 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 const seg = encodeURIComponent;
 
+export interface ModelsCatalog {
+  models: string[];
+  byProvider: Array<{
+    providerId: string;
+    providerName: string;
+    isLocal: boolean;
+    defaultModel: string;
+    modelMap: Record<string, string>;
+    discoveredModels: string[];
+    lastHealthStatus: 'unknown' | 'healthy' | 'offline';
+    lastHealthCheckAt: string | null;
+  }>;
+}
+
 export const api = {
   health: () => request<HealthInfo>('GET', '/api/health'),
   presets: () => request<ProviderPresetDefinition[]>('GET', '/api/presets'),
+  models: () => request<ModelsCatalog>('GET', '/api/models'),
+  refreshAllModels: () =>
+    request<{ refreshed: number; results: LocalDiscoveryResult[] }>('POST', '/api/models/refresh'),
 
   overview: (hours = 24) =>
     request<AnalyticsOverview>('GET', `/api/analytics/overview?hours=${hours}`),

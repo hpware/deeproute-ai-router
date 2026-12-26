@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Account, OffPeakSchedule, Provider, ProviderPresetDefinition } from '@deeproute/shared';
-import { ClockIcon, LockIcon, PencilIcon, PlusIcon, RotateCcwIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon, Trash2Icon } from 'lucide-react';
+import { ClockIcon, LockIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCcwIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon, Trash2Icon } from 'lucide-react';
 import { AccountDialog } from '@/components/account-dialog';
 import { accountHealth } from '@/components/account-status';
 import { AccountTable } from '@/components/account-table';
@@ -78,6 +78,18 @@ export default function ProvidersPage() {
         title="Providers & accounts"
         description="Add as many accounts per provider as you have, and pin each to its own IP or VPN."
       >
+        <Button
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            run(async () => {
+              await api.refreshAllModels();
+              await providers.refresh();
+            }, 'Fetched models from all enabled providers')
+          }
+        >
+          <RefreshCwIcon /> Fetch all models
+        </Button>
         <Button
           variant="outline"
           disabled={busy}
@@ -186,8 +198,10 @@ function ProviderCard({
   onAddAccount: () => void;
 }) {
   const { providers, accounts } = useRouterData();
-  const [, run] = useAction();
+  const [discovering, run] = useAction();
+  const [showModels, setShowModels] = useState(false);
   const aliases = Object.keys(provider.modelMap).length;
+  const discoveredCount = provider.discoveredModels.length;
   const lockParts: string[] = [];
   if (provider.limits?.rpm) lockParts.push(`${formatCompact(provider.limits.rpm)} RPM`);
   if (provider.limits?.rpd) lockParts.push(`${formatCompact(provider.limits.rpd)} RPD`);
@@ -242,9 +256,38 @@ function ProviderCard({
           <p className="mt-1 text-xs break-all text-muted-foreground">
             <span className="font-mono">{provider.baseUrl}</span> · default{' '}
             <span className="font-mono">{provider.defaultModel}</span> · {plural(aliases, 'model alias', 'model aliases')}
+            {discoveredCount > 0 && (
+              <>
+                {' '}·{' '}
+                <button
+                  type="button"
+                  className="underline decoration-dotted underline-offset-2 hover:text-foreground"
+                  onClick={() => setShowModels((v) => !v)}
+                >
+                  {plural(discoveredCount, 'fetched model', 'fetched models')}
+                </button>
+              </>
+            )}
           </p>
         </div>
         <div className="flex items-center gap-1">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={discovering}
+            onClick={() =>
+              run(async () => {
+                const res = await api.discoverModels(provider.id);
+                await providers.refresh();
+                if (!res.reachable) {
+                  throw new Error(res.error || 'Could not fetch models from provider');
+                }
+                setShowModels(true);
+              }, `Fetched models for ${provider.name}`)
+            }
+          >
+            <RefreshCwIcon /> Fetch models
+          </Button>
           <Button variant="secondary" size="sm" onClick={onAddAccount}>
             <PlusIcon /> Add account
           </Button>
@@ -273,6 +316,20 @@ function ProviderCard({
           </ConfirmButton>
         </div>
       </CardHeader>
+      {showModels && discoveredCount > 0 && (
+        <div className="border-t bg-muted/30 px-5 py-3">
+          <div className="flex flex-wrap gap-1.5">
+            {provider.discoveredModels.slice(0, 60).map((m) => (
+              <Badge key={m} variant="outline" className="font-mono text-[11px]">
+                {m}
+              </Badge>
+            ))}
+            {discoveredCount > 60 && (
+              <span className="text-xs text-muted-foreground">+{discoveredCount - 60} more</span>
+            )}
+          </div>
+        </div>
+      )}
       {shown.length > 0 ? (
         <div className="border-t pb-1">
           <AccountTable provider={provider} accounts={shown} />

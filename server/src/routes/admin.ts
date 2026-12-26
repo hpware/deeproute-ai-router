@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { Account } from '@deeproute/shared';
+import type { Account, LocalDiscoveryResult } from '@deeproute/shared';
 import { maskApiKey, type AccountRecord, type RouterDatabase } from '../db/database.js';
 import { PROVIDER_PRESETS } from '../db/presets.js';
 import type { TelemetryService } from '../db/telemetry.js';
@@ -252,6 +252,53 @@ export function registerAdminRoutes(
 
   app.get('/api/presets', async () => PROVIDER_PRESETS);
 
+  app.get('/api/models', async () => {
+    const providers = store.listProviders().filter((p) => p.enabled);
+    const allModels = new Set<string>([
+      'deepseek-chat',
+      'deepseek-reasoner',
+      'deepseek-r1',
+      'deepseek-v3',
+      'deepseek-v4.1-flash',
+      'deepseek-v4.1-flash-train',
+    ]);
+    const byProvider = providers.map((p) => {
+      if (p.defaultModel) allModels.add(p.defaultModel);
+      for (const alias of Object.keys(p.modelMap)) allModels.add(alias);
+      for (const m of p.discoveredModels) allModels.add(m);
+      return {
+        providerId: p.id,
+        providerName: p.name,
+        isLocal: p.isLocal,
+        defaultModel: p.defaultModel,
+        modelMap: p.modelMap,
+        discoveredModels: p.discoveredModels,
+        lastHealthStatus: p.lastHealthStatus,
+        lastHealthCheckAt: p.lastHealthCheckAt,
+      };
+    });
+    return {
+      models: Array.from(allModels),
+      byProvider,
+    };
+  });
+
+  app.post('/api/models/refresh', async () => {
+    const providers = store.listProviders().filter((p) => p.enabled);
+    const results: LocalDiscoveryResult[] = [];
+    // Run up to 4 discoveries concurrently to keep socket bursts bounded
+    const concurrency = 4;
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(concurrency, providers.length) }, async () => {
+      while (idx < providers.length) {
+        const prov = providers[idx++]!;
+        results.push(await discoverLocalModels(store, prov, egress));
+      }
+    });
+    await Promise.all(workers);
+    return { refreshed: results.length, results };
+  });
+
   // -------------------- Analytics & Logs --------------------
 
   app.get('/api/analytics/overview', async (req) => {
@@ -498,7 +545,7 @@ export function registerAdminRoutes(
     const { id } = req.params as { id: string };
     const provider = store.getProvider(id);
     if (!provider) return reply.status(404).send({ error: 'Provider not found' });
-    return discoverLocalModels(store, provider);
+    return discoverLocalModels(store, provider, egress);
   });
 
   // -------------------- Accounts --------------------

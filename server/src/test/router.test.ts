@@ -1135,4 +1135,58 @@ describe('DeepRoute AI Router End-to-End', () => {
       await splitCtx.close();
     }
   });
+
+  it('fetches upstream /api/models with account auth and serves GET /api/models', async () => {
+    let seenAuth: string | undefined;
+    const apiModelsServer = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/api/models') {
+        seenAuth = req.headers.authorization;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [{ id: 'deepseek-v4.1-flash-train' }, { id: 'deepseek-r1-0528' }],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise<void>((resolve) => apiModelsServer.listen(0, '127.0.0.1', resolve));
+    const port = (apiModelsServer.address() as { port: number }).port;
+
+    try {
+      const prov = ctx.store.createProvider({
+        name: 'Custom API Models Gateway',
+        slug: 'custom-api-models',
+        category: 'deepseek-free',
+        preset: 'custom',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        defaultModel: 'deepseek-v4.1-flash-train',
+      });
+      ctx.store.createAccount({
+        providerId: prov.id,
+        label: 'Discovery-Auth-Acct',
+        apiKey: 'sk-discover-secret',
+      });
+
+      const discRes = await fetch(`${routerUrl}/api/providers/${prov.id}/discover`, {
+        method: 'POST',
+      });
+      assert.equal(discRes.status, 200);
+      const disc = (await discRes.json()) as { reachable: boolean; models: string[] };
+      assert.equal(disc.reachable, true);
+      assert.deepEqual(disc.models, ['deepseek-v4.1-flash-train', 'deepseek-r1-0528']);
+      assert.equal(seenAuth, 'Bearer sk-discover-secret');
+
+      const catalogRes = await fetch(`${routerUrl}/api/models`);
+      assert.equal(catalogRes.status, 200);
+      const catalog = (await catalogRes.json()) as { models: string[]; byProvider: unknown[] };
+      assert.ok(catalog.models.includes('deepseek-r1-0528'));
+      assert.ok(catalog.models.includes('deepseek-v4.1-flash-train'));
+      assert.ok(catalog.byProvider.length > 0);
+    } finally {
+      await new Promise<void>((resolve) => apiModelsServer.close(() => resolve()));
+    }
+  });
 });
