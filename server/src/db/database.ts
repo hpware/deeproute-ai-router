@@ -119,6 +119,7 @@ export class RouterDatabase {
         last_observed_ip TEXT,
         last_latency_ms INTEGER,
         last_status TEXT NOT NULL DEFAULT 'unknown',
+        last_error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -281,6 +282,7 @@ export class RouterDatabase {
     }
 
     // Safe forward migrations for existing Proxmox SQLite databases
+    this.ensureColumn('egress_profiles', 'last_error', 'TEXT');
     this.ensureColumn('providers', 'limits_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('providers', 'data_policy_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('providers', 'off_peak_json', "TEXT NOT NULL DEFAULT '{}'");
@@ -519,6 +521,7 @@ export class RouterDatabase {
       lastObservedIp: row.last_observed_ip ? String(row.last_observed_ip) : null,
       lastLatencyMs: row.last_latency_ms !== null && row.last_latency_ms !== undefined ? Number(row.last_latency_ms) : null,
       lastStatus: (row.last_status ? String(row.last_status) : 'unknown') as EgressStatus,
+      lastError: row.last_error ? String(row.last_error) : null,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -585,6 +588,7 @@ export class RouterDatabase {
       lastObservedIp: string | null;
       lastLatencyMs: number | null;
       lastStatus: EgressStatus;
+      lastError: string | null;
     }>
   ): EgressProfile | null {
     const existing = this.getEgressProfile(id);
@@ -595,7 +599,7 @@ export class RouterDatabase {
         `UPDATE egress_profiles SET
           name = ?, kind = ?, proxy_url = ?, bind_ip = ?, region = ?, notes = ?,
           enabled = ?, last_checked_at = ?, last_observed_ip = ?, last_latency_ms = ?,
-          last_status = ?, updated_at = ?
+          last_status = ?, last_error = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -610,6 +614,7 @@ export class RouterDatabase {
         next.lastObservedIp,
         next.lastLatencyMs,
         next.lastStatus,
+        next.lastError ?? null,
         next.updatedAt,
         id
       );

@@ -15,6 +15,7 @@ export interface EgressProfile {
   lastObservedIp: string | null;
   lastLatencyMs: number | null;
   lastStatus: EgressStatus;
+  lastError?: string | null;
   createdAt: string;
   updatedAt: string;
 }

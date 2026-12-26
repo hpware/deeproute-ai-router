@@ -116,7 +116,7 @@ export default function EgressPage() {
                   ? egress.data!.find((e) => e.id !== profile.id && e.lastObservedIp === profile.lastObservedIp)
                   : undefined
               }
-              error={errors[profile.id]}
+              error={errors[profile.id] ?? (profile.lastStatus === 'offline' ? profile.lastError ?? undefined : undefined)}
               probing={probing.includes(profile.id)}
               onProbe={() => void probe(profile)}
               onEdit={() => setDialog({ profile })}

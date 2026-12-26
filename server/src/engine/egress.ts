@@ -87,11 +87,16 @@ export class EgressManager {
         throw new Error(`Egress profile "${profile.name}" requires bindIp or interface name`);
       }
       const localAddress = this.resolveBindAddress(profile.bindIp);
+      const ipFamily = net.isIP(localAddress);
       const opts = {
         keepAlive: true,
         maxSockets: MAX_SOCKETS_PER_EGRESS,
         maxFreeSockets: 32,
         localAddress,
+        // Match socket address family to localAddress and disable Happy Eyeballs;
+        // otherwise Node 22+ throws `bind EINVAL` when binding an IPv4 localAddress
+        // against dual-stack (IPv6+IPv4) hosts like OpenRouter, DeepSeek, or Cloudflare.
+        ...(ipFamily === 4 || ipFamily === 6 ? { family: ipFamily, autoSelectFamily: false } : {}),
       };
       return {
         http: new http.Agent(opts),
@@ -264,6 +269,7 @@ export class EgressManager {
         lastObservedIp: observedIp,
         lastLatencyMs: latencyMs,
         lastStatus: 'healthy',
+        lastError: null,
       });
 
       return {
@@ -279,6 +285,7 @@ export class EgressManager {
         lastCheckedAt: new Date().toISOString(),
         lastLatencyMs: latencyMs,
         lastStatus: 'offline',
+        lastError: errorMsg.slice(0, 300),
       });
       return {
         egressProfileId: profile.id,
