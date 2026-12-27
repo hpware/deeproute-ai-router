@@ -13,6 +13,7 @@ import {
   probeModelsAtUrl,
 } from '../engine/local.js';
 import {
+  generateSshKeypair,
   validateSshTarget,
   type SshTunnelManager,
 } from '../engine/ssh-tunnel.js';
@@ -279,6 +280,7 @@ const sshTunnelCreateSchema = z.object({
   username: z.string().min(1).max(120),
   authMethod: z.enum(['key', 'password']).optional(),
   privateKey: z.string().max(65_536).optional(),
+  publicKey: z.string().max(4096).nullable().optional(),
   password: z.string().max(2048).optional(),
   /** 0 = auto-assign a free local loopback port in 10810-11999 */
   localPort: z.number().int().min(0).max(65_535).optional(),
@@ -681,6 +683,20 @@ export function registerAdminRoutes(
 
   app.get('/api/ssh-tunnels', async () => sshTunnels.listTunnels());
 
+  app.post('/api/ssh-tunnels/generate-keypair', async (req, reply) => {
+    const body = (req.body ?? {}) as { comment?: string };
+    try {
+      return await generateSshKeypair(body.comment);
+    } catch (err) {
+      return reply.status(500).send({
+        error:
+          err instanceof Error
+            ? `Failed to generate SSH keypair: ${err.message}`
+            : 'Failed to generate SSH keypair (is openssh-client installed?)',
+      });
+    }
+  });
+
   app.post('/api/ssh-tunnels', async (req, reply) => {
     const parsed = sshTunnelCreateSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -720,6 +736,7 @@ export function registerAdminRoutes(
         username: parsed.data.username.trim(),
         authMethod: parsed.data.authMethod ?? 'key',
         privateKey: parsed.data.privateKey ?? '',
+        publicKey: parsed.data.publicKey?.trim() || null,
         password: parsed.data.password ?? '',
         localPort,
         proxyJump: parsed.data.proxyJump?.trim() || null,
@@ -770,6 +787,9 @@ export function registerAdminRoutes(
       ...(parsed.data.authMethod !== undefined ? { authMethod: parsed.data.authMethod } : {}),
       ...(parsed.data.privateKey && parsed.data.privateKey.trim().length > 0
         ? { privateKey: parsed.data.privateKey }
+        : {}),
+      ...(parsed.data.publicKey !== undefined
+        ? { publicKey: parsed.data.publicKey?.trim() || null }
         : {}),
       ...(parsed.data.password && parsed.data.password.length > 0
         ? { password: parsed.data.password }

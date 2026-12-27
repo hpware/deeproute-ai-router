@@ -98,6 +98,7 @@ export interface SshTunnelInput {
   username: string;
   authMethod: SshAuthMethod;
   privateKey?: string;
+  publicKey?: string | null;
   password?: string;
   localPort: number;
   proxyJump: string | null;
@@ -105,6 +106,14 @@ export interface SshTunnelInput {
   autoConnect: boolean;
   autoCreateEgress: boolean;
   connectNow?: boolean;
+}
+
+export interface GeneratedSshKeypair {
+  algorithm: 'ed25519';
+  privateKey: string;
+  publicKey: string;
+  fingerprint: string;
+  installCommand: string;
 }
 
 export interface ProviderInput {
@@ -340,6 +349,8 @@ export const api = {
     request<{ deleted: boolean }>('DELETE', `/api/vpn-profiles/${seg(id)}`),
 
   sshTunnels: () => request<SshTunnelProfile[]>('GET', '/api/ssh-tunnels'),
+  generateSshKeypair: (comment?: string) =>
+    request<GeneratedSshKeypair>('POST', '/api/ssh-tunnels/generate-keypair', { comment }),
   createSshTunnel: (input: SshTunnelInput) =>
     request<SshTunnelProfile>('POST', '/api/ssh-tunnels', input),
   updateSshTunnel: (id: string, patch: Partial<SshTunnelInput>) =>

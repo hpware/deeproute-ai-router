@@ -164,6 +164,7 @@ export class RouterDatabase {
         username TEXT NOT NULL,
         auth_method TEXT NOT NULL DEFAULT 'key',
         private_key TEXT NOT NULL DEFAULT '',
+        public_key TEXT,
         password TEXT NOT NULL DEFAULT '',
         local_port INTEGER NOT NULL UNIQUE,
         proxy_jump TEXT,
@@ -349,6 +350,7 @@ export class RouterDatabase {
     this.ensureColumn('providers', 'off_peak_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('virtual_apis', 'privacy_mode', "TEXT NOT NULL DEFAULT 'any'");
     this.ensureColumn('virtual_apis', 'group_ids_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('ssh_tunnels', 'public_key', 'TEXT');
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -1490,6 +1492,7 @@ export class RouterDatabase {
       username: String(row.username),
       authMethod: (String(row.auth_method || 'key') === 'password' ? 'password' : 'key') as SshAuthMethod,
       privateKey,
+      publicKey: row.public_key ? String(row.public_key) : null,
       password,
       hasPrivateKey: privateKey.trim().length > 0,
       hasPassword: password.length > 0,
@@ -1539,6 +1542,7 @@ export class RouterDatabase {
     username: string;
     authMethod?: SshAuthMethod;
     privateKey?: string;
+    publicKey?: string | null;
     password?: string;
     localPort?: number;
     proxyJump?: string | null;
@@ -1553,9 +1557,9 @@ export class RouterDatabase {
     this.db
       .prepare(
         `INSERT INTO ssh_tunnels
-        (id, name, host, port, username, auth_method, private_key, password, local_port,
+        (id, name, host, port, username, auth_method, private_key, public_key, password, local_port,
          proxy_jump, region, auto_connect, egress_profile_id, status, last_error, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -1565,6 +1569,7 @@ export class RouterDatabase {
         input.username,
         input.authMethod ?? 'key',
         input.privateKey ?? '',
+        input.publicKey ?? null,
         input.password ?? '',
         localPort,
         input.proxyJump ?? null,
@@ -1588,6 +1593,7 @@ export class RouterDatabase {
       username: string;
       authMethod: SshAuthMethod;
       privateKey: string;
+      publicKey: string | null;
       password: string;
       localPort: number;
       proxyJump: string | null;
@@ -1602,6 +1608,7 @@ export class RouterDatabase {
       ...existing,
       ...patch,
       privateKey: patch.privateKey !== undefined ? patch.privateKey : existing.privateKey,
+      publicKey: patch.publicKey !== undefined ? patch.publicKey : existing.publicKey,
       password: patch.password !== undefined ? patch.password : existing.password,
       updatedAt: new Date().toISOString(),
     };
@@ -1609,7 +1616,7 @@ export class RouterDatabase {
       .prepare(
         `UPDATE ssh_tunnels SET
           name = ?, host = ?, port = ?, username = ?, auth_method = ?,
-          private_key = ?, password = ?, local_port = ?, proxy_jump = ?,
+          private_key = ?, public_key = ?, password = ?, local_port = ?, proxy_jump = ?,
           region = ?, auto_connect = ?, egress_profile_id = ?, updated_at = ?
          WHERE id = ?`
       )
@@ -1620,6 +1627,7 @@ export class RouterDatabase {
         next.username,
         next.authMethod,
         next.privateKey,
+        next.publicKey ?? null,
         next.password,
         next.localPort,
         next.proxyJump,

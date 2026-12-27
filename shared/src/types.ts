@@ -412,6 +412,8 @@ export interface SshTunnelProfile {
   authMethod: SshAuthMethod;
   hasPrivateKey: boolean;
   hasPassword: boolean;
+  /** Optional public key (e.g. from "Generate Ed25519 keypair") for easy copy into remote authorized_keys */
+  publicKey?: string | null;
   /** Local loopback port for the managed SOCKS5 listener (socks5h://127.0.0.1:<localPort>) */
   localPort: number;
   /** Computed SOCKS5 URL (socks5h://127.0.0.1:<localPort>) */

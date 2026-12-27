@@ -1883,7 +1883,28 @@ describe('DeepRoute AI Router End-to-End', () => {
     });
     assert.equal(badHostRes.status, 400);
 
-    // Create an SSH SOCKS5 tunnel with private key (auto local port + auto socks5h egress)
+    // Generate a real Ed25519 SSH keypair via /api/ssh-tunnels/generate-keypair
+    const genRes = await fetch(`${routerUrl}/api/ssh-tunnels/generate-keypair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ comment: 'deeproute-tokyo' }),
+    });
+    assert.equal(genRes.status, 200);
+    const keypair = (await genRes.json()) as {
+      algorithm: string;
+      privateKey: string;
+      publicKey: string;
+      fingerprint: string;
+      installCommand: string;
+    };
+    assert.equal(keypair.algorithm, 'ed25519');
+    assert.ok(keypair.privateKey.includes('BEGIN OPENSSH PRIVATE KEY'));
+    assert.ok(keypair.publicKey.startsWith('ssh-ed25519 '));
+    assert.ok(keypair.publicKey.includes('deeproute-tokyo'));
+    assert.ok(keypair.fingerprint.startsWith('SHA256:'));
+    assert.ok(keypair.installCommand.includes('authorized_keys'));
+
+    // Create an SSH SOCKS5 tunnel with the generated keypair (auto local port + auto socks5h egress)
     const createRes = await fetch(`${routerUrl}/api/ssh-tunnels`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1893,7 +1914,8 @@ describe('DeepRoute AI Router End-to-End', () => {
         port: 2222,
         username: 'relay',
         authMethod: 'key',
-        privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_KEY_BODY\n-----END OPENSSH PRIVATE KEY-----',
+        privateKey: keypair.privateKey,
+        publicKey: keypair.publicKey,
         region: 'jp-tyo',
         autoConnect: false,
         autoCreateEgress: true,
@@ -1907,6 +1929,7 @@ describe('DeepRoute AI Router End-to-End', () => {
       egressProfileId: string | null;
       hasPrivateKey: boolean;
       hasPassword: boolean;
+      publicKey?: string | null;
       commandPreview: string;
       privateKey?: string;
       password?: string;
@@ -1917,6 +1940,7 @@ describe('DeepRoute AI Router End-to-End', () => {
     assert.equal(created.hasPrivateKey, true);
     assert.equal(created.hasPassword, false);
     assert.equal(created.privateKey, undefined);
+    assert.equal(created.publicKey, keypair.publicKey);
     assert.ok(created.commandPreview.includes(`-D 127.0.0.1:${created.localPort}`));
     assert.ok(created.commandPreview.includes('relay@203.0.113.42'));
 

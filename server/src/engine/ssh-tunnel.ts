@@ -1,10 +1,71 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { SshTunnelProfile, SshTunnelStatus } from '@deeproute/shared';
 import type { RouterDatabase, SshTunnelRecord } from '../db/database.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface GeneratedSshKeypair {
+  algorithm: 'ed25519';
+  privateKey: string;
+  publicKey: string;
+  fingerprint: string;
+  installCommand: string;
+}
+
+export async function generateSshKeypair(comment?: string): Promise<GeneratedSshKeypair> {
+  const safeComment =
+    (comment ?? 'deeproute')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._@-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64) || 'deeproute';
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deeproute-keygen-'));
+  try {
+    try {
+      fs.chmodSync(tmpDir, 0o700);
+    } catch {
+      // Ignore on filesystems that don't support chmod
+    }
+    const keyPath = path.join(tmpDir, 'id_ed25519');
+    await execFileAsync('ssh-keygen', [
+      '-t',
+      'ed25519',
+      '-N',
+      '',
+      '-C',
+      safeComment,
+      '-f',
+      keyPath,
+    ]);
+    const privateKey = fs.readFileSync(keyPath, 'utf8').trimEnd() + '\n';
+    const publicKey = fs.readFileSync(`${keyPath}.pub`, 'utf8').trim();
+    let fingerprint = '';
+    try {
+      const { stdout } = await execFileAsync('ssh-keygen', ['-lf', `${keyPath}.pub`]);
+      fingerprint = stdout.trim().split(/\s+/)[1] ?? stdout.trim();
+    } catch {
+      fingerprint = '';
+    }
+    const escapedPub = publicKey.replace(/'/g, "'\\''");
+    const installCommand = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '${escapedPub}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+    return {
+      algorithm: 'ed25519',
+      privateKey,
+      publicKey,
+      fingerprint,
+      installCommand,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
 
 interface ActiveTunnel {
   child: ChildProcess | null;
@@ -157,6 +218,7 @@ export class SshTunnelManager {
       authMethod: rec.authMethod,
       hasPrivateKey: rec.hasPrivateKey,
       hasPassword: rec.hasPassword,
+      publicKey: rec.publicKey ?? null,
       localPort: rec.localPort,
       socksUrl: rec.socksUrl,
       proxyJump: rec.proxyJump,

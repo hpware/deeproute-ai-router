@@ -4,6 +4,7 @@ import {
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
+  KeyRoundIcon,
   LoaderCircleIcon,
   PencilIcon,
   PlugIcon,
@@ -38,7 +39,7 @@ import {
 import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/use-action';
 import { useResource } from '@/hooks/use-resource';
-import { api, type SshTunnelInput } from '@/lib/api';
+import { api, type GeneratedSshKeypair, type SshTunnelInput } from '@/lib/api';
 
 const STATUS = {
   connected: { variant: 'good', icon: <CircleCheckIcon />, text: 'Connected' },
@@ -169,6 +170,11 @@ function SshTunnelRow({
       </div>
 
       <div className="flex flex-wrap items-center gap-1">
+        {tunnel.publicKey && (
+          <CopyButton text={tunnel.publicKey} label="Copy SSH public key" variant="outline" size="sm">
+            Pubkey
+          </CopyButton>
+        )}
         <CopyButton text={tunnel.commandPreview} label="Copy equivalent ssh -D command" />
         {tunnel.status === 'connected' || tunnel.status === 'connecting' ? (
           <Button variant="outline" size="sm" disabled={busy} onClick={disconnect}>
@@ -218,7 +224,9 @@ function SshTunnelDialog({
   onSaved: () => Promise<void>;
 }) {
   const [busy, run] = useAction();
+  const [generating, runGenerate] = useAction();
   const keyFileRef = useRef<HTMLInputElement>(null);
+  const [generated, setGenerated] = useState<GeneratedSshKeypair | null>(null);
 
   const [form, setForm] = useState<SshTunnelInput>(() =>
     tunnel
@@ -229,6 +237,7 @@ function SshTunnelDialog({
           username: tunnel.username,
           authMethod: tunnel.authMethod,
           privateKey: '',
+          publicKey: tunnel.publicKey ?? null,
           password: '',
           localPort: tunnel.localPort,
           proxyJump: tunnel.proxyJump,
@@ -243,6 +252,7 @@ function SshTunnelDialog({
           username: 'root',
           authMethod: 'key',
           privateKey: '',
+          publicKey: null,
           password: '',
           localPort: 0,
           proxyJump: null,
@@ -255,10 +265,24 @@ function SshTunnelDialog({
 
   const set = (patch: Partial<SshTunnelInput>) => setForm((f) => ({ ...f, ...patch }));
 
+  const handleGenerateKeypair = () =>
+    void runGenerate(async () => {
+      const comment = form.name.trim() ? `deeproute-${form.name.trim()}` : 'deeproute-socks5';
+      const pair = await api.generateSshKeypair(comment);
+      setGenerated(pair);
+      set({
+        authMethod: 'key',
+        privateKey: pair.privateKey,
+        publicKey: pair.publicKey,
+        ...(tunnel ? {} : { connectNow: false }),
+      });
+    }, 'Generated Ed25519 keypair — copy the public key to your server');
+
   const handleKeyUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const text = await file.text();
+    setGenerated(null);
     set({ privateKey: text });
     e.target.value = '';
   };
@@ -273,6 +297,7 @@ function SshTunnelDialog({
       proxyJump: form.proxyJump?.trim() || null,
       region: form.region?.trim() || null,
       ...(form.privateKey?.trim() ? { privateKey: form.privateKey } : { privateKey: undefined }),
+      ...(form.publicKey !== undefined ? { publicKey: form.publicKey } : {}),
       ...(form.password ? { password: form.password } : { password: undefined }),
     };
 
@@ -405,17 +430,71 @@ function SshTunnelDialog({
                       className="min-h-24 font-mono text-xs"
                       placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
                       value={form.privateKey ?? ''}
-                      onChange={(e) => set({ privateKey: e.target.value })}
+                      onChange={(e) => {
+                        setGenerated(null);
+                        set({ privateKey: e.target.value });
+                      }}
                     />
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="w-fit"
-                      onClick={() => keyFileRef.current?.click()}
-                    >
-                      <UploadIcon /> Load key file
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={generating}
+                        onClick={handleGenerateKeypair}
+                      >
+                        <KeyRoundIcon /> {generating ? 'Generating…' : 'Generate Ed25519 keypair'}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => keyFileRef.current?.click()}
+                      >
+                        <UploadIcon /> Load key file
+                      </Button>
+                    </div>
+                    {(generated?.publicKey || form.publicKey) && (
+                      <div className="grid gap-2 rounded-lg border bg-muted/40 p-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium">
+                            Public key (add to remote{' '}
+                            <code className="font-mono">~/.ssh/authorized_keys</code>)
+                          </span>
+                          <CopyButton
+                            text={generated?.publicKey ?? form.publicKey ?? ''}
+                            label="Copy public key"
+                            variant="outline"
+                            size="sm"
+                          >
+                            Copy public key
+                          </CopyButton>
+                        </div>
+                        <code className="block break-all rounded border bg-background px-2.5 py-2 font-mono text-[11px]">
+                          {generated?.publicKey ?? form.publicKey}
+                        </code>
+                        {generated?.fingerprint && (
+                          <p className="font-mono text-[11px] text-muted-foreground">
+                            Fingerprint: {generated.fingerprint}
+                          </p>
+                        )}
+                        {generated?.installCommand && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+                            <span className="text-muted-foreground">
+                              One-liner to authorize on your VPS:
+                            </span>
+                            <CopyButton
+                              text={generated.installCommand}
+                              label="Copy authorized_keys command"
+                              variant="outline"
+                              size="sm"
+                            >
+                              Copy command
+                            </CopyButton>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </Field>
