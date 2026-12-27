@@ -35,8 +35,9 @@ export function CardDescription({ className, ...props }: ComponentProps<'p'>) {
   );
 }
 
+/** grid-cols-1 lets a grid body shrink below its widest child instead of pushing past the card. */
 export function CardContent({ className, ...props }: ComponentProps<'div'>) {
-  return <div data-slot="card-content" className={cn('px-5 pb-5', className)} {...props} />;
+  return <div data-slot="card-content" className={cn('grid-cols-1 px-5 pb-5', className)} {...props} />;
 }
 
 export function CardFooter({ className, ...props }: ComponentProps<'div'>) {

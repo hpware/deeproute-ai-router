@@ -33,6 +33,50 @@ function matchesGlobPattern(value: string, pattern: string): boolean {
   return new RegExp(`^${escaped}$`).test(v);
 }
 
+function isProviderModelMatch(
+  requestedModel: string,
+  target: VirtualApiTarget | null,
+  account: AccountRecord,
+  provider: Provider
+): boolean {
+  const req = requestedModel.trim();
+  if (!req) return false;
+  if (target?.modelOverride || account.modelOverride) return true;
+  const stripped = req.replace(/-(no-train|private|train)$/i, '');
+  if (provider.modelMap[req] || (stripped && provider.modelMap[stripped])) return true;
+  if (
+    provider.discoveredModels.includes(req) ||
+    (stripped && provider.discoveredModels.includes(stripped))
+  ) {
+    return true;
+  }
+  const lower = req.toLowerCase();
+  if (lower.startsWith('@cf/')) return provider.preset === 'cloudflare';
+  if (lower.endsWith(':free') || lower.startsWith('openrouter/')) return provider.preset === 'openrouter';
+  if (lower.startsWith('claude-')) {
+    return provider.preset === 'anthropic' || provider.preset === 'cliproxyapi';
+  }
+  if (
+    lower.startsWith('gpt-') ||
+    lower.startsWith('o1') ||
+    lower.startsWith('o3') ||
+    lower.startsWith('o4') ||
+    lower.includes('codex')
+  ) {
+    return (
+      provider.preset === 'openai' ||
+      provider.preset === 'cliproxyapi' ||
+      provider.preset === 'opendesign-go'
+    );
+  }
+  return false;
+}
+
+function isStrictlyNamespacedModel(requestedModel: string): boolean {
+  const lower = requestedModel.trim().toLowerCase();
+  return lower.startsWith('@cf/') || lower.endsWith(':free') || lower.startsWith('openrouter/');
+}
+
 export function matchesGroupModelPatterns(model: string, patterns: string[]): boolean {
   if (!patterns || patterns.length === 0) return true;
   return patterns.some((pat) => matchesGlobPattern(model, pat));
@@ -416,24 +460,44 @@ export class RoutingEngine {
 
     let orderedPrimary: RouteCandidate[] = [];
 
-    if (primaryItems.length > 0) {
+    // When a mixed-provider pool has candidates that explicitly host/map requestedModel
+    // (via discoveredModels, modelMap, or provider namespace like @cf/* or *:free),
+    // route across the matching candidates first before falling back to unmatched providers.
+    let activePrimaryItems = primaryItems;
+    let unmatchedFallback: RouteCandidate[] = [];
+    if (primaryItems.length > 1 && requestedModel) {
+      const matched = primaryItems.filter((item) =>
+        isProviderModelMatch(requestedModel, item.target, item.candidate.account, item.candidate.provider)
+      );
+      if (matched.length > 0 && matched.length < primaryItems.length) {
+        activePrimaryItems = matched;
+        if (!isStrictlyNamespacedModel(requestedModel)) {
+          const matchedIds = new Set(matched.map((m) => m.candidate.account.id));
+          unmatchedFallback = primaryItems
+            .filter((item) => !matchedIds.has(item.candidate.account.id))
+            .map((item) => item.candidate);
+        }
+      }
+    }
+
+    if (activePrimaryItems.length > 0) {
       switch (vapi.strategy) {
         case 'alternating': {
           const count = this.nextCounter(vapi);
           const step = Math.max(1, vapi.alternateEvery);
-          const startIdx = Math.floor(count / step) % primaryItems.length;
+          const startIdx = Math.floor(count / step) % activePrimaryItems.length;
           orderedPrimary = [
-            ...primaryItems.slice(startIdx),
-            ...primaryItems.slice(0, startIdx),
+            ...activePrimaryItems.slice(startIdx),
+            ...activePrimaryItems.slice(0, startIdx),
           ].map((x) => x.candidate);
           break;
         }
         case 'round-robin': {
           const count = this.nextCounter(vapi);
-          const startIdx = count % primaryItems.length;
+          const startIdx = count % activePrimaryItems.length;
           orderedPrimary = [
-            ...primaryItems.slice(startIdx),
-            ...primaryItems.slice(0, startIdx),
+            ...activePrimaryItems.slice(startIdx),
+            ...activePrimaryItems.slice(0, startIdx),
           ].map((x) => x.candidate);
           break;
         }
@@ -448,7 +512,7 @@ export class RoutingEngine {
           let bestIdx = 0;
           let bestCurrent = -Infinity;
 
-          primaryItems.forEach((item, idx) => {
+          activePrimaryItems.forEach((item, idx) => {
             const w = Math.max(1, item.target.weight || item.candidate.account.weight || 1);
             totalWeight += w;
             const cur = (state!.get(item.candidate.account.id) ?? 0) + w;
@@ -459,31 +523,31 @@ export class RoutingEngine {
             }
           });
 
-          const winner = primaryItems[bestIdx]!;
+          const winner = activePrimaryItems[bestIdx]!;
           state.set(winner.candidate.account.id, (state.get(winner.candidate.account.id) ?? 0) - totalWeight);
           this.nextCounter(vapi);
 
           orderedPrimary = [
             winner.candidate,
-            ...primaryItems.filter((_, idx) => idx !== bestIdx).map((x) => x.candidate),
+            ...activePrimaryItems.filter((_, idx) => idx !== bestIdx).map((x) => x.candidate),
           ];
           break;
         }
         case 'fill-first': {
           this.nextCounter(vapi);
-          orderedPrimary = primaryItems.map((x) => x.candidate);
+          orderedPrimary = activePrimaryItems.map((x) => x.candidate);
           break;
         }
         case 'priority-failover': {
           this.nextCounter(vapi);
-          orderedPrimary = [...primaryItems]
+          orderedPrimary = [...activePrimaryItems]
             .sort((a, b) => a.candidate.account.priority - b.candidate.account.priority)
             .map((x) => x.candidate);
           break;
         }
         case 'least-loaded': {
           this.nextCounter(vapi);
-          const scored = primaryItems.map((item, idx) => {
+          const scored = activePrimaryItems.map((item, idx) => {
             const rt = this.limiter.getAccountRuntime(item.candidate.account.id);
             const cap = Math.max(1, item.candidate.account.limits.maxConcurrency || 16);
             return {
@@ -499,17 +563,17 @@ export class RoutingEngine {
         }
         case 'local-first': {
           this.nextCounter(vapi);
-          const localOnes = primaryItems
+          const localOnes = activePrimaryItems
             .filter((x) => x.candidate.provider.isLocal)
             .map((x) => x.candidate);
-          const cloudOnes = primaryItems
+          const cloudOnes = activePrimaryItems
             .filter((x) => !x.candidate.provider.isLocal)
             .map((x) => x.candidate);
           orderedPrimary = [...localOnes, ...cloudOnes];
           break;
         }
         default: {
-          orderedPrimary = primaryItems.map((x) => x.candidate);
+          orderedPrimary = activePrimaryItems.map((x) => x.candidate);
         }
       }
     }
@@ -530,7 +594,7 @@ export class RoutingEngine {
 
     const result: RouteCandidate[] = [];
     const seenIds = new Set<string>();
-    for (const c of [...groupCandidates, ...orderedPrimary, ...explicitFallbacks]) {
+    for (const c of [...groupCandidates, ...orderedPrimary, ...unmatchedFallback, ...explicitFallbacks]) {
       if (seenIds.has(c.account.id)) continue;
       seenIds.add(c.account.id);
       result.push(c);

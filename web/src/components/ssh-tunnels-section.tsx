@@ -137,9 +137,9 @@ function SshTunnelRow({
     <li className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-5 py-3 last:border-0">
       <div className="min-w-0 flex-1 basis-80">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-medium">{tunnel.name}</span>
+          <span className="min-w-0 font-medium wrap-anywhere">{tunnel.name}</span>
           <Badge variant="outline">
-            <TerminalIcon className="mr-1 size-3" />
+            <TerminalIcon />
             {tunnel.authMethod === 'password' ? 'Password' : 'SSH Key'}
           </Badge>
           <Badge variant={status.variant}>
@@ -164,7 +164,7 @@ function SshTunnelRow({
           {tunnel.pid ? ` · PID ${tunnel.pid}` : ''}
         </p>
         {tunnel.lastError && (
-          <p className="mt-1 max-w-prose text-[13px] break-words text-critical">{tunnel.lastError}</p>
+          <p className="mt-1 max-w-prose text-[13px] wrap-anywhere text-critical">{tunnel.lastError}</p>
         )}
       </div>
 

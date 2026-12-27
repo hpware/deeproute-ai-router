@@ -13,7 +13,7 @@ import { VirtualApiDialog } from '@/components/virtual-api-dialog';
 import { useAction } from '@/hooks/use-action';
 import { api, resolvePublicOrigin } from '@/lib/api';
 import { formatCompact, plural } from '@/lib/format';
-import { STRATEGIES } from '@/lib/routing';
+import { STRATEGIES, usesAccountPool } from '@/lib/routing';
 
 export default function VirtualApisPage() {
   const { virtualApis } = useRouterData();
@@ -60,10 +60,6 @@ function VirtualApiCard({ vapi, onEdit }: { vapi: VirtualApi; onEdit: () => void
       await virtualApis.refresh();
     }, message);
 
-  const attachedGroups = (vapi.groupIds ?? [])
-    .map((id) => subscriptionGroups.data?.find((g) => g.id === id))
-    .filter((g): g is NonNullable<typeof g> => Boolean(g));
-
   const baseUrl = `${resolvePublicOrigin(health.data)}/r/${vapi.slug}/v1`;
   const strategy =
     vapi.strategy === 'alternating'
@@ -78,13 +74,9 @@ function VirtualApiCard({ vapi, onEdit }: { vapi: VirtualApi; onEdit: () => void
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[15px] font-semibold">{vapi.name}</h2>
-              <Badge>{strategy}</Badge>
-              {attachedGroups.map((g) => (
-                <Badge key={g.id} variant="outline">
-                  {g.name} ({g.accountIds.length})
-                </Badge>
-              ))}
+              <h2 className="min-w-0 text-[15px] font-semibold wrap-anywhere">{vapi.name}</h2>
+              {/* Groups bring their own strategy, so the route's only matters for its own pool. */}
+              {usesAccountPool(vapi, subscriptionGroups.data ?? []) && <Badge>{strategy}</Badge>}
               {vapi.privacyMode === 'no-training' && <Badge variant="good">No-training lock</Badge>}
               {vapi.privacyMode === 'zdr-only' && <Badge variant="good">ZDR / local only</Badge>}
               {!vapi.requireAuth && <Badge variant="warning">No key required</Badge>}
@@ -103,35 +95,40 @@ function VirtualApiCard({ vapi, onEdit }: { vapi: VirtualApi; onEdit: () => void
           />
         </div>
 
-        <div className="grid items-start gap-x-10 gap-y-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,auto)]">
-          {vapi.enabled ? (
-            <RouteMap route={vapi} counter={vapi.requestCounter} />
-          ) : (
-            <p className="text-[13px] text-muted-foreground">Off. Requests to this route get a 503.</p>
-          )}
+        {/* Fixed side column: sized to its content, a long base URL would squeeze the map. */}
+        <div className="@container">
+          <div className="grid grid-cols-1 items-start gap-x-10 gap-y-5 @4xl:grid-cols-[minmax(0,1fr)_27rem]">
+            {vapi.enabled ? (
+              <RouteMap route={vapi} counter={vapi.requestCounter} />
+            ) : (
+              <p className="text-[13px] text-muted-foreground">Off. Requests to this route get a 503.</p>
+            )}
 
-          <dl className="grid items-center gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
-            <dt className="text-[13px] text-muted-foreground">Base URL</dt>
-            <dd className="flex min-w-0 items-center">
-              <code className="truncate font-mono text-[13px]">{baseUrl}</code>
-              <CopyButton text={baseUrl} label="Copy base URL" className="ml-1" />
-            </dd>
-            <dt className="text-[13px] text-muted-foreground">API key</dt>
-            <dd className="flex min-w-0 flex-wrap items-center">
-              <SecretValue value={vapi.apiKey} label="API key" />
-              <ConfirmButton
-                variant="ghost"
-                size="sm"
-                disabled={busy}
-                title={`Rotate the key for ${vapi.name}?`}
-                description="The current key stops working right away. Clients using it get a 401 until you give them the new one."
-                action="Rotate key"
-                onConfirm={() => mutate(() => api.rotateVirtualApiKey(vapi.id), 'Key rotated')}
-              >
-                <KeyRoundIcon /> Rotate key
-              </ConfirmButton>
-            </dd>
-          </dl>
+            <dl className="grid items-center grid-cols-1 gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
+              <dt className="text-[13px] text-muted-foreground">Base URL</dt>
+              <dd className="flex min-w-0 items-center">
+                <code className="truncate font-mono text-[13px]" title={baseUrl}>
+                  {baseUrl}
+                </code>
+                <CopyButton text={baseUrl} label="Copy base URL" className="ml-1" />
+              </dd>
+              <dt className="text-[13px] text-muted-foreground">API key</dt>
+              <dd className="flex min-w-0 flex-wrap items-center">
+                <SecretValue value={vapi.apiKey} label="API key" />
+                <ConfirmButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  title={`Rotate the key for ${vapi.name}?`}
+                  description="The current key stops working right away. Clients using it get a 401 until you give them the new one."
+                  action="Rotate key"
+                  onConfirm={() => mutate(() => api.rotateVirtualApiKey(vapi.id), 'Key rotated')}
+                >
+                  <KeyRoundIcon /> Rotate key
+                </ConfirmButton>
+              </dd>
+            </dl>
+          </div>
         </div>
       </CardContent>
       <CardFooter>

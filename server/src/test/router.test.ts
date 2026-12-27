@@ -2146,4 +2146,84 @@ describe('DeepRoute AI Router End-to-End', () => {
       await new Promise<void>((resolve) => chutesMock.close(() => resolve()));
     }
   });
+
+  it('routes mixed-provider pools directly to the provider hosting the requested model and fails over on decommissioned 400', async () => {
+    upstreamA.setBehavior((_req, _body, res) => {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: 'The model `deepseek-r1-distill-llama-70b` has been decommissioned.',
+            code: 'model_decommissioned',
+          },
+        })
+      );
+    });
+    upstreamB.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_smart_route',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'routed smartly' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        })
+      );
+    });
+
+    const provGroq = ctx.store.createProvider({
+      name: 'Groq Decomm Test',
+      slug: 'groq-decomm-test',
+      category: 'deepseek-free',
+      preset: 'groq',
+      baseUrl: `${upstreamA.url}/v1`,
+      defaultModel: 'deepseek-r1-distill-llama-70b',
+    });
+    const provNvidia = ctx.store.createProvider({
+      name: 'NVIDIA Smart Test',
+      slug: 'nvidia-smart-test',
+      category: 'deepseek-free',
+      preset: 'nvidia-nim',
+      baseUrl: `${upstreamB.url}/v1`,
+      defaultModel: '',
+    });
+    ctx.store.updateProvider(provNvidia.id, {
+      discoveredModels: ['moonshotai/kimi-k3.1-pro'],
+    });
+
+    const accGroq = ctx.store.createAccount({ providerId: provGroq.id, label: 'Groq-First', apiKey: 'sk-g', priority: 1 });
+    const accNvidia = ctx.store.createAccount({ providerId: provNvidia.id, label: 'NVIDIA-Match', apiKey: 'sk-n', priority: 2 });
+
+    const vapiSmart = ctx.store.createVirtualApi({
+      name: 'Smart Mixed Pool',
+      slug: 'smart-mixed-pool',
+      strategy: 'priority-failover',
+      targets: [
+        { accountId: accGroq.id, weight: 1, order: 0 },
+        { accountId: accNvidia.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+    });
+
+    // 1. Requesting a model discovered on NVIDIA goes straight to NVIDIA on attempt #1 (skips Groq!)
+    const r1 = await fetch(`${routerUrl}/r/smart-mixed-pool/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiSmart.apiKey}` },
+      body: JSON.stringify({ model: 'moonshotai/kimi-k3.1-pro', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get('x-deeproute-account'), 'NVIDIA-Match');
+    assert.equal(r1.headers.get('x-deeproute-attempts'), '1');
+
+    // 2. Requesting an unmapped model tries Groq -> gets 400 model_decommissioned -> fails over to NVIDIA!
+    const r2 = await fetch(`${routerUrl}/r/smart-mixed-pool/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiSmart.apiKey}` },
+      body: JSON.stringify({ model: 'some-other-model', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get('x-deeproute-account'), 'NVIDIA-Match');
+    assert.equal(r2.headers.get('x-deeproute-attempts'), '2');
+  });
 });

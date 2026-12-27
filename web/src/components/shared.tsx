@@ -352,7 +352,7 @@ export function Section({
   children: ReactNode;
 }) {
   return (
-    <section className="grid gap-4 border-b pb-6 last:border-0 last:pb-0">
+    <section className="grid grid-cols-1 gap-4 border-b pb-6 last:border-0 last:pb-0">
       <div>
         <h3 className="text-sm font-semibold">{title}</h3>
         {description && (

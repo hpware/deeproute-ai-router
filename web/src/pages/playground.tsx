@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { VirtualApi } from '@deeproute/shared';
-import { SendIcon, SquareIcon, ZapIcon } from 'lucide-react';
+import { CheckIcon, ChevronsUpDownIcon, SearchIcon, SendIcon, SquareIcon, ZapIcon } from 'lucide-react';
 import { useRouterData } from '@/components/router-data';
 import { EmptyState, Field, LoadState, NumberInput, SwitchField } from '@/components/shared';
 import { SwitchMap } from '@/components/switch-map';
@@ -10,9 +10,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
-import { ApiError, api, sendChat, type ChatUsage, type ServedBy } from '@/lib/api';
+import { ApiError, api, sendChat, type ChatUsage, type ModelsCatalog, type ServedBy } from '@/lib/api';
 import { formatInt, formatMs, plural } from '@/lib/format';
-import { laneColor, resolveLanes } from '@/lib/routing';
+import { attachedGroups, laneColor, resolveLanes, usesAccountPool } from '@/lib/routing';
+import { cn } from '@/lib/utils';
 
 const BURST = 4;
 const MAX_RUNS = 24;
@@ -42,14 +43,14 @@ interface Run {
 }
 
 export function Playground({ initialSlug }: { initialSlug: string | null }) {
-  const { virtualApis, providers, accounts, overview } = useRouterData();
+  const { virtualApis, providers, accounts, subscriptionGroups, overview } = useRouterData();
   const [slug, setSlug] = useState(initialSlug ?? '');
   const [model, setModel] = useState('deepseek-r1');
   const [prompt, setPrompt] = useState('In one sentence, why is the sky blue?');
   const [stream, setStream] = useState(true);
   const [maxTokens, setMaxTokens] = useState(512);
   const [runs, setRuns] = useState<Run[]>([]);
-  const [apiModels, setApiModels] = useState<string[]>([]);
+  const [catalog, setCatalog] = useState<ModelsCatalog | null>(null);
   const nextId = useRef(1);
   const controllers = useRef(new Map<number, AbortController>());
 
@@ -58,7 +59,7 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
     api
       .models()
       .then((res) => {
-        if (active) setApiModels(res.models);
+        if (active) setCatalog(res);
       })
       .catch(() => {});
     return () => {
@@ -164,19 +165,68 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   };
 
   const busy = runs.some((r) => r.state === 'waiting' || r.state === 'answering');
-  const models = [
-    ...new Set([
-      ...COMMON_MODELS,
-      ...apiModels,
-      ...(providers.data ?? []).flatMap((p) => [...Object.keys(p.modelMap), ...p.discoveredModels]),
-    ]),
-  ];
 
-  // Lanes follow the route's own order; accounts that joined through fallback go after them.
+  // Group available models by provider, prioritizing providers attached to this Virtual API
+  const modelGroups = useMemo(() => {
+    const accountById = new Map((accounts.data ?? []).map((a) => [a.id, a]));
+    const routeProviderIds = new Set<string>();
+    const lanes = resolveLanes(route.targets, accounts.data ?? [], providers.data ?? []);
+    for (const l of lanes) routeProviderIds.add(l.account.providerId);
+    for (const gid of route.groupIds ?? []) {
+      const grp = subscriptionGroups.data?.find((g) => g.id === gid);
+      if (!grp) continue;
+      for (const accId of grp.accountIds) {
+        const acc = accountById.get(accId);
+        if (acc) routeProviderIds.add(acc.providerId);
+      }
+    }
+
+    const byProvider = catalog?.byProvider ?? [];
+    const groups: Array<{ label: string; inRoute: boolean; models: string[] }> = [];
+    const seenInProviders = new Set<string>();
+
+    for (const p of byProvider) {
+      const list = Array.from(
+        new Set([
+          ...p.discoveredModels,
+          ...(p.defaultModel ? [p.defaultModel] : []),
+          ...Object.keys(p.modelMap),
+        ])
+      ).filter(Boolean);
+      if (list.length === 0) continue;
+      for (const m of list) seenInProviders.add(m);
+      groups.push({
+        label: p.providerName,
+        inRoute: routeProviderIds.has(p.providerId),
+        models: list,
+      });
+    }
+
+    // Sort: providers in this Virtual API first, then alphabetical
+    groups.sort((a, b) => Number(b.inRoute) - Number(a.inRoute) || a.label.localeCompare(b.label));
+
+    const extraCommon = COMMON_MODELS.filter((m) => !seenInProviders.has(m));
+    if (extraCommon.length > 0) {
+      groups.push({ label: 'Common aliases', inRoute: false, models: extraCommon });
+    }
+    return groups;
+  }, [catalog, route, accounts.data, providers.data, subscriptionGroups.data]);
+
+  // Lanes follow the router's order: group members, then the route's own pool, then whoever
+  // else served a request through fallback.
   const shown = runs.filter((r) => r.slug === route.slug);
+  const groups = subscriptionGroups.data ?? [];
+  const members = attachedGroups(route, groups).flatMap((g) => (g.enabled ? g.accountIds : []));
+  const enabledProviders = new Set(providers.data?.filter((p) => p.enabled).map((p) => p.id));
   const labels = [
     ...new Set([
-      ...resolveLanes(route.targets, accounts.data ?? [], providers.data ?? []).map((l) => l.account.label),
+      ...members.flatMap((id) => {
+        const account = accounts.data?.find((a) => a.id === id);
+        return account?.enabled && enabledProviders.has(account.providerId) ? [account.label] : [];
+      }),
+      ...(usesAccountPool(route, groups)
+        ? resolveLanes(route.targets, accounts.data ?? [], providers.data ?? []).map((l) => l.account.label)
+        : []),
       ...shown.flatMap((r) => (r.servedBy ? [r.servedBy.account] : [])),
     ]),
   ];
@@ -205,21 +255,12 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
           </Field>
           <Field label="Model">
             {(id) => (
-              <>
-                <Input
-                  id={id}
-                  required
-                  list="playground-models"
-                  className="font-mono text-[13px]"
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                />
-                <datalist id="playground-models">
-                  {models.map((m) => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
-              </>
+              <ModelSelector
+                id={id}
+                value={model}
+                onChange={setModel}
+                groups={modelGroups}
+              />
             )}
           </Field>
           <Field label="Prompt">
@@ -394,5 +435,165 @@ function RunCard({ run, color }: { run: Run; color: string }) {
         {run.usage?.total_tokens !== undefined && <span>{formatInt(run.usage.total_tokens)} tokens</span>}
       </p>
     </li>
+  );
+}
+
+function ModelSelector({
+  id,
+  value,
+  onChange,
+  groups,
+}: {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+  groups: Array<{ label: string; inRoute: boolean; models: string[] }>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const containerRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    searchRef.current?.focus();
+    const onPointerDown = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const q = query.trim().toLowerCase();
+  const filteredGroups = useMemo(
+    () =>
+      groups
+        .map((g) => ({
+          ...g,
+          models: q
+            ? g.models.filter(
+                (m) => m.toLowerCase().includes(q) || g.label.toLowerCase().includes(q)
+              )
+            : g.models,
+        }))
+        .filter((g) => g.models.length > 0),
+    [groups, q]
+  );
+
+  const exactMatch =
+    q.length > 0 &&
+    filteredGroups.some((g) => g.models.some((m) => m.toLowerCase() === q));
+
+  const pick = (selected: string) => {
+    onChange(selected);
+    setQuery('');
+    setOpen(false);
+  };
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        id={id}
+        type="button"
+        role="combobox"
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        onClick={() => setOpen((o) => !o)}
+        className="flex h-9 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-left font-mono text-[13px] outline-none transition-colors hover:bg-accent/40 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/40 dark:bg-background/50"
+      >
+        <span className={cn('min-w-0 flex-1 truncate', !value && 'text-muted-foreground')}>
+          {value || 'Select a model…'}
+        </span>
+        <ChevronsUpDownIcon className="size-4 shrink-0 text-muted-foreground" />
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          className="absolute left-0 right-0 z-50 mt-1.5 overflow-hidden rounded-lg border bg-popover text-popover-foreground shadow-lg"
+        >
+          <div className="flex items-center gap-2 border-b px-2.5 py-2">
+            <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            <Input
+              ref={searchRef}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  const first = filteredGroups[0]?.models[0];
+                  if (first) pick(first);
+                  else if (query.trim()) pick(query.trim());
+                }
+              }}
+              placeholder="Search models or type custom ID…"
+              className="h-7 border-0 bg-transparent px-0 font-mono text-xs shadow-none focus-visible:ring-0 dark:bg-transparent"
+            />
+          </div>
+
+          <div className="max-h-72 overflow-y-auto p-1">
+            {query.trim() && !exactMatch && (
+              <button
+                type="button"
+                onClick={() => pick(query.trim())}
+                className="flex w-full items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
+              >
+                <span className="truncate">Use &ldquo;{query.trim()}&rdquo;</span>
+                <span className="shrink-0 font-sans text-[11px] text-muted-foreground">Custom</span>
+              </button>
+            )}
+
+            {filteredGroups.length === 0 ? (
+              <p className="px-3 py-4 text-center text-xs text-muted-foreground">
+                No matching models. Press Enter to use &ldquo;{query.trim()}&rdquo;.
+              </p>
+            ) : (
+              filteredGroups.map((group) => (
+                <div key={group.label} className="mb-1 last:mb-0">
+                  <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                    <span className="truncate">{group.label}</span>
+                    {group.inRoute && (
+                      <span className="shrink-0 rounded bg-accent px-1.5 py-0.5 text-[10px] text-accent-foreground">
+                        In route
+                      </span>
+                    )}
+                  </div>
+                  {group.models.map((m) => {
+                    const selected = m === value;
+                    return (
+                      <button
+                        key={`${group.label}-${m}`}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        onClick={() => pick(m)}
+                        className={cn(
+                          'flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left font-mono text-xs transition-colors hover:bg-accent hover:text-accent-foreground',
+                          selected && 'bg-accent/70 font-medium text-accent-foreground'
+                        )}
+                      >
+                        <CheckIcon
+                          className={cn('size-3.5 shrink-0', selected ? 'opacity-100' : 'opacity-0')}
+                        />
+                        <span className="min-w-0 flex-1 truncate">{m}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

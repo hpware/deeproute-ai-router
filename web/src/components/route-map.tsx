@@ -1,60 +1,118 @@
-import type { VirtualApi } from '@deeproute/shared';
+import type { Account, SubscriptionGroup, VirtualApi } from '@deeproute/shared';
 import { useRouterData } from '@/components/router-data';
 import { SwitchMap } from '@/components/switch-map';
-import { predictSequence, resolveLanes } from '@/lib/routing';
+import { Badge } from '@/components/ui/badge';
+import { plural } from '@/lib/format';
+import { attachedGroups, GROUP_STRATEGIES, predictSequence, resolveLanes, usesAccountPool } from '@/lib/routing';
+import { cn } from '@/lib/utils';
 
-/** Where a route's next requests will go, worked out from its strategy and request counter. */
+/** Where a route's next requests will go: its subscription groups first, then its own account pool. */
 export function RouteMap({
   route,
   counter,
 }: {
-  route: Pick<VirtualApi, 'strategy' | 'alternateEvery' | 'targets' | 'fallbackToLocal'>;
+  route: Pick<VirtualApi, 'strategy' | 'alternateEvery' | 'targets' | 'groupIds' | 'fallbackToLocal'>;
   counter: number;
 }) {
-  const { accounts, providers } = useRouterData();
+  const { accounts, providers, subscriptionGroups } = useRouterData();
   if (!accounts.data || !providers.data) return null;
+  // Without the groups, the pool below would be a guess.
+  if (route.groupIds?.length && !subscriptionGroups.data) return null;
 
-  const lanes = resolveLanes(route.targets, accounts.data, providers.data);
+  const allGroups = subscriptionGroups.data ?? [];
+  const groups = attachedGroups(route, allGroups);
+  const enabledProviders = new Set(providers.data.filter((p) => p.enabled).map((p) => p.id));
+  const usable = accounts.data.filter((a) => a.enabled && enabledProviders.has(a.providerId));
+
+  const hasPool = usesAccountPool(route, allGroups);
+  const lanes = hasPool ? resolveLanes(route.targets, accounts.data, providers.data) : [];
   const sequence = predictSequence(route, lanes, counter, 14);
-  const localSpill = route.fallbackToLocal
-    ? accounts.data.filter((a) => a.isLocal && a.enabled && !lanes.some((l) => l.account.id === a.id)).length
-    : 0;
-
-  if (lanes.length === 0) {
-    return (
-      <p className="text-[13px] text-warning">
-        No account can take traffic here. Requests get a 503 until you add or turn one on.
-      </p>
-    );
-  }
+  const localSpill =
+    route.fallbackToLocal && usable.some((a) => a.isLocal && !lanes.some((l) => l.account.id === a.id));
 
   return (
-    <div className="grid gap-2">
-      <SwitchMap
-        lanes={lanes.map((l) => ({
-          key: l.account.id,
-          label: l.account.label,
-          sub: l.fallbackOnly
-            ? 'fallback only'
-            : route.strategy === 'weighted'
-              ? `weight ${l.weight}`
-              : route.strategy === 'priority-failover'
-                ? `priority ${l.account.priority}`
-                : undefined,
-        }))}
-        stops={(sequence ?? []).map((lane, i) => ({
-          lane,
-          state: 'planned' as const,
-          title: `${i === 0 ? 'Next request' : `Request +${i}`}: ${lanes[lane]?.account.label}`,
-        }))}
-      />
-      <p className="text-xs text-muted-foreground">
-        {sequence
-          ? 'Next 14 requests while every account is healthy.'
-          : 'Picked per request from live load, so there is no fixed order.'}
-        {localSpill > 0 && ' If all of these fail, local models take over.'}
-        {route.targets.length === 0 && ' No accounts are set, so the router uses every one that’s on.'}
-      </p>
+    <div className="grid grid-cols-1 gap-3">
+      {groups.length > 0 && <GroupList groups={groups} usable={usable} />}
+
+      {!hasPool ? (
+        <p className="text-xs text-pretty text-muted-foreground">
+          Requests go to the group that matches their model.{' '}
+          {localSpill
+            ? 'If none matches or all its accounts fail, local models take over.'
+            : 'A model that no group matches gets an error.'}
+        </p>
+      ) : lanes.length === 0 ? (
+        <p className="text-[13px] text-warning">
+          {groups.some((g) => g.enabled)
+            ? 'No account in this route’s own pool can take traffic, so only the groups above can.'
+            : 'No account can take traffic here. Requests get a 503 until you add or turn one on.'}
+        </p>
+      ) : (
+        <>
+          <SwitchMap
+            lanes={lanes.map((l) => ({
+              key: l.account.id,
+              label: l.account.label,
+              sub: l.fallbackOnly
+                ? 'fallback only'
+                : route.strategy === 'weighted'
+                  ? `weight ${l.weight}`
+                  : route.strategy === 'priority-failover'
+                    ? `priority ${l.account.priority}`
+                    : undefined,
+            }))}
+            stops={(sequence ?? []).map((lane, i) => ({
+              lane,
+              state: 'planned' as const,
+              title: `${i === 0 ? 'Next request' : `Request +${i}`}: ${lanes[lane]?.account.label}`,
+            }))}
+          />
+          <p className="text-xs text-pretty text-muted-foreground">
+            {groups.some((g) => g.enabled) &&
+              'This pool takes models no group matches, and backs the groups up when their accounts fail. '}
+            {sequence
+              ? 'Next requests, left to right, while every account is healthy.'
+              : 'Picked per request from live load, so there is no fixed order.'}
+            {localSpill && ' If all of these fail, local models take over.'}
+            {route.targets.length === 0 && ' No accounts are set, so the router uses every one that’s on.'}
+          </p>
+        </>
+      )}
     </div>
+  );
+}
+
+function GroupList({ groups, usable }: { groups: SubscriptionGroup[]; usable: Account[] }) {
+  return (
+    <ul aria-label="Subscription groups" className="divide-y rounded-lg border">
+      {groups.map((g) => {
+        const total = g.accountIds.length;
+        const on = usable.filter((a) => g.accountIds.includes(a.id)).length;
+        return (
+          <li key={g.id} className="grid grid-cols-1 gap-1 px-3 py-2.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="min-w-0 text-[13px] font-medium wrap-anywhere">{g.name}</span>
+              <Badge>{GROUP_STRATEGIES[g.strategy].label}</Badge>
+              {!g.enabled && <Badge variant="outline">Off, skipped</Badge>}
+              <span
+                className={cn(
+                  'ml-auto text-xs tabular-nums',
+                  on === 0 && g.enabled ? 'text-warning' : 'text-muted-foreground'
+                )}
+              >
+                {total === 0 ? 'No accounts' : on < total ? `${on} of ${total} accounts on` : plural(total, 'account')}
+              </span>
+            </div>
+            <p className="text-xs text-muted-foreground wrap-anywhere">
+              {g.modelPatterns.length > 0 ? (
+                <span className="font-mono">{g.modelPatterns.join(', ')}</span>
+              ) : (
+                'Any model no other group matches'
+              )}
+            </p>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

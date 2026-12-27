@@ -58,6 +58,19 @@ function isRetryableStatus(statusCode: number): boolean {
   );
 }
 
+function isModelUnavailable400(errorBody: string): boolean {
+  const lower = errorBody.toLowerCase();
+  return (
+    lower.includes('model_decommissioned') ||
+    lower.includes('decommissioned') ||
+    lower.includes('model_not_found') ||
+    lower.includes('does not exist') ||
+    lower.includes('no such model') ||
+    lower.includes('unknown model') ||
+    lower.includes('is not a valid model')
+  );
+}
+
 /**
  * Node HTTP headers must be printable ASCII (no CR/LF or non-Latin chars).
  * Keeps plain ASCII readable and percent-encodes non-ASCII/control values
@@ -276,9 +289,9 @@ export class ProxyExecutor {
         lastError = outcome.errorMessage;
         lastStatus = outcome.statusCode;
         skippedReasons.push(`${activeCandidate.account.label}:HTTP_${outcome.statusCode}`);
-        // HTTP 404 (model not available on this provider) fails over to the next candidate
+        // HTTP 404 or model-decommissioned/not-found 400 fails over to the next candidate
         // without opening the account's circuit breaker or cooling it down for other models.
-        if (outcome.statusCode !== 404) {
+        if (outcome.statusCode !== 404 && outcome.statusCode !== 400) {
           const effectiveFailureConfig =
             activeCandidate.groupCooldownMs && activeCandidate.groupCooldownMs > 0
               ? { ...globalConfig, rateLimitCooldownMs: activeCandidate.groupCooldownMs }
@@ -516,26 +529,54 @@ export class ProxyExecutor {
               ? upstreamRes.headers['retry-after']
               : undefined;
 
-          // If retryable error status before streaming, collect short error snippet & signal failover
-          if (isRetryableStatus(statusCode)) {
+          // If retryable error status before streaming, collect short error snippet & signal failover.
+          // Also inspect HTTP 400 bodies so decommissioned/unknown model errors fail over cleanly
+          // while genuine client bad-request errors are still returned verbatim.
+          if (isRetryableStatus(statusCode) || statusCode === 400) {
             const errChunks: Buffer[] = [];
             let errBytes = 0;
             upstreamRes.on('data', (chunk: Buffer) => {
-              if (errBytes < 8192) {
-                errChunks.push(chunk.subarray(0, 8192 - errBytes));
+              if (errBytes < 65_536) {
+                errChunks.push(chunk.subarray(0, 65_536 - errBytes));
                 errBytes += chunk.length;
               }
             });
             upstreamRes.on('end', () => {
               clearTimeout(totalTimer);
-              const errText = Buffer.concat(errChunks).toString('utf8').slice(0, 500);
+              const fullBuf = Buffer.concat(errChunks);
+              const errText = fullBuf.toString('utf8');
+              if (statusCode === 400 && !isModelUnavailable400(errText)) {
+                const egressName = candidate.egressProfile?.name ?? 'Direct (Host IP)';
+                const egressIp =
+                  candidate.egressProfile?.lastObservedIp ||
+                  candidate.egressProfile?.bindIp ||
+                  'direct';
+                reply.status(400);
+                reply.header('Content-Type', upstreamRes.headers['content-type'] || 'application/json');
+                reply.header('x-deeproute-request-id', requestId);
+                reply.header('x-deeproute-provider', safeHeaderValue(candidate.provider.name));
+                reply.header('x-deeproute-account', safeHeaderValue(candidate.account.label));
+                if (candidate.groupName) {
+                  reply.header('x-deeproute-group', safeHeaderValue(candidate.groupName));
+                }
+                reply.header('x-deeproute-egress', safeHeaderValue(egressName));
+                reply.header('x-deeproute-egress-ip', safeHeaderValue(egressIp));
+                reply.header('x-deeproute-attempts', String(attemptsMade));
+                reply.header('x-deeproute-model', safeHeaderValue(candidate.upstreamModel));
+                reply.send(fullBuf);
+                if (!settled) {
+                  settled = true;
+                  resolve({ handled: true });
+                }
+                return;
+              }
               if (!settled) {
                 settled = true;
                 resolve({
                   handled: false,
                   statusCode,
                   retryAfterHeader,
-                  errorMessage: errText || `Upstream returned HTTP ${statusCode}`,
+                  errorMessage: errText.slice(0, 500) || `Upstream returned HTTP ${statusCode}`,
                 });
               }
             });

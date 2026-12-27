@@ -58,6 +58,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/use-action';
 import { api, type SubImportFamily, type SubscriptionGroupInput } from '@/lib/api';
 import { formatCompact, formatDuration, plural, slugify } from '@/lib/format';
+import { GROUP_STRATEGIES } from '@/lib/routing';
 import { cn } from '@/lib/utils';
 
 const FAMILY_META: Record<
@@ -109,25 +110,6 @@ const FAMILY_META: Record<
     badge: 'Mixed',
     defaultPatterns: ['*'],
     description: 'Custom model-matched account group.',
-  },
-};
-
-const GROUP_STRATEGIES: Record<GroupRoutingStrategy, { label: string; hint: string }> = {
-  'fill-first': {
-    label: 'Fill first',
-    hint: 'CLIProxyAPI style: drain account #1 for prompt-cache hits, spill to #2 on 429 or limit.',
-  },
-  'round-robin': {
-    label: 'Round robin',
-    hint: 'Spread requests evenly across every subscription in this group.',
-  },
-  alternating: {
-    label: 'Alternating',
-    hint: 'Strict every-other-request rotation across member subscriptions.',
-  },
-  'least-loaded': {
-    label: 'Least loaded',
-    hint: 'Pick the subscription with the most remaining headroom and lowest latency.',
   },
 };
 
@@ -259,24 +241,12 @@ function SubscriptionGroupCard({
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[15px] font-semibold">{group.name}</h2>
-              <Badge
-                variant={
-                  group.family === 'claude' ||
-                  group.family === 'gpt' ||
-                  group.family === 'opencode-go' ||
-                  group.family === 'opendesign-go' ||
-                  group.family === 'cloudflare'
-                    ? 'good'
-                    : 'outline'
-                }
-              >
-                {familyMeta.badge}
-              </Badge>
+              <h2 className="min-w-0 text-[15px] font-semibold wrap-anywhere">{group.name}</h2>
+              <Badge variant="outline">{familyMeta.badge}</Badge>
               <Badge>{GROUP_STRATEGIES[group.strategy]?.label ?? group.strategy}</Badge>
               {group.sessionAffinity && (
                 <Badge variant="outline">
-                  <ClockIcon className="mr-1 size-3" />
+                  <ClockIcon />
                   Sticky {formatDuration(group.sessionAffinityTtlSec)}
                 </Badge>
               )}
@@ -308,7 +278,7 @@ function SubscriptionGroupCard({
             group.modelPatterns.map((pat) => (
               <code
                 key={pat}
-                className="rounded border bg-muted/60 px-1.5 py-0.5 font-mono text-[11px]"
+                className="rounded border bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] wrap-anywhere"
               >
                 {pat}
               </code>
@@ -349,22 +319,22 @@ function SubscriptionGroupCard({
                   key={acc.id}
                   className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-muted/20 px-3 py-2 text-sm"
                 >
-                  <span className="w-5 text-center font-mono text-xs text-muted-foreground">
+                  <span className="w-5 shrink-0 text-center font-mono text-xs text-muted-foreground">
                     #{idx + 1}
                   </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium">{acc.label}</span>
+                  <div className="min-w-0 flex-1 basis-52">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="min-w-0 font-medium wrap-anywhere">{acc.label}</span>
                       <span className="text-xs text-muted-foreground">{acc.providerName}</span>
                       {acc.authType === 'oauth-sub' && <Badge variant="outline">OAuth Sub</Badge>}
-                      {acc.accountEmail && (
-                        <span className="font-mono text-xs text-muted-foreground">
+                      {acc.accountEmail && !acc.label.includes(acc.accountEmail) && (
+                        <span className="min-w-0 font-mono text-xs wrap-anywhere text-muted-foreground">
                           {acc.accountEmail}
                         </span>
                       )}
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
                     {pinnedEgress && (
                       <span className="font-mono">
                         {pinnedEgress.name}
@@ -875,10 +845,10 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
               <Button
                 type="button"
                 variant="outline"
-                className="h-20 border-dashed"
+                className="h-auto min-h-20 border-dashed py-3 whitespace-normal"
                 onClick={() => fileInputRef.current?.click()}
               >
-                <FileJsonIcon className="mr-2 size-5" />
+                <FileJsonIcon className="size-5" />
                 Choose CLIProxyAPI .json auth files (multi-select supported)
               </Button>
               {files.length > 0 && (

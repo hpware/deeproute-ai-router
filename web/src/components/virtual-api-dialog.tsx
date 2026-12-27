@@ -31,8 +31,8 @@ import {
 import { Hint } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/use-action';
 import { api, type VirtualApiInput } from '@/lib/api';
-import { slugify } from '@/lib/format';
-import { laneColor, STRATEGIES, STRATEGY_ORDER } from '@/lib/routing';
+import { plural, slugify } from '@/lib/format';
+import { GROUP_STRATEGIES, laneColor, STRATEGIES, STRATEGY_ORDER } from '@/lib/routing';
 import { cn } from '@/lib/utils';
 
 const NEW_ROUTE: VirtualApiInput = {
@@ -301,7 +301,7 @@ function StrategyPicker({
   onAlternateEvery: (every: number) => void;
 }) {
   return (
-    <fieldset className="grid gap-2 sm:grid-cols-2">
+    <fieldset className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
       <legend className="sr-only">Routing strategy</legend>
       {STRATEGY_ORDER.map((key) => {
         const active = key === strategy;
@@ -392,17 +392,17 @@ function TargetEditor({
     ]);
 
   return (
-    <div className="grid gap-2">
+    <div className="grid grid-cols-1 gap-2">
       {targets.length > 0 && (
-        <ol className="grid gap-2">
+        <ol className="grid grid-cols-1 gap-2">
           {targets.map((t, i) => {
             const account = byId.get(t.accountId);
             const name = account?.label ?? 'Deleted account';
             return (
-              <li key={t.accountId} className="grid gap-3 rounded-lg border p-3">
+              <li key={t.accountId} className="grid grid-cols-1 gap-3 rounded-lg border p-3">
                 <div className="flex items-center gap-2">
                   <span
-                    className="w-5 border-b-2 text-center font-mono text-xs leading-5"
+                    className="w-5 shrink-0 border-b-2 text-center font-mono text-xs leading-5"
                     style={{ borderColor: laneColor(i) }}
                   >
                     {i + 1}
@@ -534,7 +534,7 @@ function SubscriptionGroupPicker({
   }
 
   return (
-    <div className="grid gap-2 sm:grid-cols-2">
+    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
       {list.map((g) => {
         const checked = selected.includes(g.id);
         return (
@@ -552,12 +552,10 @@ function SubscriptionGroupPicker({
             <span className="min-w-0 flex-1">
               <span className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium">
                 <span className="truncate">{g.name}</span>
-                <Badge variant="outline" className="text-[10px]">
-                  {g.strategy}
-                </Badge>
+                <Badge variant="outline">{GROUP_STRATEGIES[g.strategy].label}</Badge>
               </span>
               <span className="mt-0.5 block truncate font-mono text-xs text-muted-foreground">
-                {g.modelPatterns.join(', ') || '*'} · {g.accountIds.length} subs
+                {plural(g.accountIds.length, 'account')} · {g.modelPatterns.join(', ') || '*'}
               </span>
             </span>
             {!g.enabled && <Badge variant="outline">Off</Badge>}
@@ -577,7 +575,7 @@ function EgressPicker({
 }) {
   const { egress } = useRouterData();
   return (
-    <div className="grid gap-2 sm:grid-cols-2">
+    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
       {egress.data?.map((e) => {
         const position = selected.indexOf(e.id);
         return (

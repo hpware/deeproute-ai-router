@@ -49,9 +49,12 @@ export function DialogHeader({ className, ...props }: ComponentProps<'div'>) {
   return <div className={cn('shrink-0 border-b py-4 pr-12 pl-5', className)} {...props} />;
 }
 
-/** Scrolling middle section; keeps the header and footer in view on long forms. */
+/**
+ * Scrolling middle section; keeps the header and footer in view on long forms.
+ * grid-cols-1 lets a grid body shrink below its widest child instead of scrolling sideways.
+ */
 export function DialogBody({ className, ...props }: ComponentProps<'div'>) {
-  return <div className={cn('min-h-0 flex-1 overflow-y-auto p-5', className)} {...props} />;
+  return <div className={cn('min-h-0 flex-1 grid-cols-1 overflow-y-auto p-5', className)} {...props} />;
 }
 
 export function DialogFooter({ className, ...props }: ComponentProps<'div'>) {

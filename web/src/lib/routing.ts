@@ -1,4 +1,12 @@
-import type { Account, Provider, RoutingStrategy, VirtualApi, VirtualApiTarget } from '@deeproute/shared';
+import type {
+  Account,
+  GroupRoutingStrategy,
+  Provider,
+  RoutingStrategy,
+  SubscriptionGroup,
+  VirtualApi,
+  VirtualApiTarget,
+} from '@deeproute/shared';
 
 export const STRATEGIES: Record<RoutingStrategy, { label: string; summary: string }> = {
   alternating: {
@@ -31,6 +39,25 @@ export const STRATEGIES: Record<RoutingStrategy, { label: string; summary: strin
   },
 };
 
+export const GROUP_STRATEGIES: Record<GroupRoutingStrategy, { label: string; hint: string }> = {
+  'fill-first': {
+    label: 'Fill first',
+    hint: 'CLIProxyAPI style: drain account #1 for prompt-cache hits, spill to #2 on 429 or limit.',
+  },
+  'round-robin': {
+    label: 'Round robin',
+    hint: 'Spread requests evenly across every subscription in this group.',
+  },
+  alternating: {
+    label: 'Alternating',
+    hint: 'Strict every-other-request rotation across member subscriptions.',
+  },
+  'least-loaded': {
+    label: 'Least loaded',
+    hint: 'Pick the subscription with the most remaining headroom and lowest latency.',
+  },
+};
+
 export const STRATEGY_ORDER = Object.keys(STRATEGIES) as RoutingStrategy[];
 
 export function laneColor(index: number): string {
@@ -46,7 +73,26 @@ export interface RouteLane {
 
 type RouteShape = Pick<VirtualApi, 'strategy' | 'alternateEvery' | 'targets'>;
 
-/** Accounts that can take traffic for a route, in order. Mirrors RoutingEngine.selectCandidates. */
+/** Subscription groups attached to a route, in attach order, switched-off ones included. */
+export function attachedGroups(
+  route: Pick<VirtualApi, 'groupIds'>,
+  groups: SubscriptionGroup[]
+): SubscriptionGroup[] {
+  return (route.groupIds ?? []).flatMap((id) => groups.find((g) => g.id === id) ?? []);
+}
+
+/**
+ * Whether the route has an account pool of its own. With no accounts set the router falls back to
+ * every enabled one, but only while no switched-on group is attached.
+ */
+export function usesAccountPool(
+  route: Pick<VirtualApi, 'targets' | 'groupIds'>,
+  groups: SubscriptionGroup[]
+): boolean {
+  return route.targets.length > 0 || !attachedGroups(route, groups).some((g) => g.enabled);
+}
+
+/** Accounts in a route's own pool, in order. Mirrors RoutingEngine.selectCandidates. */
 export function resolveLanes(
   targets: VirtualApiTarget[],
   accounts: Account[],
