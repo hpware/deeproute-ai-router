@@ -436,6 +436,8 @@ export function registerAdminRoutes(
       baseUrl?: string;
       providerId?: string;
       preset?: string;
+      category?: string;
+      freeOnly?: boolean;
       externalAccountId?: string | null;
       apiKey?: string;
       headers?: Record<string, string>;
@@ -443,7 +445,11 @@ export function registerAdminRoutes(
     if (body.providerId) {
       const provider = store.getProvider(body.providerId);
       if (provider) {
-        const res = await discoverLocalModels(store, provider, egress);
+        const effectiveProvider =
+          body.category && body.category !== provider.category
+            ? { ...provider, category: body.category as typeof provider.category }
+            : provider;
+        const res = await discoverLocalModels(store, effectiveProvider, egress);
         return res;
       }
     }
@@ -457,6 +463,7 @@ export function registerAdminRoutes(
     return probeModelsAtUrl({
       baseUrl: body.baseUrl,
       preset: body.preset,
+      freeOnly: body.freeOnly ?? body.category === 'deepseek-free',
       externalAccountId: body.externalAccountId,
       headers,
       egress,

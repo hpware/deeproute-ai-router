@@ -299,6 +299,8 @@ export const api = {
     baseUrl: string;
     providerId?: string;
     preset?: string;
+    category?: ProviderCategory;
+    freeOnly?: boolean;
     headers?: Record<string, string>;
   }) =>
     request<{

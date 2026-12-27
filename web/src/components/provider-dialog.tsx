@@ -82,6 +82,7 @@ export function ProviderDialog({
         baseUrl: form.baseUrl,
         providerId: existing?.id,
         preset: form.preset,
+        category: form.category,
         headers: fromPairs(headerPairs),
       });
       if (!res.reachable) {

@@ -2043,4 +2043,64 @@ describe('DeepRoute AI Router End-to-End', () => {
       await new Promise<void>((resolve) => cfMock.close(() => resolve()));
     }
   });
+
+  it('filters OpenRouter discovered models to :free only when provider is Free tier (deepseek-free)', async () => {
+    const orMock = http.createServer((req, res) => {
+      if (req.url === '/api/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: 'anthropic/claude-opus-5.6' },
+              { id: 'openai/gpt-6.3-astra' },
+              { id: 'z-ai/glm-5.3:free' },
+              { id: 'google/gemma-4-26b-a4b-it:free' },
+              { id: 'openrouter/free' },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => orMock.listen(0, '127.0.0.1', resolve));
+    const port = (orMock.address() as { port: number }).port;
+
+    try {
+      const freeOr = ctx.store.createProvider({
+        name: 'OpenRouter Free Filter Test',
+        slug: 'or-free-filter',
+        category: 'deepseek-free',
+        preset: 'openrouter',
+        baseUrl: `http://127.0.0.1:${port}/api/v1`,
+        defaultModel: '',
+      });
+      const paidOr = ctx.store.createProvider({
+        name: 'OpenRouter Paid Filter Test',
+        slug: 'or-paid-filter',
+        category: 'cloud-api',
+        preset: 'openrouter',
+        baseUrl: `http://127.0.0.1:${port}/api/v1`,
+        defaultModel: '',
+      });
+
+      const freeRes = await fetch(`${routerUrl}/api/providers/${freeOr.id}/discover`, { method: 'POST' });
+      assert.equal(freeRes.status, 200);
+      const freeBody = (await freeRes.json()) as { reachable: boolean; models: string[] };
+      assert.equal(freeBody.reachable, true);
+      assert.deepEqual(freeBody.models, [
+        'z-ai/glm-5.3:free',
+        'google/gemma-4-26b-a4b-it:free',
+        'openrouter/free',
+      ]);
+
+      const paidRes = await fetch(`${routerUrl}/api/providers/${paidOr.id}/discover`, { method: 'POST' });
+      assert.equal(paidRes.status, 200);
+      const paidBody = (await paidRes.json()) as { reachable: boolean; models: string[] };
+      assert.equal(paidBody.models.length, 5);
+    } finally {
+      await new Promise<void>((resolve) => orMock.close(() => resolve()));
+    }
+  });
 });

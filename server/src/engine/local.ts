@@ -138,6 +138,7 @@ export function resolveProviderBaseUrl(baseUrl: string, externalAccountId?: stri
 export async function probeModelsAtUrl(options: {
   baseUrl: string;
   preset?: string;
+  freeOnly?: boolean;
   externalAccountId?: string | null;
   headers?: Record<string, string>;
   egress?: EgressManager;
@@ -214,10 +215,24 @@ export async function probeModelsAtUrl(options: {
         }
       }
 
+      let models = Array.from(uniqueModels);
+      const isOpenRouter =
+        options.preset === 'openrouter' ||
+        targetUrl.hostname.toLowerCase() === 'openrouter.ai' ||
+        targetUrl.hostname.toLowerCase().endsWith('.openrouter.ai');
+      if (isOpenRouter && options.freeOnly) {
+        const freeTagged = models.filter(
+          (id) => id.endsWith(':free') || id === 'openrouter/free'
+        );
+        if (freeTagged.length > 0) {
+          models = freeTagged;
+        }
+      }
+
       return {
         reachable: true,
         latencyMs: Date.now() - started,
-        models: Array.from(uniqueModels),
+        models,
         sourceUrl: url,
       };
     } catch (err) {
@@ -260,6 +275,7 @@ export async function discoverLocalModels(
   const probed = await probeModelsAtUrl({
     baseUrl: provider.baseUrl,
     preset: provider.preset,
+    freeOnly: provider.category === 'deepseek-free',
     externalAccountId: authAccount?.externalAccountId,
     headers,
     egress,
