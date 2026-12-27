@@ -76,7 +76,7 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
         '10,000 free Neurons/day per account (resets 00:00 UTC; metered by Cloudflare, not DeepRoute). Workers AI does not train on API inputs/outputs.',
     },
     notes:
-      'Free 10,000 Neurons/day per account (DeepSeek, Qwen, Llama 4, Mistral). Set a 32-hex Cloudflare Account ID + optional RPD/TPD lock on each account (DeepRoute does not meter Neurons directly).',
+      'Free 10,000 Neurons/day per account (~300k/month; Gemma 4 26B, Meta Llama, DeepSeek, Qwen). Pool multiple free CF accounts under Subscription groups with optional daily RPD/TPD safety locks.',
   },
   {
     preset: 'cliproxyapi',

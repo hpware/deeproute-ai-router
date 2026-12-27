@@ -197,6 +197,7 @@ export type SubscriptionFamily =
   | 'gpt'
   | 'opencode-go'
   | 'opendesign-go'
+  | 'cloudflare'
   | 'deepseek'
   | 'mixed';
 

@@ -91,6 +91,13 @@ const FAMILY_META: Record<
     description:
       'Grouped OpenDesign Go accounts (https://amr-link.open-design.ai/v1) across OpenAI and Anthropic protocols.',
   },
+  cloudflare: {
+    label: 'Cloudflare Free Pool',
+    badge: 'Cloudflare Free',
+    defaultPatterns: ['@cf/*', 'gemma-*', 'llama-*', 'deepseek-*', 'qwen*'],
+    description:
+      'Pooled free Cloudflare Workers AI accounts (10,000 free Neurons/day each, ~20k+ calls/month on Gemma 4 26B / Llama / DeepSeek / Qwen).',
+  },
   deepseek: {
     label: 'DeepSeek Pool',
     badge: 'DeepSeek',
@@ -139,10 +146,13 @@ export default function SubscriptionsPage() {
     <>
       <PageHeader
         title="Subscription groups"
-        description="Group Claude, GPT/Codex, OpenCode Go, and OpenDesign Go accounts with CLIProxyAPI-style fill-first prompt-cache draining, sticky multi-turn sessions, and automatic 429 spillover. Attach groups to any Virtual API to route /v1/messages, /v1/responses, and /v1/chat/completions from one endpoint."
+        description="Group Claude, GPT/Codex, OpenCode Go, OpenDesign Go, and free Cloudflare Workers AI tokens with CLIProxyAPI-style fill-first draining, sticky multi-turn sessions, and automatic 429 spillover. Attach groups to any Virtual API to route /v1/messages, /v1/responses, and /v1/chat/completions from one endpoint."
       >
         <Button variant="outline" onClick={() => setImportOpen(true)}>
           <UploadIcon /> Import CLIProxyAPI JSON
+        </Button>
+        <Button variant="outline" onClick={() => setBulkKeysFamily('cloudflare')}>
+          <KeyRoundIcon /> Add Cloudflare Free
         </Button>
         <Button variant="outline" onClick={() => setBulkKeysFamily('opencode-go')}>
           <KeyRoundIcon /> Add OpenCode Go
@@ -165,6 +175,9 @@ export default function SubscriptionsPage() {
               <Button onClick={() => setImportOpen(true)}>
                 <UploadIcon /> Import CLIProxyAPI auth files
               </Button>
+              <Button variant="outline" onClick={() => setBulkKeysFamily('cloudflare')}>
+                <KeyRoundIcon /> Add Cloudflare Free tokens
+              </Button>
               <Button variant="outline" onClick={() => setBulkKeysFamily('opencode-go')}>
                 <KeyRoundIcon /> Add OpenCode Go accounts
               </Button>
@@ -180,9 +193,10 @@ export default function SubscriptionsPage() {
             </div>
           }
         >
-          Import your CLIProxyAPI auth JSON files (<code>claude-*.json</code>,{' '}
-          <code>codex-*.json</code>) or bulk-add your <strong>OpenCode Go</strong> /{' '}
-          <strong>OpenDesign Go</strong> API keys to group them with fill-first + 429 spillover.
+          Import CLIProxyAPI auth JSON files (<code>claude-*.json</code>, <code>codex-*.json</code>)
+          or bulk-add <strong>Cloudflare Workers AI Free</strong> (10k Neurons/day each),{' '}
+          <strong>OpenCode Go</strong>, or <strong>OpenDesign Go</strong> accounts with fill-first +
+          429 spillover.
         </EmptyState>
       ) : (
         <div className="grid gap-4">
@@ -251,7 +265,8 @@ function SubscriptionGroupCard({
                   group.family === 'claude' ||
                   group.family === 'gpt' ||
                   group.family === 'opencode-go' ||
-                  group.family === 'opendesign-go'
+                  group.family === 'opendesign-go' ||
+                  group.family === 'cloudflare'
                     ? 'good'
                     : 'outline'
                 }
@@ -569,6 +584,7 @@ function SubscriptionGroupDialog({
                         <SelectItem value="gpt">GPT / Codex Subs (ChatGPT / OpenAI)</SelectItem>
                         <SelectItem value="opencode-go">OpenCode Go Subs (opencode.ai/zen/go/v1)</SelectItem>
                         <SelectItem value="opendesign-go">OpenDesign Go Subs (amr-link.open-design.ai/v1)</SelectItem>
+                        <SelectItem value="cloudflare">Cloudflare Free Pool (10k Neurons/day each)</SelectItem>
                         <SelectItem value="deepseek">DeepSeek Pool</SelectItem>
                         <SelectItem value="mixed">Custom / Mixed</SelectItem>
                       </SelectContent>
@@ -919,6 +935,7 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
                       <SelectItem value="gpt">Force GPT / Codex Subs</SelectItem>
                       <SelectItem value="opencode-go">Force OpenCode Go</SelectItem>
                       <SelectItem value="opendesign-go">Force OpenDesign Go</SelectItem>
+                      <SelectItem value="cloudflare">Force Cloudflare Free</SelectItem>
                     </SelectContent>
                   </Select>
                 )}
@@ -995,6 +1012,7 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
 }
 
 const BULK_ENDPOINTS: Record<SubImportFamily, string> = {
+  cloudflare: 'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1',
   'opencode-go': 'https://opencode.ai/zen/go/v1',
   'opendesign-go': 'https://amr-link.open-design.ai/v1',
   claude: 'https://api.anthropic.com/v1',
@@ -1013,9 +1031,12 @@ function BulkKeysImportDialog({
 
   const [family, setFamily] = useState<SubImportFamily>(initialFamily);
   const [keysText, setKeysText] = useState('');
+  const [rpdLimit, setRpdLimit] = useState<number>(initialFamily === 'cloudflare' ? 650 : 0);
   const [groupId, setGroupId] = useState<string>('auto');
   const [providerId, setProviderId] = useState<string>('auto');
   const [egressProfileId, setEgressProfileId] = useState<string>('none');
+
+  const isCloudflare = family === 'cloudflare';
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1026,6 +1047,20 @@ function BulkKeysImportDialog({
 
     const entries = lines
       .map((line) => {
+        if (isCloudflare) {
+          // Support "Label | accountId | apiToken", "accountId | apiToken", or whitespace/comma separated
+          const parts = line
+            .split(line.includes('|') ? '|' : line.includes(',') ? ',' : /\s+/)
+            .map((p) => p.trim())
+            .filter(Boolean);
+          if (parts.length >= 3) {
+            return { label: parts[0], externalAccountId: parts[1], apiKey: parts[2]! };
+          }
+          if (parts.length === 2) {
+            return { externalAccountId: parts[0], apiKey: parts[1]! };
+          }
+          return { apiKey: line };
+        }
         // Support "Label | key", "Label: key", or raw key per line
         const pipeIdx = line.indexOf('|');
         if (pipeIdx > 0) {
@@ -1035,7 +1070,11 @@ function BulkKeysImportDialog({
           };
         }
         const colonIdx = line.indexOf(':');
-        if (colonIdx > 0 && !line.slice(0, colonIdx).includes(' ') && line.slice(colonIdx + 1).trim().length > 6) {
+        if (
+          colonIdx > 0 &&
+          !line.slice(0, colonIdx).includes(' ') &&
+          line.slice(colonIdx + 1).trim().length > 6
+        ) {
           return {
             label: line.slice(0, colonIdx).trim(),
             apiKey: line.slice(colonIdx + 1).trim(),
@@ -1046,7 +1085,11 @@ function BulkKeysImportDialog({
       .filter((entry) => entry.apiKey.length > 0);
 
     if (entries.length === 0) {
-      toast.error('Paste at least one API key (one per line).');
+      toast.error(
+        isCloudflare
+          ? 'Paste at least one Cloudflare account line: accountId | apiToken'
+          : 'Paste at least one API key (one per line).'
+      );
       return;
     }
 
@@ -1054,9 +1097,10 @@ function BulkKeysImportDialog({
       const res = await api.importSubscriptionKeys({
         family,
         entries,
-        groupId: groupId === 'auto' ? null : groupId,
-        providerId: providerId === 'auto' ? null : providerId,
-        egressProfileId: egressProfileId === 'none' ? null : egressProfileId,
+        ...(groupId !== 'auto' ? { groupId } : {}),
+        ...(providerId !== 'auto' ? { providerId } : {}),
+        ...(egressProfileId !== 'none' ? { egressProfileId } : {}),
+        ...(rpdLimit > 0 ? { rpdLimit } : {}),
       });
       await Promise.all([subscriptionGroups.refresh(), providers.refresh(), accounts.refresh()]);
       toast.success(
@@ -1072,9 +1116,19 @@ function BulkKeysImportDialog({
         <DialogHeader>
           <DialogTitle>Bulk-add {FAMILY_META[family].label} accounts</DialogTitle>
           <DialogDescription>
-            Paste one API key per line (optionally <code>Account Name | sk-...</code>). DeepRoute
-            auto-creates the <code>{BULK_ENDPOINTS[family]}</code> provider and subscription group with
-            fill-first + 429 spillover.
+            {isCloudflare ? (
+              <>
+                Pool multiple free Cloudflare Workers AI accounts (10,000 Neurons/day each, resets
+                00:00 UTC). Paste one per line as <code>accountId | apiToken</code> or{' '}
+                <code>Label | accountId | apiToken</code>.
+              </>
+            ) : (
+              <>
+                Paste one API key per line (optionally <code>Account Name | sk-...</code>).
+                DeepRoute auto-creates the <code>{BULK_ENDPOINTS[family]}</code> provider and
+                subscription group with fill-first + 429 spillover.
+              </>
+            )}
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
@@ -1082,11 +1136,19 @@ function BulkKeysImportDialog({
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Subscription plan">
                 {(id) => (
-                  <Select value={family} onValueChange={(v) => setFamily(v as SubImportFamily)}>
+                  <Select
+                    value={family}
+                    onValueChange={(v) => {
+                      const next = v as SubImportFamily;
+                      setFamily(next);
+                      setRpdLimit(next === 'cloudflare' ? 650 : 0);
+                    }}
+                  >
                     <SelectTrigger id={id}>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
+                      <SelectItem value="cloudflare">Cloudflare Free (10k Neurons/day each)</SelectItem>
                       <SelectItem value="opencode-go">OpenCode Go (opencode.ai/zen/go/v1)</SelectItem>
                       <SelectItem value="opendesign-go">OpenDesign Go (amr-link.open-design.ai/v1)</SelectItem>
                       <SelectItem value="claude">Claude Subs (api.anthropic.com/v1)</SelectItem>
@@ -1116,20 +1178,50 @@ function BulkKeysImportDialog({
             </div>
 
             <Field
-              label="API keys (one account per line)"
-              hint="Formats accepted: raw key, or Label | key (e.g. Go Sub 1 | sk-...). Lines starting with # are ignored."
+              label={
+                isCloudflare
+                  ? 'Cloudflare Accounts (accountId | apiToken per line)'
+                  : 'API keys (one account per line)'
+              }
+              hint={
+                isCloudflare
+                  ? 'Find your 32-hex Account ID in the Cloudflare Workers AI dashboard and create a Workers AI Read/Edit API token. Format: accountId | apiToken or Label | accountId | apiToken.'
+                  : 'Formats accepted: raw key, or Label | key (e.g. Go Sub 1 | sk-...). Lines starting with # are ignored.'
+              }
             >
               {(id) => (
                 <Textarea
                   id={id}
                   required
                   className="min-h-36 font-mono text-xs"
-                  placeholder={`Go Sub 1 | sk-...\nGo Sub 2 | sk-...`}
+                  placeholder={
+                    isCloudflare
+                      ? `CF Personal | 0123456789abcdef0123456789abcdef | cf_api_token_1\nCF Alt | fedcba9876543210fedcba9876543210 | cf_api_token_2`
+                      : `Go Sub 1 | sk-...\nGo Sub 2 | sk-...`
+                  }
                   value={keysText}
                   onChange={(e) => setKeysText(e.target.value)}
                 />
               )}
             </Field>
+
+            {isCloudflare && (
+              <Field
+                label="Daily request cap per CF account (RPD, optional)"
+                hint="Default 650/day keeps each free account safely inside ~10,000 Neurons/day (~687 calls/day on Gemma 4 26B) before spilling to the next CF account. Leave blank for no local cap."
+              >
+                {(id) => (
+                  <NumberInput
+                    id={id}
+                    min={0}
+                    max={100000}
+                    placeholder="Unlimited (rely on CF 429)"
+                    value={rpdLimit}
+                    onChange={setRpdLimit}
+                  />
+                )}
+              </Field>
+            )}
 
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Upstream provider (optional)">

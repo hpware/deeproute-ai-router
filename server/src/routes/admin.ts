@@ -196,7 +196,9 @@ const subscriptionGroupCreateSchema = z.object({
     .min(1)
     .max(80)
     .regex(/^[a-z0-9-]+$/i, 'Slug must contain only letters, numbers, and hyphens'),
-  family: z.enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'deepseek', 'mixed']).optional(),
+  family: z
+    .enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'cloudflare', 'deepseek', 'mixed'])
+    .optional(),
   description: z.string().max(400).nullable().optional(),
   strategy: z.enum(['fill-first', 'round-robin', 'alternating', 'least-loaded']).optional(),
   modelPatterns: z.array(z.string().min(1).max(120)).optional(),
@@ -217,19 +219,22 @@ const cliproxyImportSchema = z.object({
     )
     .min(1)
     .max(50),
-  familyOverride: z.enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'auto']).optional(),
+  familyOverride: z
+    .enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'cloudflare', 'auto'])
+    .optional(),
   groupId: z.string().nullable().optional(),
   providerId: z.string().nullable().optional(),
   egressProfileId: z.string().nullable().optional(),
 });
 
 const bulkSubKeyImportSchema = z.object({
-  family: z.enum(['claude', 'gpt', 'opencode-go', 'opendesign-go']),
+  family: z.enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'cloudflare']),
   entries: z
     .array(
       z.object({
         label: z.string().min(1).max(120).optional(),
         apiKey: z.string().min(1).max(4096),
+        externalAccountId: z.string().max(120).nullable().optional(),
         accountEmail: z.string().max(160).nullable().optional(),
       })
     )
@@ -238,7 +243,23 @@ const bulkSubKeyImportSchema = z.object({
   groupId: z.string().nullable().optional(),
   providerId: z.string().nullable().optional(),
   egressProfileId: z.string().nullable().optional(),
-  baseUrlOverride: z.string().url().optional(),
+  rpdLimit: z.number().int().min(0).max(100_000).optional(),
+  tpdLimit: z.number().int().min(0).max(1_000_000_000).optional(),
+  baseUrlOverride: z
+    .string()
+    .min(1)
+    .refine(
+      (val) => {
+        try {
+          const parsed = new URL(val.replace(/\{accountId\}/g, 'account-id-placeholder'));
+          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Must be a valid http(s) URL (may include {accountId} placeholder)' }
+    )
+    .optional(),
 });
 
 const vpnProfileCreateSchema = z.object({
@@ -1033,7 +1054,7 @@ export function registerAdminRoutes(
     return { deleted: true };
   });
 
-  type SubImportFamily = 'claude' | 'gpt' | 'opencode-go' | 'opendesign-go';
+  type SubImportFamily = 'claude' | 'gpt' | 'opencode-go' | 'opendesign-go' | 'cloudflare';
 
   const ensureProviderForSubFamily = (
     family: SubImportFamily,
@@ -1087,6 +1108,26 @@ export function registerAdminRoutes(
         defaultModel: '',
       }).id;
     }
+    if (family === 'cloudflare') {
+      return store.createProvider({
+        name: 'Cloudflare Workers AI',
+        slug: `cloudflare-free-${suffix}`,
+        category: 'deepseek-free',
+        preset: 'cloudflare',
+        apiFormat: 'openai',
+        baseUrl:
+          baseUrlOverride ??
+          'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1',
+        defaultModel: '',
+        dataPolicy: {
+          storesData: false,
+          trainsOnData: false,
+          zeroDataRetention: true,
+          notes:
+            '10,000 free Neurons/day per account (resets 00:00 UTC). Workers AI does not train on API inputs/outputs.',
+        },
+      }).id;
+    }
     return store.createProvider({
       name: 'OpenDesign Go',
       slug: `opendesign-go-${suffix}`,
@@ -1137,6 +1178,13 @@ export function registerAdminRoutes(
           'Grouped OpenDesign Go accounts (https://amr-link.open-design.ai/v1) with fill-first + 429 spillover.',
         patterns: ['*'],
       },
+      cloudflare: {
+        name: 'Cloudflare Free Pool',
+        baseSlug: 'cloudflare-free',
+        description:
+          'Pooled free Cloudflare Workers AI accounts (10,000 Neurons/day each, resets 00:00 UTC) with automatic spillover.',
+        patterns: ['@cf/*', 'gemma-*', 'llama-*', 'deepseek-*', 'qwen*'],
+      },
     };
     const meta = defaults[family];
     const slug = store.getSubscriptionGroupBySlug(meta.baseSlug)
@@ -1181,6 +1229,7 @@ export function registerAdminRoutes(
       gpt: 'GPT',
       'opencode-go': 'OpenCode Go',
       'opendesign-go': 'OpenDesign Go',
+      cloudflare: 'Cloudflare Free',
     };
 
     for (let i = 0; i < parsed.data.items.length; i++) {
@@ -1214,19 +1263,21 @@ export function registerAdminRoutes(
         const detectedFamily: SubImportFamily =
           parsed.data.familyOverride && parsed.data.familyOverride !== 'auto'
             ? parsed.data.familyOverride
-            : rawType.includes('opendesign') ||
-                rawType.includes('open-design') ||
-                fnameLower.includes('opendesign') ||
-                fnameLower.includes('open-design')
-              ? 'opendesign-go'
-              : rawType.includes('opencode') || fnameLower.includes('opencode')
-                ? 'opencode-go'
-                : rawType.includes('claude') ||
-                    rawType.includes('anthropic') ||
-                    fnameLower.includes('claude') ||
-                    accessToken.startsWith('sk-ant-')
-                  ? 'claude'
-                  : 'gpt';
+            : rawType.includes('cloudflare') || fnameLower.includes('cloudflare')
+              ? 'cloudflare'
+              : rawType.includes('opendesign') ||
+                  rawType.includes('open-design') ||
+                  fnameLower.includes('opendesign') ||
+                  fnameLower.includes('open-design')
+                ? 'opendesign-go'
+                : rawType.includes('opencode') || fnameLower.includes('opencode')
+                  ? 'opencode-go'
+                  : rawType.includes('claude') ||
+                      rawType.includes('anthropic') ||
+                      fnameLower.includes('claude') ||
+                      accessToken.startsWith('sk-ant-')
+                    ? 'claude'
+                    : 'gpt';
 
         const email =
           typeof raw.email === 'string' && raw.email.trim()
@@ -1264,7 +1315,9 @@ export function registerAdminRoutes(
           label,
           apiKey: accessToken,
           authType:
-            detectedFamily === 'opencode-go' || detectedFamily === 'opendesign-go'
+            detectedFamily === 'opencode-go' ||
+            detectedFamily === 'opendesign-go' ||
+            detectedFamily === 'cloudflare'
               ? 'api-key'
               : 'oauth-sub',
           accountEmail: email,
@@ -1303,8 +1356,9 @@ export function registerAdminRoutes(
   });
 
   /**
-   * Bulk-adds API-key based subscription accounts (OpenCode Go, OpenDesign Go, Claude, GPT)
-   * and attaches them to the matching provider & SubscriptionGroup in one call.
+   * Bulk-adds API-key based subscription/free-tier accounts (OpenCode Go, OpenDesign Go,
+   * Cloudflare Workers AI Free, Claude, GPT) and attaches them to the matching provider
+   * & SubscriptionGroup in one call.
    */
   app.post('/api/subscription-groups/import-keys', async (req, reply) => {
     const parsed = bulkSubKeyImportSchema.safeParse(req.body);
@@ -1312,7 +1366,29 @@ export function registerAdminRoutes(
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
 
-    const { family, entries, groupId, providerId, egressProfileId, baseUrlOverride } = parsed.data;
+    const {
+      family,
+      entries,
+      groupId,
+      providerId,
+      egressProfileId,
+      rpdLimit,
+      tpdLimit,
+      baseUrlOverride,
+    } = parsed.data;
+
+    // Validate Cloudflare 32-hex Account IDs up front before mutating DB
+    if (family === 'cloudflare') {
+      for (let i = 0; i < entries.length; i++) {
+        const cfId = entries[i]!.externalAccountId?.trim() ?? '';
+        if (!CLOUDFLARE_ACCOUNT_ID_REGEX.test(cfId)) {
+          return reply.status(400).send({
+            error: `Entry #${i + 1}: Cloudflare Workers AI requires a 32-character hexadecimal Account ID (format: accountId | apiToken or Label | accountId | apiToken).`,
+          });
+        }
+      }
+    }
+
     const resolvedProviderId = ensureProviderForSubFamily(family, providerId, baseUrlOverride);
     const group = ensureGroupForSubFamily(family, groupId);
     const existingCount = group.accountIds.length;
@@ -1322,6 +1398,7 @@ export function registerAdminRoutes(
       gpt: 'GPT Sub',
       'opencode-go': 'OpenCode Go',
       'opendesign-go': 'OpenDesign Go',
+      cloudflare: 'CF Free',
     };
 
     const imported: Array<{
@@ -1334,6 +1411,7 @@ export function registerAdminRoutes(
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i]!;
+      const extId = entry.externalAccountId?.trim() || null;
       const label = entry.label?.trim() || `${familyPrefix[family]} #${existingCount + i + 1}`;
       const account = store.createAccount({
         providerId: resolvedProviderId,
@@ -1341,7 +1419,12 @@ export function registerAdminRoutes(
         apiKey: entry.apiKey.trim(),
         authType: 'api-key',
         accountEmail: entry.accountEmail?.trim() || null,
+        externalAccountId: extId,
         egressProfileId: egressProfileId ?? null,
+        limits: {
+          ...(rpdLimit && rpdLimit > 0 ? { rpd: rpdLimit } : {}),
+          ...(tpdLimit && tpdLimit > 0 ? { tpd: tpdLimit } : {}),
+        },
         enabled: true,
       });
       addedIds.push(account.id);

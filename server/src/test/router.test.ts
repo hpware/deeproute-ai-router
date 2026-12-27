@@ -1931,4 +1931,105 @@ describe('DeepRoute AI Router End-to-End', () => {
     const delRes = await fetch(`${routerUrl}/api/ssh-tunnels/${created.id}`, { method: 'DELETE' });
     assert.equal(delRes.status, 200);
   });
+
+  it('bulk-imports free Cloudflare Workers AI token pools with 32-hex Account ID validation and daily RPD spillover', async () => {
+    const cfPaths: string[] = [];
+    const cfMock = http.createServer((req, res) => {
+      cfPaths.push(req.url ?? '');
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { model?: string };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl_cf_pool',
+            object: 'chat.completion',
+            model: body.model,
+            choices: [{ index: 0, message: { role: 'assistant', content: 'free cf ok' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+          })
+        );
+      });
+    });
+    await new Promise<void>((resolve) => cfMock.listen(0, '127.0.0.1', resolve));
+    const port = (cfMock.address() as { port: number }).port;
+
+    try {
+      // Reject missing/invalid 32-hex Account ID
+      const badCfRes = await fetch(`${routerUrl}/api/subscription-groups/import-keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          family: 'cloudflare',
+          entries: [{ label: 'Bad CF', externalAccountId: 'not-32-hex', apiKey: 'cf-tok' }],
+        }),
+      });
+      assert.equal(badCfRes.status, 400);
+
+      // Bulk-import 2 free CF tokens with rpdLimit=1 so request #1 fills CF Free #1 and #2 spills to CF Free #2
+      const cfAcctA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const cfAcctB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      const cfProvPool = ctx.store.createProvider({
+        name: 'Cloudflare Free Mock',
+        slug: 'cf-free-pool-mock',
+        category: 'deepseek-free',
+        preset: 'cloudflare',
+        baseUrl: `http://127.0.0.1:${port}/client/v4/accounts/{accountId}/ai/v1`,
+        defaultModel: '',
+      });
+      const importRes = await fetch(`${routerUrl}/api/subscription-groups/import-keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          family: 'cloudflare',
+          providerId: cfProvPool.id,
+          rpdLimit: 1,
+          entries: [
+            { label: 'CF Free #1', externalAccountId: cfAcctA, apiKey: 'cf-free-tok-1' },
+            { label: 'CF Free #2', externalAccountId: cfAcctB, apiKey: 'cf-free-tok-2' },
+          ],
+        }),
+      });
+      assert.equal(importRes.status, 201);
+      const imported = (await importRes.json()) as { importedCount: number; groupId: string };
+      assert.equal(imported.importedCount, 2);
+
+      const vapiCf = ctx.store.createVirtualApi({
+        name: 'Free CF Pool Route',
+        slug: 'free-cf-pool',
+        strategy: 'fill-first',
+        groupIds: [imported.groupId],
+        fallbackToLocal: false,
+      });
+
+      const r1 = await fetch(`${routerUrl}/r/free-cf-pool/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiCf.apiKey}` },
+        body: JSON.stringify({
+          model: '@cf/google/gemma-4-26b-a4b-it',
+          messages: [{ role: 'user', content: 'first free call' }],
+        }),
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(decodeURIComponent(r1.headers.get('x-deeproute-group') || ''), 'Cloudflare Free Pool');
+      assert.equal(decodeURIComponent(r1.headers.get('x-deeproute-account') || ''), 'CF Free #1');
+
+      // 2nd request spills over to CF Free #2 automatically once CF Free #1 hits its daily RPD cap!
+      const r2 = await fetch(`${routerUrl}/r/free-cf-pool/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiCf.apiKey}` },
+        body: JSON.stringify({
+          model: '@cf/google/gemma-4-26b-a4b-it',
+          messages: [{ role: 'user', content: 'second free call' }],
+        }),
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(decodeURIComponent(r2.headers.get('x-deeproute-account') || ''), 'CF Free #2');
+      assert.ok(cfPaths.includes(`/client/v4/accounts/${cfAcctA}/ai/v1/chat/completions`));
+      assert.ok(cfPaths.includes(`/client/v4/accounts/${cfAcctB}/ai/v1/chat/completions`));
+    } finally {
+      await new Promise<void>((resolve) => cfMock.close(() => resolve()));
+    }
+  });
 });

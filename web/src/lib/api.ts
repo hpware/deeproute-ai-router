@@ -173,7 +173,7 @@ export interface SubscriptionGroupInput {
   enabled: boolean;
 }
 
-export type SubImportFamily = 'claude' | 'gpt' | 'opencode-go' | 'opendesign-go';
+export type SubImportFamily = 'claude' | 'gpt' | 'opencode-go' | 'opendesign-go' | 'cloudflare';
 
 export interface CliProxyImportInput {
   items: Array<{ filename?: string; content: string }>;
@@ -191,10 +191,17 @@ export interface CliProxyImportResult {
 
 export interface BulkSubKeyImportInput {
   family: SubImportFamily;
-  entries: Array<{ label?: string; apiKey: string; accountEmail?: string | null }>;
+  entries: Array<{
+    label?: string;
+    apiKey: string;
+    externalAccountId?: string | null;
+    accountEmail?: string | null;
+  }>;
   groupId?: string | null;
   providerId?: string | null;
   egressProfileId?: string | null;
+  rpdLimit?: number;
+  tpdLimit?: number;
   baseUrlOverride?: string;
 }
 
