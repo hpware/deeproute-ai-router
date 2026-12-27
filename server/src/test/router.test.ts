@@ -2830,4 +2830,49 @@ describe('DeepRoute AI Router End-to-End', () => {
     });
     assert.equal(resStrict.status, 503);
   });
+
+  it('exposes and validates all DeepSeek V4.1 Flash free/subsidized provider presets', async () => {
+    const res = await fetch(`${routerUrl}/api/presets`);
+    assert.equal(res.status, 200);
+    const presets = (await res.json()) as Array<{
+      preset: string;
+      name: string;
+      category: string;
+      baseUrl: string;
+      defaultModel: string;
+      modelMap: Record<string, string>;
+    }>;
+    const byId = new Map(presets.map((p) => [p.preset, p]));
+    for (const expected of [
+      'modelscope',
+      'amd-radeon',
+      'pollinations',
+      'orcarouter',
+      'cheapllm',
+      'supertoken',
+      'beatapi',
+      'synthetic',
+      'fireworks',
+      'deepinfra',
+    ]) {
+      const def = byId.get(expected);
+      assert.ok(def, `Missing preset ${expected}`);
+      const createRes = await fetch(`${routerUrl}/api/providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: `Test ${def.name}`,
+          slug: `preset-check-${expected}`,
+          category: def.category,
+          preset: def.preset,
+          baseUrl: def.baseUrl,
+          defaultModel: def.defaultModel,
+          modelMap: def.modelMap,
+        }),
+      });
+      assert.equal(createRes.status, 201, `Failed creating provider for preset ${expected}`);
+      const created = (await createRes.json()) as { id: string };
+      await fetch(`${routerUrl}/api/providers/${created.id}`, { method: 'DELETE' });
+    }
+  });
 });
