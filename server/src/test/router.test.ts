@@ -2103,4 +2103,47 @@ describe('DeepRoute AI Router End-to-End', () => {
       await new Promise<void>((resolve) => orMock.close(() => resolve()));
     }
   });
+
+  it('falls back to unauthenticated /v1/models on 401 (Chutes.ai) and preserves primary error over HTML 404 from /api/models', async () => {
+    const chutesMock = http.createServer((req, res) => {
+      if (req.url === '/v1/models') {
+        if (req.headers.authorization) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ detail: 'Invalid token' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'deepseek-ai/DeepSeek-V3-0324' }, { id: 'Qwen/Qwen3-235B' }] }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'text/html' });
+      res.end('<!doctype html><title>404</title>404 Not Found');
+    });
+    await new Promise<void>((resolve) => chutesMock.listen(0, '127.0.0.1', resolve));
+    const port = (chutesMock.address() as { port: number }).port;
+
+    try {
+      const chutesProv = ctx.store.createProvider({
+        name: 'Chutes Mock',
+        slug: 'chutes-401-fallback',
+        category: 'deepseek-free',
+        preset: 'chutes',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        defaultModel: '',
+      });
+      ctx.store.createAccount({
+        providerId: chutesProv.id,
+        label: 'Chutes Bad Token',
+        apiKey: 'not-a-cpk-token',
+      });
+
+      const res = await fetch(`${routerUrl}/api/providers/${chutesProv.id}/discover`, { method: 'POST' });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { reachable: boolean; models: string[] };
+      assert.equal(body.reachable, true);
+      assert.deepEqual(body.models, ['deepseek-ai/DeepSeek-V3-0324', 'Qwen/Qwen3-235B']);
+    } finally {
+      await new Promise<void>((resolve) => chutesMock.close(() => resolve()));
+    }
+  });
 });

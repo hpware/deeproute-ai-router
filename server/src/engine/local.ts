@@ -47,7 +47,12 @@ function fetchJson(
           if (overflow) return;
           const text = Buffer.concat(chunks).toString('utf8');
           if ((res.statusCode ?? 500) >= 400) {
-            reject(new Error(`HTTP ${res.statusCode}: ${text.slice(0, 150)}`));
+            const clean = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 150);
+            const err = new Error(`HTTP ${res.statusCode}: ${clean || 'Request failed'}`) as Error & {
+              statusCode?: number;
+            };
+            err.statusCode = res.statusCode ?? 500;
+            reject(err);
             return;
           }
           try {
@@ -190,27 +195,51 @@ export async function probeModelsAtUrl(options: {
   addUrl(`${origin}/api/models`);
   addUrl(`${origin}/v1/models`);
 
+  let primaryError: string | null = null;
   let lastError = 'Unreachable';
 
-  for (const url of urlsToTry) {
-    try {
-      const targetUrl = new URL(url);
-      const agent =
-        options.egress && options.egressProfile && options.egressProfile.enabled
-          ? options.egress.getAgentForUrl(options.egressProfile, targetUrl)
-          : undefined;
-      const payload = await fetchJson(url, { headers: options.headers, agent });
+  const hasAuthHeader = Boolean(
+    options.headers &&
+      Object.keys(options.headers).some((k) => {
+        const lower = k.toLowerCase();
+        return lower === 'authorization' || lower === 'x-api-key';
+      })
+  );
+  const headersWithoutAuth = options.headers
+    ? Object.fromEntries(
+        Object.entries(options.headers).filter(([k]) => {
+          const lower = k.toLowerCase();
+          return lower !== 'authorization' && lower !== 'x-api-key';
+        })
+      )
+    : undefined;
+
+  for (let i = 0; i < urlsToTry.length; i++) {
+    const url = urlsToTry[i]!;
+    const targetUrl = new URL(url);
+    const agent =
+      options.egress && options.egressProfile && options.egressProfile.enabled
+        ? options.egress.getAgentForUrl(options.egressProfile, targetUrl)
+        : undefined;
+
+    const tryFetch = async (hdrs?: Record<string, string>) => {
+      const payload = await fetchJson(url, { headers: hdrs, agent });
       const uniqueModels = new Set<string>(extractModelIds(payload));
 
       // Handle Cloudflare /ai/models/search pagination (up to 5 pages max)
       if (url.includes('/models/search') && payload && typeof payload === 'object') {
-        const info = (payload as { result_info?: { total_pages?: number; total_count?: number; per_page?: number } })
-          .result_info;
-        const totalPages = info?.total_pages ?? (info?.total_count && info?.per_page ? Math.ceil(info.total_count / info.per_page) : 1);
+        const info = (
+          payload as { result_info?: { total_pages?: number; total_count?: number; per_page?: number } }
+        ).result_info;
+        const totalPages =
+          info?.total_pages ??
+          (info?.total_count && info?.per_page
+            ? Math.ceil(info.total_count / info.per_page)
+            : 1);
         const maxPages = Math.min(5, Math.max(1, totalPages));
         for (let page = 2; page <= maxPages; page++) {
           const pageUrl = `${url}&page=${page}`;
-          const nextPayload = await fetchJson(pageUrl, { headers: options.headers, agent });
+          const nextPayload = await fetchJson(pageUrl, { headers: hdrs, agent });
           for (const id of extractModelIds(nextPayload)) uniqueModels.add(id);
         }
       }
@@ -230,13 +259,33 @@ export async function probeModelsAtUrl(options: {
       }
 
       return {
-        reachable: true,
+        reachable: true as const,
         latencyMs: Date.now() - started,
         models,
         sourceUrl: url,
       };
+    };
+
+    try {
+      return await tryFetch(options.headers);
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+      const status = (err as { statusCode?: number }).statusCode;
+      const msg = err instanceof Error ? err.message : String(err);
+
+      // Many public catalogs (e.g. Chutes.ai, OpenRouter, NVIDIA NIM) reject unscoped/bad
+      // Bearer tokens on /v1/models with 401/403 even though unauthenticated /v1/models works.
+      if ((status === 401 || status === 403) && hasAuthHeader) {
+        try {
+          return await tryFetch(headersWithoutAuth);
+        } catch {
+          // Keep the original auth error
+        }
+      }
+
+      if (i === 0 || (primaryError === null && status !== 404)) {
+        primaryError = msg;
+      }
+      lastError = msg;
     }
   }
 
@@ -244,7 +293,7 @@ export async function probeModelsAtUrl(options: {
     reachable: false,
     latencyMs: Date.now() - started,
     models: [],
-    error: lastError,
+    error: primaryError ?? lastError,
   };
 }
 
