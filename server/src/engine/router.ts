@@ -191,7 +191,13 @@ export class RoutingEngine {
   ): EgressProfile | null {
     const enabledPool: EgressProfile[] = [];
     const healthyPool: EgressProfile[] = [];
-    for (const id of vapi.egressRotationIds) {
+    const candidateIds =
+      vapi.egressRotationIds.length > 0
+        ? vapi.egressRotationIds
+        : Array.from(egressMap.values())
+            .filter((e) => e.id !== 'egress_direct' && e.enabled)
+            .map((e) => e.id);
+    for (const id of candidateIds) {
       const e = egressMap.get(id);
       if (!e || !e.enabled) continue;
       enabledPool.push(e);
@@ -349,6 +355,8 @@ export class RoutingEngine {
       let egressProfile: EgressProfile | null = null;
       let useEgressPool = false;
       if (!provider.isLocal) {
+        const directProfile = egressMap.get('egress_direct');
+        const directDisabled = Boolean(directProfile && !directProfile.enabled);
         // Fail-closed for explicitly pinned VPN/IP egress: if an account is pinned
         // to a specific egress profile and that profile is disabled or missing,
         // skip the account rather than leaking traffic out the host IP.
@@ -371,12 +379,22 @@ export class RoutingEngine {
             return null;
           }
           useEgressPool = true;
-          if (account.egressProfileId) {
+          if (account.egressProfileId && (!directDisabled || account.egressProfileId !== 'egress_direct')) {
             const fallbackPinned = egressMap.get(account.egressProfileId);
             if (fallbackPinned && fallbackPinned.enabled) {
               egressProfile = fallbackPinned;
             }
           }
+        } else if (directDisabled) {
+          // Direct (Host IP) is turned off: automatically rotate across all enabled
+          // non-direct NIC/VPN/SOCKS5 exits, or fail closed if none are enabled.
+          const hasNonDirectExit = Array.from(egressMap.values()).some(
+            (e) => e.id !== 'egress_direct' && e.enabled
+          );
+          if (!hasNonDirectExit) {
+            return null;
+          }
+          useEgressPool = true;
         } else if (account.egressProfileId) {
           const fallbackPinned = egressMap.get(account.egressProfileId);
           if (fallbackPinned && fallbackPinned.enabled) {

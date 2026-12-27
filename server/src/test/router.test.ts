@@ -2974,4 +2974,95 @@ describe('DeepRoute AI Router End-to-End', () => {
     assert.equal(resUninc.status, 200);
     assert.equal(resUninc.headers.get('x-deeproute-account'), 'OVH-Cat-Acct');
   });
+
+  it('auto-rotates across non-direct linked NIC exits (and never uses host IP) when Direct (Host IP) is disabled', async () => {
+    upstreamA.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_nodirect',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok via nic' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        })
+      );
+    });
+
+    const seededCtx = await createRouterApp({
+      dbPath: ':memory:',
+      seedDefaults: true,
+      telemetryFlushMs: 0,
+      logger: false,
+    });
+    await seededCtx.app.listen({ port: 0, host: '127.0.0.1' });
+    const seededPort = (seededCtx.app.server.address() as { port: number }).port;
+    const seededUrl = `http://127.0.0.1:${seededPort}`;
+
+    try {
+      const prov = seededCtx.store.createProvider({
+        name: 'No-Host-IP Prov',
+        slug: 'no-host-ip-prov',
+        category: 'cloud-api',
+        preset: 'opencode-go',
+        baseUrl: `${upstreamA.url}/v1`,
+        defaultModel: 'deepseek-v4.1-flash',
+      });
+      const acc = seededCtx.store.createAccount({
+        providerId: prov.id,
+        label: 'OG-No-Host',
+        apiKey: 'sk-og',
+        egressProfileId: null,
+      });
+
+      // Disable seeded Direct (Host IP) and add 2 linked NIC exits
+      seededCtx.store.updateEgressProfile('egress_direct', { enabled: false });
+      const nic1 = seededCtx.store.createEgressProfile({
+        name: 'Test NIC 1',
+        kind: 'bind-ip',
+        bindIp: '127.0.0.1',
+        enabled: true,
+      });
+      const nic2 = seededCtx.store.createEgressProfile({
+        name: 'Test NIC 2',
+        kind: 'bind-ip',
+        bindIp: '127.0.0.1',
+        enabled: true,
+      });
+
+      const vapi = seededCtx.store.createVirtualApi({
+        name: 'Auto Non-Direct Route',
+        slug: 'auto-non-direct-route',
+        targets: [{ accountId: acc.id, weight: 1, order: 0 }],
+        egressRotationIds: [],
+        fallbackToLocal: false,
+      });
+
+      const seenExits: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        const res = await fetch(`${seededUrl}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapi.apiKey}` },
+          body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: `hi ${i}` }] }),
+        });
+        assert.equal(res.status, 200);
+        const exitName = res.headers.get('x-deeproute-egress') ?? '';
+        assert.notEqual(exitName, 'Direct (Host IP)');
+        seenExits.push(exitName);
+      }
+      assert.deepEqual(seenExits, ['Test NIC 1', 'Test NIC 2', 'Test NIC 1', 'Test NIC 2']);
+
+      // When ALL non-direct exits are also disabled and Direct (Host IP) is off -> fail closed (503)
+      seededCtx.store.updateEgressProfile(nic1.id, { enabled: false });
+      seededCtx.store.updateEgressProfile(nic2.id, { enabled: false });
+      const failClosed = await fetch(`${seededUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapi.apiKey}` },
+        body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'blocked' }] }),
+      });
+      assert.equal(failClosed.status, 503);
+    } finally {
+      await seededCtx.close();
+    }
+  });
 });

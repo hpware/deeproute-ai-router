@@ -160,10 +160,13 @@ export function buildRouteModels(
   );
   const accountById = new Map(accounts.map((a) => [a.id, a]));
   const liveEgress = egress ? new Set(egress.filter((e) => e.enabled).map((e) => e.id)) : null;
+  const directDisabled = Boolean(egress?.some((e) => e.id === 'egress_direct' && !e.enabled));
+  const hasNonDirectExit = Boolean(egress?.some((e) => e.id !== 'egress_direct' && e.enabled));
   const rotationPoolEmpty =
     Boolean(liveEgress) &&
-    route.egressRotationIds.length > 0 &&
-    !route.egressRotationIds.some((id) => liveEgress!.has(id));
+    (route.egressRotationIds.length > 0
+      ? !route.egressRotationIds.some((id) => liveEgress!.has(id))
+      : directDisabled && !hasNonDirectExit);
 
   const toCandidate = (
     account: Account | undefined,
