@@ -1514,6 +1514,14 @@ export class RouterDatabase {
       .prepare('SELECT local_port FROM ssh_tunnels')
       .all() as Array<{ local_port: number }>;
     const used = new Set(rows.map((r) => Number(r.local_port)));
+    // Also avoid ports still referenced by existing SOCKS5 egress profiles
+    const egressRows = this.db
+      .prepare("SELECT proxy_url FROM egress_profiles WHERE proxy_url LIKE '%127.0.0.1:%'")
+      .all() as Array<{ proxy_url: string }>;
+    for (const row of egressRows) {
+      const m = /127\.0\.0\.1:(\d+)/.exec(String(row.proxy_url ?? ''));
+      if (m) used.add(Number(m[1]));
+    }
     for (let port = 10810; port <= 11999; port++) {
       if (!used.has(port)) return port;
     }

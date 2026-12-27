@@ -72,7 +72,8 @@ function buildModelsList(store: RouterDatabase, vapi?: VirtualApi | null) {
     const providerMap = new Map(allProviders.map((p) => [p.id, p]));
     const scopedProviderIds = new Set<string>();
 
-    const attachedGroups = (vapi.groupIds ?? [])
+    const configuredGroupIds = vapi.groupIds ?? [];
+    const attachedGroups = configuredGroupIds
       .map((id) => store.getSubscriptionGroup(id))
       .filter((g): g is NonNullable<typeof g> => Boolean(g && g.enabled));
 
@@ -95,7 +96,7 @@ function buildModelsList(store: RouterDatabase, vapi?: VirtualApi | null) {
 
     if (scopedProviderIds.size > 0) {
       providers = allProviders.filter((p) => scopedProviderIds.has(p.id));
-    } else if (attachedGroups.length === 0 && vapi.targets.length === 0) {
+    } else if (configuredGroupIds.length === 0 && vapi.targets.length === 0) {
       const cloud = allProviders.filter((p) => !p.isLocal);
       providers = cloud.length > 0 ? cloud : allProviders;
     } else {
@@ -148,18 +149,13 @@ export function registerOpenAIRoutes(
   // Standard OpenAI, Anthropic (/v1/messages), and Codex Responses (/v1/responses) paths
   // Virtual API selection is controlled by the caller's API key (Authorization: Bearer or x-api-key).
   app.get('/v1/models', async (req, reply) => {
-    const token = extractBearerToken(req);
-    if (token) {
-      const resolved = resolveVirtualApi(store, req);
-      if (!resolved.vapi) {
-        return reply.status(resolved.errorStatus ?? 401).send({
-          error: { message: resolved.errorMessage, type: 'authentication_error' },
-        });
-      }
-      return buildModelsList(store, resolved.vapi);
+    const resolved = resolveVirtualApi(store, req);
+    if (!resolved.vapi) {
+      return reply.status(resolved.errorStatus ?? 401).send({
+        error: { message: resolved.errorMessage, type: 'authentication_error' },
+      });
     }
-    const openRoute = store.listVirtualApis().find((v) => v.enabled && !v.requireAuth);
-    return buildModelsList(store, openRoute ?? null);
+    return buildModelsList(store, resolved.vapi);
   });
   app.post('/v1/chat/completions', async (req, reply) => handle(req, reply, '/chat/completions'));
   app.post('/v1/completions', async (req, reply) => handle(req, reply, '/completions'));

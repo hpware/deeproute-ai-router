@@ -56,7 +56,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/use-action';
-import { api, type SubImportFamily, type SubscriptionGroupInput } from '@/lib/api';
+import { ApiError, api, type SubImportFamily, type SubscriptionGroupInput } from '@/lib/api';
 import { formatCompact, formatDuration, plural, slugify } from '@/lib/format';
 import { GROUP_STRATEGIES } from '@/lib/routing';
 import { cn } from '@/lib/utils';
@@ -711,11 +711,11 @@ function SubscriptionGroupDialog({
                 onChange={(sessionAffinity) => set({ sessionAffinity })}
               />
               <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="Session TTL (seconds)" hint="Default 1800s (30 minutes).">
+                <Field label="Session TTL (seconds)" hint="Minimum 60s; default 1800s (30 minutes).">
                   {(id) => (
                     <NumberInput
                       id={id}
-                      min={30}
+                      min={60}
                       max={86400}
                       value={form.sessionAffinityTtlSec}
                       onChange={(sessionAffinityTtlSec) => set({ sessionAffinityTtlSec })}
@@ -760,7 +760,6 @@ function SubscriptionGroupDialog({
 
 function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
   const { subscriptionGroups, providers, accounts, egress } = useRouterData();
-  const [busy, run] = useAction();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [files, setFiles] = useState<Array<{ filename: string; content: string }>>([]);
@@ -769,6 +768,8 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
   const [groupId, setGroupId] = useState<string>('auto');
   const [providerId, setProviderId] = useState<string>('auto');
   const [egressProfileId, setEgressProfileId] = useState<string>('none');
+  const [importErrors, setImportErrors] = useState<string[]>([]);
+  const [submitting, setSubmitting] = useState(false);
 
   const handleFiles = async (e: ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(e.target.files ?? []);
@@ -780,6 +781,7 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
       }))
     );
     setFiles((prev) => [...prev, ...loaded]);
+    setImportErrors([]);
     e.target.value = '';
   };
 
@@ -794,7 +796,9 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
       return;
     }
 
-    const ok = await run(async () => {
+    setImportErrors([]);
+    setSubmitting(true);
+    try {
       const result = await api.importCliProxyAuth({
         items,
         familyOverride,
@@ -808,16 +812,29 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
         accounts.refresh(),
       ]);
       if (result.errors.length > 0) {
+        const formatted = result.errors.map((err) => `${err.filename}: ${err.error}`);
+        setImportErrors(formatted);
         toast.warning(
-          `Imported ${result.importedCount}, skipped ${result.errors.length}: ${result.errors[0]!.filename} (${result.errors[0]!.error})`
+          `Imported ${result.importedCount}, skipped ${result.errors.length}. See details below.`
         );
-      } else {
-        toast.success(
-          `Imported ${plural(result.importedCount, 'subscription')} into DeepRoute`
-        );
+        return;
       }
-    });
-    if (ok) onClose();
+      toast.success(
+        `Imported ${plural(result.importedCount, 'subscription')} into DeepRoute`
+      );
+      onClose();
+    } catch (err) {
+      if (err instanceof ApiError && err.details.length > 0) {
+        setImportErrors(err.details);
+        toast.error(err.message);
+      } else {
+        const message = err instanceof Error ? err.message : String(err);
+        setImportErrors([message]);
+        toast.error(message);
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -966,13 +983,30 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
                 )}
               </Field>
             </div>
+            {importErrors.length > 0 && (
+              <div
+                role="alert"
+                className="grid gap-1.5 rounded-lg border border-critical/40 bg-critical/10 px-3.5 py-2.5 text-xs text-critical"
+              >
+                <p className="font-medium">
+                  {importErrors.length === 1
+                    ? 'Import failed for 1 file:'
+                    : `Import failed for ${importErrors.length} files:`}
+                </p>
+                <ul className="grid gap-1 font-mono text-[11px] break-all">
+                  {importErrors.map((msg, i) => (
+                    <li key={i}>{msg}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </DialogBody>
           <DialogFooter>
             <Button variant="outline" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" disabled={busy}>
-              <UploadIcon /> Import subscriptions
+            <Button type="submit" disabled={submitting}>
+              <UploadIcon /> {submitting ? 'Importing…' : 'Import subscriptions'}
             </Button>
           </DialogFooter>
         </form>

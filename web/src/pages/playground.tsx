@@ -13,7 +13,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { ApiError, sendChat, type ChatUsage, type ServedBy } from '@/lib/api';
 import { formatInt, formatMs, plural } from '@/lib/format';
 import { buildRouteModels, defaultRouteModel, serverLabel, type RouteModels } from '@/lib/models';
-import { attachedGroups, laneColor, resolveLanes, usesAccountPool } from '@/lib/routing';
+import { attachedGroups, isAccountRoutable, laneColor, resolveLanes, usesAccountPool } from '@/lib/routing';
 
 const BURST = 4;
 const MAX_RUNS = 24;
@@ -112,7 +112,7 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
     try {
       await sendChat({
         slug: target.slug,
-        apiKey: target.requireAuth ? target.apiKey : null,
+        apiKey: target.apiKey,
         model: requested,
         prompt,
         maxTokens,
@@ -181,15 +181,22 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   const shown = runs.filter((r) => r.slug === route.slug);
   const groups = subscriptionGroups.data ?? [];
   const members = attachedGroups(route, groups).flatMap((g) => (g.enabled ? g.accountIds : []));
-  const enabledProviders = new Set(providers.data?.filter((p) => p.enabled).map((p) => p.id));
+  const providerById = new Map((providers.data ?? []).map((p) => [p.id, p]));
+  const liveEgress = egress.data
+    ? new Set(egress.data.filter((e) => e.enabled).map((e) => e.id))
+    : null;
   const labels = [
     ...new Set([
       ...members.flatMap((id) => {
         const account = accounts.data?.find((a) => a.id === id);
-        return account?.enabled && enabledProviders.has(account.providerId) ? [account.label] : [];
+        return account && isAccountRoutable(account, providerById.get(account.providerId), liveEgress)
+          ? [account.label]
+          : [];
       }),
       ...(usesAccountPool(route, groups)
-        ? resolveLanes(route.targets, accounts.data ?? [], providers.data ?? []).map((l) => l.account.label)
+        ? resolveLanes(route.targets, accounts.data ?? [], providers.data ?? [], egress.data).map(
+            (l) => l.account.label
+          )
         : []),
       ...shown.flatMap((r) => (r.servedBy ? [r.servedBy.account] : [])),
     ]),

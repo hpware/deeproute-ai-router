@@ -250,12 +250,7 @@ export async function probeModelsAtUrl(options: {
         targetUrl.hostname.toLowerCase() === 'openrouter.ai' ||
         targetUrl.hostname.toLowerCase().endsWith('.openrouter.ai');
       if (isOpenRouter && options.freeOnly) {
-        const freeTagged = models.filter(
-          (id) => id.endsWith(':free') || id === 'openrouter/free'
-        );
-        if (freeTagged.length > 0) {
-          models = freeTagged;
-        }
+        models = models.filter((id) => id.endsWith(':free') || id === 'openrouter/free');
       }
 
       return {
@@ -316,10 +311,26 @@ export async function discoverLocalModels(
     headers.Authorization = `Bearer ${authAccount.apiKey}`;
   }
 
-  const egressProfile =
-    !provider.isLocal && authAccount?.egressProfileId
-      ? store.getEgressProfile(authAccount.egressProfileId)
-      : null;
+  let egressProfile: ReturnType<RouterDatabase['getEgressProfile']> = null;
+  if (!provider.isLocal && authAccount?.egressProfileId && authAccount.egressProfileId !== 'egress_direct') {
+    const pinned = store.getEgressProfile(authAccount.egressProfileId);
+    if (!pinned || !pinned.enabled) {
+      const msg = 'Pinned egress profile is disabled or missing — discovery blocked (fail-closed).';
+      store.updateProvider(provider.id, {
+        lastHealthCheckAt: new Date().toISOString(),
+        lastHealthStatus: 'offline',
+        lastLatencyMs: 0,
+      });
+      return {
+        providerId: provider.id,
+        reachable: false,
+        latencyMs: 0,
+        models: [],
+        error: msg,
+      };
+    }
+    egressProfile = pinned;
+  }
 
   const probed = await probeModelsAtUrl({
     baseUrl: provider.baseUrl,

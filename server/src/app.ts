@@ -119,9 +119,11 @@ export async function createRouterApp(options?: {
     );
 
     // 2. Private Admin Dashboard Listener (Admin API + UI + same-origin Playground proxy)
+    // Restrict CORS to same-origin (origin: false) so external websites in a browser cannot
+    // read /api/* secrets or mutate router config cross-origin.
     const adminApp = createFastifyInstance(logger);
     await adminApp.register(cors, {
-      origin: true,
+      origin: false,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       exposedHeaders: EXPOSED_PROXY_HEADERS,
     });

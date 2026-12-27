@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { Account, OffPeakSchedule, Provider, ProviderPresetDefinition } from '@deeproute/shared';
 import { ClockIcon, LockIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCcwIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon, Trash2Icon } from 'lucide-react';
+import { toast } from 'sonner';
 import { AccountDialog } from '@/components/account-dialog';
 import { accountHealth } from '@/components/account-status';
 import { AccountTable } from '@/components/account-table';
@@ -83,9 +84,23 @@ export default function ProvidersPage() {
           disabled={busy}
           onClick={() =>
             run(async () => {
-              await api.refreshAllModels();
+              const { results } = await api.refreshAllModels();
               await providers.refresh();
-            }, 'Fetched models from all enabled providers')
+              const failed = results.filter((r) => !r.reachable);
+              if (results.length === 0) {
+                toast.info('No enabled providers to refresh');
+              } else if (failed.length === results.length) {
+                toast.error(
+                  `Couldn’t reach any of the ${plural(results.length, 'provider')}`
+                );
+              } else if (failed.length > 0) {
+                toast.warning(
+                  `Fetched ${results.length - failed.length} of ${results.length} providers (${failed.length} failed)`
+                );
+              } else {
+                toast.success(`Fetched models from ${plural(results.length, 'provider')}`);
+              }
+            })
           }
         >
           <RefreshCwIcon /> Fetch all models
@@ -277,7 +292,7 @@ function ProviderCard({
             )}
           </p>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1">
           <Button
             variant="outline"
             size="sm"
@@ -327,7 +342,11 @@ function ProviderCard({
         <div className="border-t bg-muted/30 px-5 py-3">
           <div className="flex flex-wrap gap-1.5">
             {provider.discoveredModels.slice(0, 60).map((m) => (
-              <Badge key={m} variant="outline" className="font-mono text-[11px]">
+              <Badge
+                key={m}
+                variant="outline"
+                className="max-w-full shrink font-mono text-[11px] whitespace-normal wrap-anywhere"
+              >
                 {m}
               </Badge>
             ))}

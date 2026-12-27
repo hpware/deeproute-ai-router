@@ -234,18 +234,68 @@ export class ApiError extends Error {
   }
 }
 
+const ADMIN_TOKEN_KEY = 'deeproute-admin-token';
+
+type AuthListener = () => void;
+const authListeners = new Set<AuthListener>();
+
+export function getAdminToken(): string {
+  try {
+    return window.sessionStorage.getItem(ADMIN_TOKEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAdminToken(token: string): void {
+  try {
+    const trimmed = token.trim();
+    if (trimmed) window.sessionStorage.setItem(ADMIN_TOKEN_KEY, trimmed);
+    else window.sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+}
+
+export function clearAdminToken(): void {
+  setAdminToken('');
+}
+
+export function onAdminAuthRequired(listener: AuthListener): () => void {
+  authListeners.add(listener);
+  return () => authListeners.delete(listener);
+}
+
+function notifyAdminAuthRequired(): void {
+  for (const listener of authListeners) listener();
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
- * Error bodies come in four shapes: `{error: string}`, zod's
- * `{error: {formErrors, fieldErrors}}`, OpenAI's `{error: {message, details}}`
+ * Error bodies come in five shapes: `{error: string}`, `{errors: Array<{filename, error}>}`,
+ * zod's `{error: {formErrors, fieldErrors}}`, OpenAI's `{error: {message, details}}`
  * and Fastify's own `{statusCode, error, message}`.
  */
 function toApiError(status: number, body: unknown): ApiError {
   const fallback = `The router returned HTTP ${status}.`;
   if (!isRecord(body)) return new ApiError(fallback, status);
+  if (Array.isArray(body.errors) && body.errors.length > 0) {
+    const details = body.errors.map((item) => {
+      if (isRecord(item) && typeof item.error === 'string') {
+        const name = typeof item.filename === 'string' ? item.filename : 'file';
+        return `${name}: ${item.error}`;
+      }
+      return String(item);
+    });
+    const summary =
+      details.length === 1
+        ? details[0]!
+        : `${details.length} items failed to import (${details[0]})`;
+    return new ApiError(summary, status, details);
+  }
   if (typeof body.message === 'string') return new ApiError(body.message, status);
   if (typeof body.error === 'string') return new ApiError(body.error, status);
   if (!isRecord(body.error)) return new ApiError(fallback, status);
@@ -273,13 +323,20 @@ async function readError(res: Response): Promise<ApiError> {
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  const adminToken = getAdminToken();
+  if (adminToken) headers['x-admin-token'] = adminToken;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+
   const res = await fetch(path, {
     method,
     // Fastify rejects a JSON content type with an empty body, so only send it with one.
-    ...(body === undefined
-      ? {}
-      : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+  if (res.status === 401 && path.startsWith('/api/')) {
+    notifyAdminAuthRequired();
+  }
   if (!res.ok) throw await readError(res);
   return (await res.json()) as T;
 }

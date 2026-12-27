@@ -196,7 +196,7 @@ function SshTunnelRow({
           title={`Delete ${tunnel.name}?`}
           description={
             linked
-              ? `Stops the SSH tunnel and deletes its credentials. The egress “${linked.name}” stays in case routes reference it.`
+              ? `Stops the SSH tunnel, deletes its credentials, and disables the linked egress “${linked.name}” so no pinned traffic leaks.`
               : 'Stops the SSH tunnel and deletes its credentials.'
           }
           action="Delete SSH tunnel"
@@ -283,7 +283,7 @@ function SshTunnelDialog({
     if (!file) return;
     const text = await file.text();
     setGenerated(null);
-    set({ privateKey: text });
+    set({ privateKey: text, publicKey: null });
     e.target.value = '';
   };
 
@@ -432,7 +432,7 @@ function SshTunnelDialog({
                       value={form.privateKey ?? ''}
                       onChange={(e) => {
                         setGenerated(null);
-                        set({ privateKey: e.target.value });
+                        set({ privateKey: e.target.value, publicKey: null });
                       }}
                     />
                     <div className="flex flex-wrap items-center gap-2">
@@ -474,7 +474,7 @@ function SshTunnelDialog({
                           {generated?.publicKey ?? form.publicKey}
                         </code>
                         {generated?.fingerprint && (
-                          <p className="font-mono text-[11px] text-muted-foreground">
+                          <p className="font-mono text-[11px] break-all text-muted-foreground">
                             Fingerprint: {generated.fingerprint}
                           </p>
                         )}

@@ -11,8 +11,9 @@ import {
 } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { resolvePublicOrigin } from '@/lib/api';
+import { buildRouteModels, defaultRouteModel } from '@/lib/models';
 
-function buildSnippets(vapi: VirtualApi, key: string, origin: string) {
+function buildSnippets(vapi: VirtualApi, key: string, origin: string, sampleModel: string) {
   const baseUrl = `${origin}/v1`;
   const claudeBaseUrl = origin;
   const auth = ` \\\n  -H "Authorization: Bearer ${key}"`;
@@ -20,7 +21,7 @@ function buildSnippets(vapi: VirtualApi, key: string, origin: string) {
     curl: `curl ${baseUrl}/chat/completions \\
   -H "Content-Type: application/json"${auth} \\
   -d '{
-    "model": "gpt-5.3-codex",
+    "model": "${sampleModel}",
     "messages": [{ "role": "user", "content": "Hello" }]
   }'`,
     claudeCode: `# Point Claude Code at DeepRoute — API key selects "${vapi.name}"
@@ -35,7 +36,7 @@ export OPENAI_API_KEY="${key}"
 curl ${baseUrl}/responses \\
   -H "Content-Type: application/json"${auth} \\
   -d '{
-    "model": "gpt-5.3-codex",
+    "model": "${sampleModel}",
     "input": "Hello from DeepRoute"
   }'`,
     typescript: `import OpenAI from 'openai';
@@ -46,7 +47,7 @@ const client = new OpenAI({
 });
 
 const stream = await client.chat.completions.create({
-  model: 'gpt-5.3-codex',
+  model: '${sampleModel}',
   messages: [{ role: 'user', content: 'Hello' }],
   stream: true,
 });
@@ -62,7 +63,7 @@ client = OpenAI(
 )
 
 reply = client.chat.completions.create(
-    model="gpt-5.3-codex",
+    model="${sampleModel}",
     messages=[{"role": "user", "content": "Hello"}],
 )
 print(reply.choices[0].message.content)`,
@@ -78,10 +79,24 @@ const LABELS = {
 };
 
 export function SnippetsDialog({ vapi, onClose }: { vapi: VirtualApi; onClose: () => void }) {
-  const { health } = useRouterData();
+  const { health, accounts, providers, subscriptionGroups, egress } = useRouterData();
   const origin = resolvePublicOrigin(health.data);
-  const real = buildSnippets(vapi, vapi.apiKey, origin);
-  const shown = buildSnippets(vapi, `${vapi.apiKey.slice(0, 6)}••••${vapi.apiKey.slice(-4)}`, origin);
+  const routeModels =
+    accounts.data && providers.data && subscriptionGroups.data
+      ? buildRouteModels(vapi, accounts.data, providers.data, subscriptionGroups.data, {
+          egress: egress.data,
+        })
+      : null;
+  const sampleModel =
+    (routeModels && (defaultRouteModel(routeModels) || routeModels.onRoute[0]?.id)) ||
+    'gpt-5.3-codex';
+  const real = buildSnippets(vapi, vapi.apiKey, origin, sampleModel);
+  const shown = buildSnippets(
+    vapi,
+    `${vapi.apiKey.slice(0, 6)}••••${vapi.apiKey.slice(-4)}`,
+    origin,
+    sampleModel
+  );
   const kinds = Object.keys(LABELS) as Array<keyof typeof LABELS>;
 
   return (

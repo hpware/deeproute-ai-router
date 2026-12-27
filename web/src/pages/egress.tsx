@@ -278,8 +278,8 @@ function EgressCard({
         )}
         {!profile.enabled && !builtIn && pinned > 0 && (
           <p className="text-[13px] text-warning">
-            {plural(pinned, 'account')} pinned here now {pinned === 1 ? 'uses' : 'use'} the route’s rotation pool,
-            or this machine’s own IP if there is none.
+            {plural(pinned, 'account')} pinned here {pinned === 1 ? 'gets' : 'get'} no traffic until you turn
+            this on or re-pin {pinned === 1 ? 'it' : 'them'}.
           </p>
         )}
         {profile.notes && <p className="text-[13px] text-pretty text-muted-foreground">{profile.notes}</p>}
@@ -302,7 +302,7 @@ function EgressCard({
             title={`Delete ${profile.name}?`}
             description={
               pinned > 0
-                ? `${plural(pinned, 'account')} pinned here will use the route’s rotation pool, or this machine’s own IP if there is none.`
+                ? `Unpin or re-pin ${plural(pinned, 'account')} before deleting this egress — deletion is blocked while accounts depend on it.`
                 : 'No accounts are pinned here.'
             }
             action="Delete egress"

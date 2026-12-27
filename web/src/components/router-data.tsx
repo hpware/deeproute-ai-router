@@ -1,4 +1,4 @@
-import { createContext, use, useMemo, type ReactNode } from 'react';
+import { createContext, use, useCallback, useMemo, type ReactNode } from 'react';
 import type {
   Account,
   AnalyticsOverview,
@@ -23,6 +23,7 @@ interface RouterData {
   virtualApis: Resource<VirtualApi[]>;
   subscriptionGroups: Resource<SubscriptionGroup[]>;
   safety: Resource<GlobalSafetyConfig>;
+  refreshAll: () => Promise<void>;
 }
 
 const RouterDataContext = createContext<RouterData | null>(null);
@@ -43,6 +44,30 @@ export function RouterDataProvider({ children }: { children: ReactNode }) {
   const subscriptionGroups = useResource(api.subscriptionGroups, CONFIG_MS);
   const safety = useResource(api.safety, CONFIG_MS);
 
+  const refreshAll = useCallback(async () => {
+    await Promise.all([
+      health.refresh(),
+      overview.refresh(),
+      presets.refresh(),
+      providers.refresh(),
+      accounts.refresh(),
+      egress.refresh(),
+      virtualApis.refresh(),
+      subscriptionGroups.refresh(),
+      safety.refresh(),
+    ]);
+  }, [
+    health.refresh,
+    overview.refresh,
+    presets.refresh,
+    providers.refresh,
+    accounts.refresh,
+    egress.refresh,
+    virtualApis.refresh,
+    subscriptionGroups.refresh,
+    safety.refresh,
+  ]);
+
   const value = useMemo(
     () => ({
       health,
@@ -54,8 +79,20 @@ export function RouterDataProvider({ children }: { children: ReactNode }) {
       virtualApis,
       subscriptionGroups,
       safety,
+      refreshAll,
     }),
-    [health, overview, presets, providers, accounts, egress, virtualApis, subscriptionGroups, safety]
+    [
+      health,
+      overview,
+      presets,
+      providers,
+      accounts,
+      egress,
+      virtualApis,
+      subscriptionGroups,
+      safety,
+      refreshAll,
+    ]
   );
   return <RouterDataContext value={value}>{children}</RouterDataContext>;
 }

@@ -1,13 +1,12 @@
 import type {
   Account,
   EgressProfile,
-  OffPeakSchedule,
   PrivacyMode,
   Provider,
   SubscriptionGroup,
   VirtualApi,
 } from '@deeproute/shared';
-import { attachedGroups, resolveLanes, usesAccountPool } from '@/lib/routing';
+import { attachedGroups, isLockedByOffPeak, resolveLanes, usesAccountPool } from '@/lib/routing';
 
 /** One group/provider pairing that a request for a model would reach. */
 export interface ModelServer {
@@ -54,24 +53,6 @@ function globToRegExp(pattern: string): RegExp {
   const p = pattern.trim().toLowerCase();
   if (!p) return /^/;
   return new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
-}
-
-function utcMinutes(hhmm: string): number | null {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
-  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return null;
-  return Number(m[1]) * 60 + Number(m[2]);
-}
-
-/** True when an off-peak-only provider is outside its window. */
-function lockedByOffPeak(schedule: OffPeakSchedule | undefined, now: Date): boolean {
-  if (!schedule?.enabled || schedule.mode !== 'off-peak-only') return false;
-  const start = utcMinutes(schedule.startUtc);
-  const end = utcMinutes(schedule.endUtc);
-  if (start === null || end === null) return true;
-  if (start === end) return false;
-  const min = now.getUTCHours() * 60 + now.getUTCMinutes();
-  const inside = start < end ? min >= start && min < end : min >= start || min < end;
-  return !inside;
 }
 
 function allowedByPrivacy(provider: Provider, mode: PrivacyMode): boolean {
@@ -169,6 +150,10 @@ export function buildRouteModels(
   );
   const accountById = new Map(accounts.map((a) => [a.id, a]));
   const liveEgress = egress ? new Set(egress.filter((e) => e.enabled).map((e) => e.id)) : null;
+  const rotationPoolEmpty =
+    Boolean(liveEgress) &&
+    route.egressRotationIds.length > 0 &&
+    !route.egressRotationIds.some((id) => liveEgress!.has(id));
 
   const toCandidate = (
     account: Account | undefined,
@@ -176,11 +161,15 @@ export function buildRouteModels(
   ): Candidate[] => {
     const catalog = account && catalogs.get(account.providerId);
     if (!account?.enabled || !catalog) return [];
-    if (lockedByOffPeak(catalog.provider.offPeak, now)) return [];
+    if (isLockedByOffPeak(catalog.provider.offPeak, now)) return [];
     // A pinned exit that is off or gone blocks the account instead of leaking the host IP.
     const pin = account.egressProfileId;
-    if (!catalog.provider.isLocal && pin && pin !== 'egress_direct' && liveEgress && !liveEgress.has(pin)) {
-      return [];
+    if (!catalog.provider.isLocal) {
+      if (pin && pin !== 'egress_direct') {
+        if (liveEgress && !liveEgress.has(pin)) return [];
+      } else if (rotationPoolEmpty) {
+        return [];
+      }
     }
     return [
       {
@@ -195,15 +184,23 @@ export function buildRouteModels(
 
   const liveGroups = attachedGroups(route, groups)
     .filter((g) => g.enabled)
-    .map((group) => ({
-      group,
-      patterns: group.modelPatterns.map(globToRegExp),
-      members: group.accountIds.flatMap((id) => toCandidate(accountById.get(id), { group })),
-    }));
+    .map((group) => {
+      const specificPatterns = group.modelPatterns
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0 && p !== '*');
+      const isCatchAll =
+        group.modelPatterns.length === 0 || group.modelPatterns.some((p) => p.trim() === '*');
+      return {
+        group,
+        specificPatterns: specificPatterns.map(globToRegExp),
+        isCatchAll,
+        members: group.accountIds.flatMap((id) => toCandidate(accountById.get(id), { group })),
+      };
+    });
 
   const targetByAccount = new Map(route.targets.map((t) => [t.accountId, t]));
   const pool = usesAccountPool(route, groups)
-    ? resolveLanes(route.targets, accounts, providers).flatMap((lane) =>
+    ? resolveLanes(route.targets, accounts, providers, egress, now).flatMap((lane) =>
         toCandidate(lane.account, {
           fallbackOnly: lane.fallbackOnly,
           override: targetByAccount.get(lane.account.id)?.modelOverride,
@@ -234,8 +231,8 @@ export function buildRouteModels(
     const allowed = (c: Candidate) => allowedByPrivacy(c.catalog.provider, mode);
 
     const lower = id.toLowerCase();
-    const specific = liveGroups.filter((g) => g.patterns.some((p) => p.test(lower)));
-    const matchedGroups = specific.length > 0 ? specific : liveGroups.filter((g) => g.patterns.length === 0);
+    const specific = liveGroups.filter((g) => g.specificPatterns.some((p) => p.test(lower)));
+    const matchedGroups = specific.length > 0 ? specific : liveGroups.filter((g) => g.isCatchAll);
 
     const lists = (c: Candidate) => listsModel(c.catalog, id) || listsModel(c.catalog, stripped);
     let active = primary.filter(allowed);

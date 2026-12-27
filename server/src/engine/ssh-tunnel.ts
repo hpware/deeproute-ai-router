@@ -68,6 +68,7 @@ export async function generateSshKeypair(comment?: string): Promise<GeneratedSsh
 }
 
 interface ActiveTunnel {
+  gen: number;
   child: ChildProcess | null;
   status: SshTunnelStatus;
   pid: number | null;
@@ -163,9 +164,23 @@ function waitTcpReady(port: number, timeoutMs: number, isAborted: () => boolean)
 
 export class SshTunnelManager {
   private readonly tunnels = new Map<string, ActiveTunnel>();
+  private readonly opLocks = new Map<string, Promise<unknown>>();
+  private genSeq = 0;
   private readonly keyDir: string;
   private readonly knownHostsPath: string;
   private stopping = false;
+
+  private runSerialized<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.opLocks.get(id) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    this.opLocks.set(id, next);
+    next.finally(() => {
+      if (this.opLocks.get(id) === next) {
+        this.opLocks.delete(id);
+      }
+    });
+    return next;
+  }
 
   constructor(private readonly store: RouterDatabase) {
     const baseDir =
@@ -256,7 +271,11 @@ export class SshTunnelManager {
     }
   }
 
-  public async connect(id: string): Promise<SshTunnelProfile> {
+  public connect(id: string): Promise<SshTunnelProfile> {
+    return this.runSerialized(id, () => this.connectInternal(id));
+  }
+
+  private async connectInternal(id: string): Promise<SshTunnelProfile> {
     const rec = this.store.getSshTunnelRecord(id);
     if (!rec) throw new Error('SSH tunnel not found');
 
@@ -267,9 +286,11 @@ export class SshTunnelManager {
     }
 
     // Stop any previous process for this tunnel cleanly first
-    await this.disconnect(id, false);
+    await this.disconnectInternal(id, false);
 
+    const gen = ++this.genSeq;
     const state: ActiveTunnel = {
+      gen,
       child: null,
       status: 'connecting',
       pid: null,
@@ -347,6 +368,25 @@ export class SshTunnelManager {
     state.child = child;
     state.pid = child.pid ?? null;
 
+    const isCurrent = () => this.tunnels.get(id)?.gen === gen;
+
+    const scheduleReconnect = () => {
+      if (!isCurrent() || this.stopping || state.manuallyStopped) return;
+      const latest = this.store.getSshTunnelRecord(id);
+      if (!latest?.autoConnect) return;
+      const delays = [2000, 5000, 15_000, 30_000];
+      const delayMs = delays[Math.min(state.reconnectCount, delays.length - 1)]!;
+      state.reconnectCount += 1;
+      if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = setTimeout(() => {
+        state.reconnectTimer = null;
+        if (isCurrent() && !state.manuallyStopped && !this.stopping && this.store.getSshTunnelRecord(id)) {
+          void this.connect(id).catch(() => {});
+        }
+      }, delayMs);
+      state.reconnectTimer.unref?.();
+    };
+
     child.stderr?.on('data', (chunk: Buffer) => {
       if (stderrBuf.length < 2048) {
         stderrBuf += chunk.toString('utf8');
@@ -355,6 +395,7 @@ export class SshTunnelManager {
 
     child.once('error', (err) => {
       exitedEarly = true;
+      if (!isCurrent()) return;
       const hint =
         (err as NodeJS.ErrnoException).code === 'ENOENT'
           ? `Binary "${command}" is not installed on this host (install openssh-client${command === 'sshpass' ? ' and sshpass' : ''}).`
@@ -368,6 +409,7 @@ export class SshTunnelManager {
 
     child.once('exit', (code, signal) => {
       exitedEarly = true;
+      if (!isCurrent()) return;
       state.child = null;
       state.pid = null;
       if (state.manuallyStopped || this.stopping) {
@@ -383,41 +425,26 @@ export class SshTunnelManager {
       state.status = 'error';
       state.lastError = cleanedErr;
       this.store.updateSshTunnelStatus(id, 'error', cleanedErr);
-
-      // Schedule bounded exponential backoff reconnect if autoConnect is enabled and tunnel still exists
-      const latest = this.store.getSshTunnelRecord(id);
-      if (latest?.autoConnect && !this.stopping && !state.manuallyStopped) {
-        const delays = [2000, 5000, 15_000, 30_000];
-        const delayMs = delays[Math.min(state.reconnectCount, delays.length - 1)]!;
-        state.reconnectCount += 1;
-        state.reconnectTimer = setTimeout(() => {
-          state.reconnectTimer = null;
-          if (!state.manuallyStopped && !this.stopping && this.store.getSshTunnelRecord(id)) {
-            void this.connect(id).catch(() => {});
-          }
-        }, delayMs);
-        state.reconnectTimer.unref?.();
-      }
+      scheduleReconnect();
     });
 
     const ready = await waitTcpReady(
       rec.localPort,
       12_000,
-      () => exitedEarly || state.manuallyStopped || this.stopping
+      () => exitedEarly || !isCurrent() || state.manuallyStopped || this.stopping
     );
 
-    if (ready && !exitedEarly && state.child) {
+    if (ready && !exitedEarly && isCurrent() && state.child) {
       state.status = 'connected';
       state.connectedAt = new Date().toISOString();
       state.lastError = null;
       state.reconnectCount = 0;
       this.store.updateSshTunnelStatus(id, 'connected', null);
-    } else if (!exitedEarly && !state.manuallyStopped) {
-      // Timed out waiting for local SOCKS5 port -> kill hung ssh
+    } else if (!exitedEarly && isCurrent() && !state.manuallyStopped) {
+      // Timed out waiting for local SOCKS5 port -> kill hung ssh, keep auto-reconnect eligible
       const errMsg =
         stderrBuf.trim().slice(0, 350) ||
         `Timed out waiting for local SOCKS5 port 127.0.0.1:${rec.localPort}`;
-      state.manuallyStopped = true;
       try {
         child.kill('SIGTERM');
       } catch {
@@ -428,12 +455,17 @@ export class SshTunnelManager {
       state.pid = null;
       state.child = null;
       this.store.updateSshTunnelStatus(id, 'error', errMsg);
+      scheduleReconnect();
     }
 
     return this.toPublicProfile(this.store.getSshTunnelRecord(id)!);
   }
 
-  public async disconnect(id: string, removeKey = false): Promise<SshTunnelProfile | null> {
+  public disconnect(id: string, removeKey = false): Promise<SshTunnelProfile | null> {
+    return this.runSerialized(id, () => this.disconnectInternal(id, removeKey));
+  }
+
+  private async disconnectInternal(id: string, removeKey = false): Promise<SshTunnelProfile | null> {
     const active = this.tunnels.get(id);
     if (active) {
       active.manuallyStopped = true;
@@ -447,17 +479,6 @@ export class SshTunnelManager {
         active.pid = null;
         await new Promise<void>((resolve) => {
           let settled = false;
-          const done = () => {
-            if (settled) return;
-            settled = true;
-            resolve();
-          };
-          proc.once('exit', done);
-          try {
-            proc.kill('SIGTERM');
-          } catch {
-            done();
-          }
           const force = setTimeout(() => {
             try {
               proc.kill('SIGKILL');
@@ -467,6 +488,18 @@ export class SshTunnelManager {
             done();
           }, 1500);
           force.unref?.();
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(force);
+            resolve();
+          };
+          proc.once('exit', done);
+          try {
+            proc.kill('SIGTERM');
+          } catch {
+            done();
+          }
         });
       }
       active.status = 'disconnected';
@@ -488,7 +521,7 @@ export class SshTunnelManager {
   public async stopAll(): Promise<void> {
     this.stopping = true;
     const ids = Array.from(this.tunnels.keys());
-    await Promise.all(ids.map((id) => this.disconnect(id, false)));
+    await Promise.all(ids.map((id) => this.disconnect(id, true)));
     this.tunnels.clear();
   }
 }

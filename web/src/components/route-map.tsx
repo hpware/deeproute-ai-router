@@ -3,7 +3,14 @@ import { useRouterData } from '@/components/router-data';
 import { SwitchMap } from '@/components/switch-map';
 import { Badge } from '@/components/ui/badge';
 import { plural } from '@/lib/format';
-import { attachedGroups, GROUP_STRATEGIES, predictSequence, resolveLanes, usesAccountPool } from '@/lib/routing';
+import {
+  attachedGroups,
+  GROUP_STRATEGIES,
+  isAccountRoutable,
+  predictSequence,
+  resolveLanes,
+  usesAccountPool,
+} from '@/lib/routing';
 import { cn } from '@/lib/utils';
 
 /** Where a route's next requests will go: its subscription groups first, then its own account pool. */
@@ -14,18 +21,23 @@ export function RouteMap({
   route: Pick<VirtualApi, 'strategy' | 'alternateEvery' | 'targets' | 'groupIds' | 'fallbackToLocal'>;
   counter: number;
 }) {
-  const { accounts, providers, subscriptionGroups } = useRouterData();
+  const { accounts, providers, subscriptionGroups, egress } = useRouterData();
   if (!accounts.data || !providers.data) return null;
   // Without the groups, the pool below would be a guess.
   if (route.groupIds?.length && !subscriptionGroups.data) return null;
 
   const allGroups = subscriptionGroups.data ?? [];
   const groups = attachedGroups(route, allGroups);
-  const enabledProviders = new Set(providers.data.filter((p) => p.enabled).map((p) => p.id));
-  const usable = accounts.data.filter((a) => a.enabled && enabledProviders.has(a.providerId));
+  const providerById = new Map(providers.data.map((p) => [p.id, p]));
+  const liveEgress = egress.data
+    ? new Set(egress.data.filter((e) => e.enabled).map((e) => e.id))
+    : null;
+  const usable = accounts.data.filter((a) =>
+    isAccountRoutable(a, providerById.get(a.providerId), liveEgress)
+  );
 
   const hasPool = usesAccountPool(route, allGroups);
-  const lanes = hasPool ? resolveLanes(route.targets, accounts.data, providers.data) : [];
+  const lanes = hasPool ? resolveLanes(route.targets, accounts.data, providers.data, egress.data) : [];
   const sequence = predictSequence(route, lanes, counter, 14);
   const localSpill =
     route.fallbackToLocal && usable.some((a) => a.isLocal && !lanes.some((l) => l.account.id === a.id));
@@ -35,12 +47,20 @@ export function RouteMap({
       {groups.length > 0 && <GroupList groups={groups} usable={usable} />}
 
       {!hasPool ? (
-        <p className="text-xs text-pretty text-muted-foreground">
-          Requests go to the group that matches their model.{' '}
-          {localSpill
-            ? 'If none matches or all its accounts fail, local models take over.'
-            : 'A model that no group matches gets an error.'}
-        </p>
+        groups.some((g) => g.enabled) ? (
+          <p className="text-xs text-pretty text-muted-foreground">
+            Requests go to the group that matches their model.{' '}
+            {localSpill
+              ? 'If none matches or all its accounts fail, local models take over.'
+              : 'A model that no group matches gets an error.'}
+          </p>
+        ) : (
+          <p className="text-[13px] text-warning">
+            {localSpill
+              ? 'All attached subscription groups are off, so only local fallback models can take traffic.'
+              : 'All attached subscription groups are off. Requests get a 503 until you turn one on or add accounts.'}
+          </p>
+        )
       ) : lanes.length === 0 ? (
         <p className="text-[13px] text-warning">
           {groups.some((g) => g.enabled)

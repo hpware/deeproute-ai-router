@@ -237,9 +237,15 @@ export class RoutingEngine {
     return true;
   }
 
-  public bindSession(groupId: string, sessionKey: string, accountId: string, ttlSec = 1800): void {
-    if (!groupId || !sessionKey || !accountId) return;
-    const key = `${groupId}:${sessionKey}`;
+  public bindSession(
+    vapiId: string,
+    groupId: string,
+    sessionKey: string,
+    accountId: string,
+    ttlSec = 1800
+  ): void {
+    if (!vapiId || !groupId || !sessionKey || !accountId) return;
+    const key = `${vapiId}:${groupId}:${sessionKey}`;
     const now = Date.now();
     this.sessionBindings.set(key, { accountId, expiresAt: now + Math.max(60, ttlSec) * 1000 });
     if (this.sessionBindings.size > 10_000) {
@@ -255,8 +261,13 @@ export class RoutingEngine {
     }
   }
 
-  private getStickyAccountId(groupId: string, sessionKey: string, nowMs: number): string | null {
-    const key = `${groupId}:${sessionKey}`;
+  private getStickyAccountId(
+    vapiId: string,
+    groupId: string,
+    sessionKey: string,
+    nowMs: number
+  ): string | null {
+    const key = `${vapiId}:${groupId}:${sessionKey}`;
     const binding = this.sessionBindings.get(key);
     if (!binding) return null;
     if (binding.expiresAt <= nowMs) {
@@ -331,6 +342,15 @@ export class RoutingEngine {
           }
           egressProfile = pinned;
         } else if (vapi.egressRotationIds.length > 0) {
+          // Fail-closed: if a Virtual API configures an egress rotation pool,
+          // require at least one enabled exit in that pool instead of silently leaking out host IP.
+          const hasEnabledPoolExit = vapi.egressRotationIds.some((id) => {
+            const ep = egressMap.get(id);
+            return Boolean(ep && ep.enabled);
+          });
+          if (!hasEnabledPoolExit) {
+            return null;
+          }
           useEgressPool = true;
           if (account.egressProfileId) {
             const fallbackPinned = egressMap.get(account.egressProfileId);
@@ -364,15 +384,29 @@ export class RoutingEngine {
 
     // 1. Resolve attached Subscription Groups (Claude Subs, GPT Subs, etc.) matching requestedModel
     const groupCandidates: RouteCandidate[] = [];
-    const attachedGroups = (vapi.groupIds ?? [])
+    const configuredGroupIds = vapi.groupIds ?? [];
+    const attachedGroups = configuredGroupIds
       .map((id) => groups.get(id))
       .filter((g): g is SubscriptionGroup => Boolean(g && g.enabled));
 
+    let counterAdvanced = false;
+    const advanceRouteCounterOnce = (): number => {
+      counterAdvanced = true;
+      return this.nextCounter(vapi);
+    };
+
+    const isCatchAllGroup = (g: SubscriptionGroup): boolean =>
+      g.modelPatterns.length === 0 ||
+      g.modelPatterns.every((p) => {
+        const t = p.trim();
+        return !t || t === '*';
+      });
+
     if (attachedGroups.length > 0) {
       const specificMatches = attachedGroups.filter(
-        (g) => g.modelPatterns.length > 0 && matchesGroupModelPatterns(requestedModel, g.modelPatterns)
+        (g) => !isCatchAllGroup(g) && matchesGroupModelPatterns(requestedModel, g.modelPatterns)
       );
-      const catchAllMatches = attachedGroups.filter((g) => g.modelPatterns.length === 0);
+      const catchAllMatches = attachedGroups.filter((g) => isCatchAllGroup(g));
       const matchedGroups = specificMatches.length > 0 ? specificMatches : catchAllMatches;
 
       for (const grp of matchedGroups) {
@@ -411,7 +445,7 @@ export class RoutingEngine {
         }
 
         if (grp.sessionAffinity && sessionKey) {
-          const stickyId = this.getStickyAccountId(grp.id, sessionKey, nowMs);
+          const stickyId = this.getStickyAccountId(vapi.id, grp.id, sessionKey, nowMs);
           if (stickyId) {
             const stickyIdx = orderedMembers.findIndex((c) => c.account.id === stickyId);
             if (stickyIdx > 0) {
@@ -424,14 +458,14 @@ export class RoutingEngine {
         groupCandidates.push(...orderedMembers);
       }
       if (groupCandidates.length > 0) {
-        this.nextCounter(vapi);
+        advanceRouteCounterOnce();
       }
     }
 
-    // If user configured explicit targets on the Virtual API, use them;
-    // otherwise (when no subscription groups are attached) automatically include all enabled accounts.
+    // Only auto-expand to all enabled accounts when the Virtual API has NO explicit targets
+    // AND NO configured groupIds (even if those groups are currently disabled/deleted!).
     let configuredTargets: VirtualApiTarget[] = [...vapi.targets].sort((a, b) => a.order - b.order);
-    if (configuredTargets.length === 0 && attachedGroups.length === 0) {
+    if (configuredTargets.length === 0 && configuredGroupIds.length === 0) {
       const enabledAccounts = Array.from(accounts.values()).filter((a) => {
         const p = providers.get(a.providerId);
         return a.enabled && p && p.enabled;
@@ -484,11 +518,12 @@ export class RoutingEngine {
     }
 
     if (activePrimaryItems.length > 0) {
+      const nextIfNeeded = () => (counterAdvanced ? (this.routeCounters.get(vapi.id) ?? vapi.requestCounter) - 1 : advanceRouteCounterOnce());
       switch (vapi.strategy) {
         case 'alternating': {
-          const count = this.nextCounter(vapi);
+          const count = nextIfNeeded();
           const step = Math.max(1, vapi.alternateEvery);
-          const startIdx = Math.floor(count / step) % activePrimaryItems.length;
+          const startIdx = Math.floor(Math.max(0, count) / step) % activePrimaryItems.length;
           orderedPrimary = [
             ...activePrimaryItems.slice(startIdx),
             ...activePrimaryItems.slice(0, startIdx),
@@ -496,8 +531,8 @@ export class RoutingEngine {
           break;
         }
         case 'round-robin': {
-          const count = this.nextCounter(vapi);
-          const startIdx = count % activePrimaryItems.length;
+          const count = nextIfNeeded();
+          const startIdx = Math.max(0, count) % activePrimaryItems.length;
           orderedPrimary = [
             ...activePrimaryItems.slice(startIdx),
             ...activePrimaryItems.slice(0, startIdx),
@@ -528,7 +563,7 @@ export class RoutingEngine {
 
           const winner = activePrimaryItems[bestIdx]!;
           state.set(winner.candidate.account.id, (state.get(winner.candidate.account.id) ?? 0) - totalWeight);
-          this.nextCounter(vapi);
+          if (!counterAdvanced) advanceRouteCounterOnce();
 
           orderedPrimary = [
             winner.candidate,
@@ -537,19 +572,19 @@ export class RoutingEngine {
           break;
         }
         case 'fill-first': {
-          this.nextCounter(vapi);
+          if (!counterAdvanced) advanceRouteCounterOnce();
           orderedPrimary = activePrimaryItems.map((x) => x.candidate);
           break;
         }
         case 'priority-failover': {
-          this.nextCounter(vapi);
+          if (!counterAdvanced) advanceRouteCounterOnce();
           orderedPrimary = [...activePrimaryItems]
             .sort((a, b) => a.candidate.account.priority - b.candidate.account.priority)
             .map((x) => x.candidate);
           break;
         }
         case 'least-loaded': {
-          this.nextCounter(vapi);
+          if (!counterAdvanced) advanceRouteCounterOnce();
           const scored = activePrimaryItems.map((item, idx) => {
             const rt = this.limiter.getAccountRuntime(item.candidate.account.id);
             const cap = Math.max(1, item.candidate.account.limits.maxConcurrency || 16);
@@ -565,7 +600,7 @@ export class RoutingEngine {
           break;
         }
         case 'local-first': {
-          this.nextCounter(vapi);
+          if (!counterAdvanced) advanceRouteCounterOnce();
           const localOnes = activePrimaryItems
             .filter((x) => x.candidate.provider.isLocal)
             .map((x) => x.candidate);

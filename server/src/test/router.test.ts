@@ -1108,9 +1108,18 @@ describe('DeepRoute AI Router End-to-End', () => {
       const pubUrl = `http://127.0.0.1:${pubPort}`;
       const admUrl = `http://127.0.0.1:${admPort}`;
 
-      // Public port exposes /health and /v1/models, NEVER / or /api/*
+      // Public port exposes /health and authenticated /v1/models, NEVER / or /api/*
+      const defaultVapi = splitCtx.store.listVirtualApis()[0]!;
       assert.equal((await fetch(`${pubUrl}/health`)).status, 200);
-      assert.equal((await fetch(`${pubUrl}/v1/models`)).status, 200);
+      assert.equal((await fetch(`${pubUrl}/v1/models`)).status, 401);
+      assert.equal(
+        (
+          await fetch(`${pubUrl}/v1/models`, {
+            headers: { Authorization: `Bearer ${defaultVapi.apiKey}` },
+          })
+        ).status,
+        200
+      );
       assert.equal((await fetch(`${pubUrl}/`)).status, 404);
       assert.equal((await fetch(`${pubUrl}/api/health`)).status, 404);
       assert.equal((await fetch(`${pubUrl}/api/providers`)).status, 404);
@@ -2346,5 +2355,365 @@ describe('DeepRoute AI Router End-to-End', () => {
     });
     assert.equal(cB.status, 200);
     assert.equal(cB.headers.get('x-deeproute-account'), 'KeyB-Acct');
+  });
+
+  it('fails closed when attached subscription groups are disabled/deleted (never leaks unrelated cloud accounts)', async () => {
+    const prov = ctx.store.listProviders().find((p) => p.slug === 'openrouter-a')!;
+    const acc = ctx.store.createAccount({
+      providerId: prov.id,
+      label: 'Paused-Group-Acct',
+      apiKey: 'sk-paused',
+    });
+    const grp = ctx.store.createSubscriptionGroup({
+      name: 'Temp Paused Group',
+      slug: 'temp-paused-group',
+      family: 'claude',
+      strategy: 'fill-first',
+      modelPatterns: ['claude-*'],
+      accountIds: [acc.id],
+      enabled: false,
+    });
+    const vapi = ctx.store.createVirtualApi({
+      name: 'Group-Only Paused Route',
+      slug: 'group-only-paused',
+      strategy: 'fill-first',
+      targets: [],
+      groupIds: [grp.id],
+      fallbackToLocal: false,
+    });
+
+    const chatRes = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapi.apiKey}` },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(chatRes.status, 503);
+
+    const modelsRes = await fetch(`${routerUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${vapi.apiKey}` },
+    });
+    assert.equal(modelsRes.status, 200);
+    const modelsJson = (await modelsRes.json()) as { data: Array<{ id: string }> };
+    assert.deepEqual(modelsJson.data, []);
+
+    // Even if the group is deleted completely while still referenced in groupIds, stay fail-closed
+    ctx.store.deleteSubscriptionGroup(grp.id);
+    const chatAfterDelete = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapi.apiKey}` },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(chatAfterDelete.status, 503);
+  });
+
+  it('enforces fail-closed egress on deletion, disabled rotation pools, and model discovery', async () => {
+    const prov = ctx.store.createProvider({
+      name: 'Egress-Lock-Prov',
+      slug: 'egress-lock-prov',
+      category: 'cloud-api',
+      preset: 'custom',
+      baseUrl: `${upstreamA.url}/v1`,
+      defaultModel: 'egress-lock-model',
+    });
+    const eg = ctx.store.createEgressProfile({
+      name: 'Disabled Exit',
+      kind: 'http-proxy',
+      proxyUrl: 'http://127.0.0.1:19999',
+      enabled: false,
+    });
+    const pinnedAcc = ctx.store.createAccount({
+      providerId: prov.id,
+      label: 'Pinned-To-Disabled-Egress',
+      apiKey: 'sk-pin',
+      egressProfileId: eg.id,
+    });
+
+    // 1. Deleting an egress profile pinned by an account returns 409 Conflict
+    const delConflict = await fetch(`${routerUrl}/api/egress/${eg.id}`, { method: 'DELETE' });
+    assert.equal(delConflict.status, 409);
+
+    // 2. Discovering models on a provider whose account pins a disabled egress fails closed (never leaks direct IP)
+    const discRes = await fetch(`${routerUrl}/api/providers/${prov.id}/discover`, { method: 'POST' });
+    assert.equal(discRes.status, 200);
+    const discBody = (await discRes.json()) as { reachable: boolean; error?: string };
+    assert.equal(discBody.reachable, false);
+    assert.match(discBody.error ?? '', /disabled|missing/i);
+
+    // 3. A Virtual API whose egressRotationIds are ALL disabled fails closed with 503
+    const unpinnedAcc = ctx.store.createAccount({
+      providerId: prov.id,
+      label: 'Unpinned-Rotation-Acct',
+      apiKey: 'sk-rot',
+      egressProfileId: null,
+    });
+    const vapiRot = ctx.store.createVirtualApi({
+      name: 'Disabled Rotation Route',
+      slug: 'disabled-rotation-route',
+      targets: [{ accountId: unpinnedAcc.id, weight: 1, order: 0 }],
+      egressRotationIds: [eg.id],
+      fallbackToLocal: false,
+    });
+    const rotRes = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiRot.apiKey}` },
+      body: JSON.stringify({ model: 'egress-lock-model', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(rotRes.status, 503);
+
+    // Unpinning allows deletion
+    ctx.store.updateAccount(pinnedAcc.id, { egressProfileId: null });
+    const delOk = await fetch(`${routerUrl}/api/egress/${eg.id}`, { method: 'DELETE' });
+    assert.equal(delOk.status, 200);
+  });
+
+  it('prevents cross-origin credential leakage in /api/models/probe-url and enforces auth on /v1/models', async () => {
+    const receivedAuthHeaders: string[] = [];
+    const probeTarget = http.createServer((req, res) => {
+      receivedAuthHeaders.push(String(req.headers.authorization ?? ''));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'probe-model-1' }] }));
+    });
+    await new Promise<void>((resolve) => probeTarget.listen(0, '127.0.0.1', resolve));
+    const probePort = (probeTarget.address() as { port: number }).port;
+
+    try {
+      const secretProv = ctx.store.createProvider({
+        name: 'Secret Origin Provider',
+        slug: 'secret-origin-prov',
+        category: 'cloud-api',
+        preset: 'custom',
+        baseUrl: `${upstreamA.url}/v1`,
+        defaultModel: 'm1',
+      });
+      ctx.store.createAccount({
+        providerId: secretProv.id,
+        label: 'Secret Origin Acct',
+        apiKey: 'sk-top-secret-do-not-leak',
+      });
+
+      // Probing a DIFFERENT origin with providerId must NOT send the stored API key
+      const probeRes = await fetch(`${routerUrl}/api/models/probe-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: secretProv.id,
+          baseUrl: `http://127.0.0.1:${probePort}/v1`,
+        }),
+      });
+      assert.equal(probeRes.status, 200);
+      assert.ok(receivedAuthHeaders.length >= 1);
+      assert.ok(
+        receivedAuthHeaders.every((h) => !h.includes('sk-top-secret-do-not-leak')),
+        `Expected secret key not to be sent to different origin, got: ${JSON.stringify(receivedAuthHeaders)}`
+      );
+
+      // Invalid URL scheme rejected with 400
+      const badScheme = await fetch(`${routerUrl}/api/models/probe-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ baseUrl: 'file:///etc/passwd' }),
+      });
+      assert.equal(badScheme.status, 400);
+
+      // Unauthenticated GET /v1/models returns 401 when every enabled Virtual API requires auth
+      const allVapis = ctx.store.listVirtualApis();
+      const hadKeyless = allVapis.filter((v) => v.enabled && !v.requireAuth);
+      for (const v of hadKeyless) ctx.store.updateVirtualApi(v.id, { requireAuth: true });
+      try {
+        const unauthModels = await fetch(`${routerUrl}/v1/models`);
+        assert.equal(unauthModels.status, 401);
+      } finally {
+        for (const v of hadKeyless) ctx.store.updateVirtualApi(v.id, { requireAuth: false });
+      }
+    } finally {
+      await new Promise<void>((resolve) => probeTarget.close(() => resolve()));
+    }
+  });
+
+  it('keeps OpenRouter freeOnly fail-closed when only paid models exist and enforces Responses max_output_tokens clamp + SSH port & delete hardening', async () => {
+    // 1. OpenRouter freeOnly with zero :free models returns [] instead of paid models
+    const paidOnlyOr = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'anthropic/claude-opus-5.6' }, { id: 'openai/gpt-6' }] }));
+    });
+    await new Promise<void>((resolve) => paidOnlyOr.listen(0, '127.0.0.1', resolve));
+    const orPort = (paidOnlyOr.address() as { port: number }).port;
+
+    // 2. Responses upstream to verify max_output_tokens clamping + no 4xx session affinity binding
+    let lastMaxOutputTokens: unknown = null;
+    let firstAcctFail400 = true;
+    const respUpstream = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        lastMaxOutputTokens = body.max_output_tokens;
+        const auth = String(req.headers.authorization ?? '');
+        if (firstAcctFail400 && auth.includes('sk-resp-1')) {
+          firstAcctFail400 = false;
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'bad parameter on acct 1' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'resp_clamp_test',
+            object: 'response',
+            model: body.model,
+            output: [{ type: 'message', content: [{ type: 'output_text', text: 'clamped ok' }] }],
+            usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+          })
+        );
+      });
+    });
+    await new Promise<void>((resolve) => respUpstream.listen(0, '127.0.0.1', resolve));
+    const respPort = (respUpstream.address() as { port: number }).port;
+
+    try {
+      const freeOr = ctx.store.createProvider({
+        name: 'OR Free Empty Test',
+        slug: 'or-free-empty-test',
+        category: 'deepseek-free',
+        preset: 'openrouter',
+        baseUrl: `http://127.0.0.1:${orPort}/api/v1`,
+        defaultModel: '',
+      });
+      const disc = await fetch(`${routerUrl}/api/providers/${freeOr.id}/discover`, { method: 'POST' });
+      assert.equal(disc.status, 200);
+      const discBody = (await disc.json()) as { reachable: boolean; models: string[] };
+      assert.equal(discBody.reachable, true);
+      assert.deepEqual(discBody.models, []);
+
+      // Responses max_output_tokens clamping (strictest limit = 128 across account/vapi)
+      const respProv = ctx.store.createProvider({
+        name: 'Responses Clamp Prov',
+        slug: 'responses-clamp-prov',
+        category: 'cloud-api',
+        preset: 'openai',
+        baseUrl: `http://127.0.0.1:${respPort}/v1`,
+        defaultModel: 'gpt-5.3-codex',
+        limits: { maxTokensPerRequest: 512 },
+      });
+      const respAcc1 = ctx.store.createAccount({
+        providerId: respProv.id,
+        label: 'Resp-Acct-1',
+        apiKey: 'sk-resp-1',
+        limits: { maxTokensPerRequest: 128 },
+      });
+      const respAcc2 = ctx.store.createAccount({
+        providerId: respProv.id,
+        label: 'Resp-Acct-2',
+        apiKey: 'sk-resp-2',
+        limits: { maxTokensPerRequest: 128 },
+      });
+      const respGroup = ctx.store.createSubscriptionGroup({
+        name: 'Resp Sticky Group',
+        slug: 'resp-sticky-group',
+        family: 'gpt',
+        strategy: 'round-robin',
+        modelPatterns: ['gpt-*'],
+        accountIds: [respAcc1.id, respAcc2.id],
+        sessionAffinity: true,
+      });
+      const respVapi = ctx.store.createVirtualApi({
+        name: 'Resp Clamp Route',
+        slug: 'resp-clamp-route',
+        groupIds: [respGroup.id],
+        targets: [],
+        limits: { maxTokensPerRequest: 256 },
+        fallbackToLocal: false,
+      });
+
+      // Request #1 hits Resp-Acct-1 and fails 400 -> must NOT bind session affinity to Resp-Acct-1!
+      const failedResp = await fetch(`${routerUrl}/v1/responses`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${respVapi.apiKey}`,
+          'x-session-id': 'sess-no-4xx-bind',
+        },
+        body: JSON.stringify({ model: 'gpt-5.3-codex', input: 'hi', max_output_tokens: 4000 }),
+      });
+      assert.equal(failedResp.status, 400);
+      assert.equal(lastMaxOutputTokens, 128);
+
+      // Request #2 with same session id advances to Resp-Acct-2 (since #1 was NOT pinned) and succeeds with clamp=128
+      const okResp = await fetch(`${routerUrl}/v1/responses`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${respVapi.apiKey}`,
+          'x-session-id': 'sess-no-4xx-bind',
+        },
+        body: JSON.stringify({ model: 'gpt-5.3-codex', input: 'hi again', max_output_tokens: 4000 }),
+      });
+      assert.equal(okResp.status, 200);
+      assert.equal(okResp.headers.get('x-deeproute-account'), 'Resp-Acct-2');
+      assert.equal(lastMaxOutputTokens, 128);
+
+      // SSH tunnel rejects privileged localPort (1..1023) and disables linked egress on delete
+      const badPortRes = await fetch(`${routerUrl}/api/ssh-tunnels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Priv Port Tunnel',
+          host: '203.0.113.99',
+          username: 'relay',
+          localPort: 900,
+          autoConnect: false,
+        }),
+      });
+      assert.equal(badPortRes.status, 400);
+
+      const goodTunnelRes = await fetch(`${routerUrl}/api/ssh-tunnels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Delete Disables Egress Tunnel',
+          host: '203.0.113.100',
+          username: 'relay',
+          autoConnect: false,
+          autoCreateEgress: true,
+        }),
+      });
+      assert.equal(goodTunnelRes.status, 201);
+      const goodTunnel = (await goodTunnelRes.json()) as { id: string; egressProfileId: string };
+      assert.equal(ctx.store.getEgressProfile(goodTunnel.egressProfileId)?.enabled, true);
+
+      const delTunnelRes = await fetch(`${routerUrl}/api/ssh-tunnels/${goodTunnel.id}`, {
+        method: 'DELETE',
+      });
+      assert.equal(delTunnelRes.status, 200);
+      assert.equal(ctx.store.getEgressProfile(goodTunnel.egressProfileId)?.enabled, false);
+    } finally {
+      await new Promise<void>((resolve) => paidOnlyOr.close(() => resolve()));
+      await new Promise<void>((resolve) => respUpstream.close(() => resolve()));
+    }
+  });
+
+  it('disables cross-origin CORS on split-mode admin server', async () => {
+    const splitCtx = await createRouterApp({
+      dbPath: ':memory:',
+      seedDefaults: false,
+      splitServers: true,
+      publicPort: 18787,
+      adminPort: 18788,
+      logger: false,
+    });
+    try {
+      assert.ok(splitCtx.adminApp);
+      const res = await splitCtx.adminApp.inject({
+        method: 'OPTIONS',
+        url: '/api/providers',
+        headers: {
+          origin: 'https://evil.example',
+          'access-control-request-method': 'GET',
+        },
+      });
+      assert.equal(res.headers['access-control-allow-origin'], undefined);
+    } finally {
+      await splitCtx.close();
+    }
   });
 });

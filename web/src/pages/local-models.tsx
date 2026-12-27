@@ -193,10 +193,14 @@ function LocalCard({
                     key={model}
                     asChild
                     variant={active ? 'default' : 'outline'}
-                    className={cn('font-mono', !active && 'text-foreground hover:bg-accent')}
+                    className={cn(
+                      'max-w-full shrink font-mono whitespace-normal wrap-anywhere',
+                      !active && 'text-foreground hover:bg-accent'
+                    )}
                   >
                     <button
                       type="button"
+                      className="text-left"
                       aria-pressed={active}
                       disabled={busy}
                       onClick={() =>
@@ -217,11 +221,18 @@ function LocalCard({
           </div>
         ) : (
           <p className="text-[13px] text-muted-foreground">
-            Default model: <span className="font-mono text-foreground">{provider.defaultModel}</span>. Discover to see
-            what’s installed.
+            {provider.defaultModel ? (
+              <>
+                Default model: <span className="font-mono text-foreground">{provider.defaultModel}</span>. Discover to
+                see what’s installed.
+              </>
+            ) : (
+              'Passes through the requested model. Discover to see what’s installed.'
+            )}
           </p>
         )}
         {provider.discoveredModels.length > 0 &&
+          provider.defaultModel &&
           !provider.discoveredModels.includes(provider.defaultModel) && (
             <p className="text-[13px] text-warning">
               The default model, <span className="font-mono">{provider.defaultModel}</span>, isn’t installed.

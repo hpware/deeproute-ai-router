@@ -1,6 +1,8 @@
 import type {
   Account,
+  EgressProfile,
   GroupRoutingStrategy,
+  OffPeakSchedule,
   Provider,
   RoutingStrategy,
   SubscriptionGroup,
@@ -82,24 +84,63 @@ export function attachedGroups(
 }
 
 /**
- * Whether the route has an account pool of its own. With no accounts set the router falls back to
- * every enabled one, but only while no switched-on group is attached.
+ * Whether the route has an account pool of its own. With neither targets nor attached groups,
+ * the router falls back to every enabled cloud account. Once any group is attached (even if paused),
+ * the router does not silently spill to unrelated cloud accounts.
  */
 export function usesAccountPool(
   route: Pick<VirtualApi, 'targets' | 'groupIds'>,
-  groups: SubscriptionGroup[]
+  _groups?: SubscriptionGroup[]
 ): boolean {
-  return route.targets.length > 0 || !attachedGroups(route, groups).some((g) => g.enabled);
+  return route.targets.length > 0 || (route.groupIds?.length ?? 0) === 0;
+}
+
+function parseUtcMinutes(hhmm: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+/** True when an off-peak-only provider is currently outside its allowed UTC window. */
+export function isLockedByOffPeak(schedule: OffPeakSchedule | undefined, now = new Date()): boolean {
+  if (!schedule?.enabled || schedule.mode !== 'off-peak-only') return false;
+  const start = parseUtcMinutes(schedule.startUtc);
+  const end = parseUtcMinutes(schedule.endUtc);
+  if (start === null || end === null) return true;
+  if (start === end) return false;
+  const min = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const inside = start < end ? min >= start && min < end : min >= start || min < end;
+  return !inside;
+}
+
+export function isAccountRoutable(
+  account: Account,
+  provider: Provider | undefined,
+  liveEgress: Set<string> | null,
+  now = new Date()
+): boolean {
+  if (!account.enabled || !provider?.enabled) return false;
+  if (isLockedByOffPeak(provider.offPeak, now)) return false;
+  const pin = account.egressProfileId;
+  if (!provider.isLocal && pin && pin !== 'egress_direct' && liveEgress && !liveEgress.has(pin)) {
+    return false;
+  }
+  return true;
 }
 
 /** Accounts in a route's own pool, in order. Mirrors RoutingEngine.selectCandidates. */
 export function resolveLanes(
   targets: VirtualApiTarget[],
   accounts: Account[],
-  providers: Provider[]
+  providers: Provider[],
+  egress?: EgressProfile[] | null,
+  now = new Date()
 ): RouteLane[] {
-  const enabledProviders = new Set(providers.filter((p) => p.enabled).map((p) => p.id));
-  const usable = accounts.filter((a) => a.enabled && enabledProviders.has(a.providerId));
+  const providerById = new Map(providers.map((p) => [p.id, p]));
+  const liveEgress = egress ? new Set(egress.filter((e) => e.enabled).map((e) => e.id)) : null;
+  const usable = accounts.filter((a) =>
+    isAccountRoutable(a, providerById.get(a.providerId), liveEgress, now)
+  );
 
   if (targets.length === 0) {
     // No explicit pool: the router uses every enabled cloud account, or local ones if that's all there is.

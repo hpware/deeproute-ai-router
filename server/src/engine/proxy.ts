@@ -106,13 +106,14 @@ function deriveStableOpenCodeSession(
 ): string {
   const hash = crypto.createHash('sha256').update(vapiId);
   if (Array.isArray(rawBody.messages) && rawBody.messages.length > 0) {
-    // Anchor on system prompt + first user message so multi-turn chats keep the same KV-cache session
-    const anchor = rawBody.messages.slice(0, 2);
-    hash.update(JSON.stringify(anchor));
+    // Anchor strictly on the first message so turn 1 -> turn 2 stays constant
+    hash.update(JSON.stringify(rawBody.messages[0]));
   } else if (typeof rawBody.system === 'string') {
     hash.update(rawBody.system.slice(0, 1024));
   } else if (typeof rawBody.input === 'string') {
     hash.update(rawBody.input.slice(0, 1024));
+  } else if (Array.isArray(rawBody.input) && rawBody.input.length > 0) {
+    hash.update(JSON.stringify(rawBody.input[0]));
   }
   return `ses_dr_${hash.digest('hex').slice(0, 24)}`;
 }
@@ -271,11 +272,13 @@ export class ProxyExecutor {
 
         if (outcome.handled) {
           if (
+            outcome.ok &&
             sessionKey &&
             activeCandidate.groupId &&
             activeCandidate.groupSessionAffinity
           ) {
             this.router.bindSession(
+              vapi.id,
               activeCandidate.groupId,
               sessionKey,
               activeCandidate.account.id,
@@ -371,7 +374,7 @@ export class ProxyExecutor {
     globalConfig: ReturnType<RouterDatabase['getGlobalConfig']>;
     startedAt: number;
   }): Promise<
-    | { handled: true }
+    | { handled: true; ok: boolean }
     | { handled: false; statusCode: number; errorMessage: string; retryAfterHeader?: string }
   > {
     const {
@@ -397,11 +400,13 @@ export class ProxyExecutor {
       model: candidate.upstreamModel,
     };
 
-    const effectiveClamp =
-      candidate.account.limits.maxTokensPerRequest ||
-      candidate.provider.limits.maxTokensPerRequest ||
-      vapi.limits.maxTokensPerRequest ||
-      globalConfig.maxTokensClamp;
+    const clampCandidates = [
+      candidate.account.limits.maxTokensPerRequest,
+      candidate.provider.limits.maxTokensPerRequest,
+      vapi.limits.maxTokensPerRequest,
+      globalConfig.maxTokensClamp,
+    ].filter((n): n is number => typeof n === 'number' && n > 0);
+    const effectiveClamp = clampCandidates.length > 0 ? Math.min(...clampCandidates) : 0;
 
     if (effectiveClamp > 0) {
       if (typeof upstreamBody.max_tokens === 'number' && upstreamBody.max_tokens > effectiveClamp) {
@@ -412,6 +417,12 @@ export class ProxyExecutor {
         upstreamBody.max_completion_tokens > effectiveClamp
       ) {
         upstreamBody.max_completion_tokens = effectiveClamp;
+      }
+      if (
+        typeof upstreamBody.max_output_tokens === 'number' &&
+        upstreamBody.max_output_tokens > effectiveClamp
+      ) {
+        upstreamBody.max_output_tokens = effectiveClamp;
       }
     }
 
@@ -427,9 +438,11 @@ export class ProxyExecutor {
     }
 
     // Only reuse the size-check serialization when this attempt changed nothing.
-    const unchanged = upstreamBody.model === rawBody.model &&
+    const unchanged =
+      upstreamBody.model === rawBody.model &&
       upstreamBody.max_tokens === rawBody.max_tokens &&
       upstreamBody.max_completion_tokens === rawBody.max_completion_tokens &&
+      upstreamBody.max_output_tokens === rawBody.max_output_tokens &&
       upstreamBody.stream_options === rawBody.stream_options;
     const body = unchanged && params.serialized ? params.serialized : JSON.stringify(upstreamBody);
     const resolvedBase = resolveProviderBaseUrl(
@@ -566,7 +579,7 @@ export class ProxyExecutor {
                 reply.send(fullBuf);
                 if (!settled) {
                   settled = true;
-                  resolve({ handled: true });
+                  resolve({ handled: true, ok: false });
                 }
                 return;
               }
@@ -741,7 +754,7 @@ export class ProxyExecutor {
               });
               if (!settled) {
                 settled = true;
-                resolve({ handled: true });
+                resolve({ handled: true, ok: true });
               }
             });
 
@@ -754,7 +767,7 @@ export class ProxyExecutor {
               }
               if (!settled) {
                 settled = true;
-                resolve({ handled: true });
+                resolve({ handled: true, ok: false });
               }
             });
 
@@ -878,7 +891,7 @@ export class ProxyExecutor {
 
             if (!settled) {
               settled = true;
-              resolve({ handled: true });
+              resolve({ handled: true, ok: statusCode >= 200 && statusCode < 300 });
             }
           });
 

@@ -440,43 +440,76 @@ export function registerAdminRoutes(
     };
 
     const existingProvider = body.providerId ? store.getProvider(body.providerId) : null;
-    // Only use saved discoverLocalModels when no custom baseUrl/headers were supplied in the form
-    if (existingProvider && !body.baseUrl) {
-      return discoverLocalModels(store, existingProvider, egress);
-    }
-
     const baseUrl = body.baseUrl?.trim() || existingProvider?.baseUrl;
     if (!baseUrl) {
       return reply.status(400).send({ error: 'baseUrl is required' });
     }
 
-    // Pull saved account credentials/egress for auth when probing an edited existing provider,
-    // WITHOUT mutating the DB until the user clicks Save.
-    const accounts = existingProvider
-      ? store.listAccounts().filter((a) => a.providerId === existingProvider.id && a.enabled)
-      : [];
+    let parsedTarget: URL;
+    try {
+      parsedTarget = new URL(baseUrl.replace(/\{accountId\}/g, 'account-id-placeholder'));
+      if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
+        return reply.status(400).send({ error: 'baseUrl must use http:// or https://' });
+      }
+    } catch {
+      return reply.status(400).send({ error: 'Invalid baseUrl' });
+    }
+
+    // Only inherit stored provider/account credentials when probing the SAME origin (scheme+host+port)
+    // so changing a provider's Base URL in the form can never leak saved secrets to another host.
+    let sameOrigin = false;
+    if (existingProvider) {
+      try {
+        const savedOrigin = new URL(
+          existingProvider.baseUrl.replace(/\{accountId\}/g, 'account-id-placeholder')
+        ).origin;
+        sameOrigin = savedOrigin === parsedTarget.origin;
+      } catch {
+        sameOrigin = false;
+      }
+    }
+
+    const accounts =
+      existingProvider && sameOrigin
+        ? store.listAccounts().filter((a) => a.providerId === existingProvider.id && a.enabled)
+        : [];
     const authAccount = accounts.find((a) => a.apiKey) ?? accounts[0] ?? null;
 
     const headers: Record<string, string> = {
-      ...(body.headers ?? existingProvider?.defaultHeaders ?? {}),
-      ...(authAccount?.customHeaders ?? {}),
+      ...(body.headers ?? (sameOrigin ? existingProvider?.defaultHeaders : {}) ?? {}),
+      ...(sameOrigin ? authAccount?.customHeaders ?? {} : {}),
     };
-    const token = body.apiKey?.trim() || authAccount?.apiKey;
+    const token = body.apiKey?.trim() || (sameOrigin ? authAccount?.apiKey : undefined);
     if (token && !headers.Authorization && !headers.authorization) {
       headers.Authorization = `Bearer ${token}`;
     }
 
-    const egressProfile =
-      existingProvider && !existingProvider.isLocal && authAccount?.egressProfileId
-        ? store.getEgressProfile(authAccount.egressProfileId)
-        : null;
+    let egressProfile: ReturnType<RouterDatabase['getEgressProfile']> = null;
+    if (
+      existingProvider &&
+      sameOrigin &&
+      !existingProvider.isLocal &&
+      authAccount?.egressProfileId &&
+      authAccount.egressProfileId !== 'egress_direct'
+    ) {
+      const pinned = store.getEgressProfile(authAccount.egressProfileId);
+      if (!pinned || !pinned.enabled) {
+        return {
+          reachable: false,
+          latencyMs: 0,
+          models: [],
+          error: 'Pinned egress profile is disabled or missing — probe blocked (fail-closed).',
+        };
+      }
+      egressProfile = pinned;
+    }
 
     const effectiveCategory = body.category ?? existingProvider?.category;
     return probeModelsAtUrl({
       baseUrl,
       preset: body.preset ?? existingProvider?.preset,
       freeOnly: body.freeOnly ?? effectiveCategory === 'deepseek-free',
-      externalAccountId: body.externalAccountId ?? authAccount?.externalAccountId,
+      externalAccountId: body.externalAccountId ?? (sameOrigin ? authAccount?.externalAccountId : undefined),
       headers,
       egress,
       egressProfile,
@@ -536,6 +569,13 @@ export function registerAdminRoutes(
     const { id } = req.params as { id: string };
     if (id === 'egress_direct') {
       return reply.status(400).send({ error: 'Cannot delete built-in Direct egress profile' });
+    }
+    const pinnedAccounts = store.listAccounts().filter((a) => a.egressProfileId === id);
+    if (pinnedAccounts.length > 0) {
+      const names = pinnedAccounts.map((a) => a.label).slice(0, 5).join(', ');
+      return reply.status(409).send({
+        error: `Cannot delete egress while ${pinnedAccounts.length} account(s) are pinned to it (${names}). Re-pin or unpin them first so traffic cannot leak out the host IP.`,
+      });
     }
     egress.invalidate(id);
     const ok = store.deleteEgressProfile(id);
@@ -721,6 +761,11 @@ export function registerAdminRoutes(
     if (targetErr) {
       return reply.status(400).send({ error: targetErr });
     }
+    if (parsed.data.localPort !== undefined && parsed.data.localPort > 0 && parsed.data.localPort < 1024) {
+      return reply
+        .status(400)
+        .send({ error: 'Local SOCKS5 port must be 0 (auto) or between 1024 and 65535.' });
+    }
     const localPort =
       parsed.data.localPort && parsed.data.localPort >= 1024
         ? parsed.data.localPort
@@ -784,6 +829,11 @@ export function registerAdminRoutes(
       return reply.status(400).send({ error: targetErr });
     }
 
+    if (parsed.data.localPort !== undefined && parsed.data.localPort > 0 && parsed.data.localPort < 1024) {
+      return reply
+        .status(400)
+        .send({ error: 'Local SOCKS5 port must be 0 (keep/auto) or between 1024 and 65535.' });
+    }
     const wasConnected = sshTunnels.getTunnel(id)?.status === 'connected';
     const nextLocalPort =
       parsed.data.localPort && parsed.data.localPort >= 1024
@@ -856,9 +906,15 @@ export function registerAdminRoutes(
 
   app.delete('/api/ssh-tunnels/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
+    const existing = store.getSshTunnelRecord(id);
     await sshTunnels.disconnect(id, true).catch(() => {});
     const ok = store.deleteSshTunnel(id);
     if (!ok) return reply.status(404).send({ error: 'SSH tunnel not found' });
+    // Disable & invalidate the linked auto-created egress profile so stale pins fail closed
+    if (existing?.egressProfileId) {
+      store.updateEgressProfile(existing.egressProfileId, { enabled: false });
+      egress.invalidate(existing.egressProfileId);
+    }
     return { deleted: true };
   });
 
