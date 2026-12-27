@@ -1,30 +1,22 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { VirtualApi } from '@deeproute/shared';
-import { CheckIcon, ChevronsUpDownIcon, SearchIcon, SendIcon, SquareIcon, ZapIcon } from 'lucide-react';
+import { SendIcon, SquareIcon, ZapIcon } from 'lucide-react';
+import { ModelId, ModelPicker, useRefreshModels } from '@/components/model-picker';
 import { useRouterData } from '@/components/router-data';
 import { EmptyState, Field, LoadState, NumberInput, SwitchField } from '@/components/shared';
 import { SwitchMap } from '@/components/switch-map';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
-import { ApiError, api, sendChat, type ChatUsage, type ModelsCatalog, type ServedBy } from '@/lib/api';
+import { ApiError, sendChat, type ChatUsage, type ServedBy } from '@/lib/api';
 import { formatInt, formatMs, plural } from '@/lib/format';
+import { buildRouteModels, defaultRouteModel, serverLabel, type RouteModels } from '@/lib/models';
 import { attachedGroups, laneColor, resolveLanes, usesAccountPool } from '@/lib/routing';
-import { cn } from '@/lib/utils';
 
 const BURST = 4;
 const MAX_RUNS = 24;
-const COMMON_MODELS = [
-  'deepseek-r1',
-  'deepseek-chat',
-  'deepseek-reasoner',
-  'deepseek-v3',
-  'deepseek-v4.1-flash',
-  'deepseek-v4.1-flash-train',
-];
 
 interface Run {
   id: number;
@@ -43,29 +35,16 @@ interface Run {
 }
 
 export function Playground({ initialSlug }: { initialSlug: string | null }) {
-  const { virtualApis, providers, accounts, subscriptionGroups, overview } = useRouterData();
+  const { virtualApis, providers, accounts, subscriptionGroups, egress, overview } = useRouterData();
   const [slug, setSlug] = useState(initialSlug ?? '');
-  const [model, setModel] = useState('deepseek-r1');
+  /** Model chosen per route slug. Routes without one use their default. */
+  const [picked, setPicked] = useState<Record<string, string>>({});
   const [prompt, setPrompt] = useState('In one sentence, why is the sky blue?');
   const [stream, setStream] = useState(true);
   const [maxTokens, setMaxTokens] = useState(512);
   const [runs, setRuns] = useState<Run[]>([]);
-  const [catalog, setCatalog] = useState<ModelsCatalog | null>(null);
   const nextId = useRef(1);
   const controllers = useRef(new Map<number, AbortController>());
-
-  useEffect(() => {
-    let active = true;
-    api
-      .models()
-      .then((res) => {
-        if (active) setCatalog(res);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [providers.data]);
 
   useEffect(() => {
     if (initialSlug) setSlug(initialSlug);
@@ -76,8 +55,33 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
     return () => active.forEach((c) => c.abort());
   }, []);
 
+  // Every hook has to run before the early returns below, so these all cope with missing data.
+  const route = virtualApis.data?.find((v) => v.slug === slug) ?? virtualApis.data?.[0];
+  const routeModels = useMemo(
+    () =>
+      route && accounts.data && providers.data && subscriptionGroups.data
+        ? buildRouteModels(route, accounts.data, providers.data, subscriptionGroups.data, {
+            egress: egress.data,
+          })
+        : null,
+    [route, accounts.data, providers.data, subscriptionGroups.data, egress.data]
+  );
+  const models = useMemo(
+    () => (routeModels ? [...routeModels.onRoute, ...routeModels.offRoute] : []),
+    [routeModels]
+  );
+  const guidance = useMemo(
+    () => (routeModels?.groupPatterns.length ? <PatternGuidance models={routeModels} /> : null),
+    [routeModels]
+  );
+  const refreshModels = useRefreshModels();
+  const routeSlug = route?.slug ?? '';
+  const pickModel = useCallback(
+    (model: string) => setPicked((all) => ({ ...all, [routeSlug]: model })),
+    [routeSlug]
+  );
+
   if (!virtualApis.data) return <LoadState error={virtualApis.error} what="Virtual APIs" />;
-  const route = virtualApis.data.find((v) => v.slug === slug) ?? virtualApis.data[0];
   if (!route) {
     return (
       <EmptyState
@@ -93,10 +97,14 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
     );
   }
 
+  const model = picked[route.slug] ?? (routeModels ? defaultRouteModel(routeModels) : '');
+  const canSend = model !== '' && route.enabled;
+  const modelsError = accounts.error ?? providers.error ?? subscriptionGroups.error;
+
   const patch = (id: number, change: (run: Run) => Partial<Run>) =>
     setRuns((all) => all.map((r) => (r.id === id ? { ...r, ...change(r) } : r)));
 
-  const start = async (id: number, target: VirtualApi) => {
+  const start = async (id: number, target: VirtualApi, requested: string) => {
     const controller = new AbortController();
     controllers.current.set(id, controller);
     const startedAt = performance.now();
@@ -105,7 +113,7 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
       await sendChat({
         slug: target.slug,
         apiKey: target.requireAuth ? target.apiKey : null,
-        model: model.trim(),
+        model: requested,
         prompt,
         maxTokens,
         stream,
@@ -140,10 +148,12 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   };
 
   const send = (count: number) => {
+    // Cmd+Enter in the prompt submits the form even while Send is disabled.
+    if (!canSend) return;
     const fresh = Array.from({ length: count }, (): Run => ({
       id: nextId.current++,
       slug: route.slug,
-      model: model.trim(),
+      model,
       state: 'waiting',
       servedBy: null,
       content: '',
@@ -156,7 +166,7 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
     }));
     setRuns((all) => [...all, ...fresh].slice(-MAX_RUNS));
     // A short stagger keeps arrival order equal to send order, so the map reads true.
-    fresh.forEach((run, i) => setTimeout(() => void start(run.id, route), i * 40));
+    fresh.forEach((run, i) => setTimeout(() => void start(run.id, route, model), i * 40));
   };
 
   const submit = (e: FormEvent) => {
@@ -165,52 +175,6 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   };
 
   const busy = runs.some((r) => r.state === 'waiting' || r.state === 'answering');
-
-  // Group available models by provider, prioritizing providers attached to this Virtual API
-  const modelGroups = useMemo(() => {
-    const accountById = new Map((accounts.data ?? []).map((a) => [a.id, a]));
-    const routeProviderIds = new Set<string>();
-    const lanes = resolveLanes(route.targets, accounts.data ?? [], providers.data ?? []);
-    for (const l of lanes) routeProviderIds.add(l.account.providerId);
-    for (const gid of route.groupIds ?? []) {
-      const grp = subscriptionGroups.data?.find((g) => g.id === gid);
-      if (!grp) continue;
-      for (const accId of grp.accountIds) {
-        const acc = accountById.get(accId);
-        if (acc) routeProviderIds.add(acc.providerId);
-      }
-    }
-
-    const byProvider = catalog?.byProvider ?? [];
-    const groups: Array<{ label: string; inRoute: boolean; models: string[] }> = [];
-    const seenInProviders = new Set<string>();
-
-    for (const p of byProvider) {
-      const list = Array.from(
-        new Set([
-          ...p.discoveredModels,
-          ...(p.defaultModel ? [p.defaultModel] : []),
-          ...Object.keys(p.modelMap),
-        ])
-      ).filter(Boolean);
-      if (list.length === 0) continue;
-      for (const m of list) seenInProviders.add(m);
-      groups.push({
-        label: p.providerName,
-        inRoute: routeProviderIds.has(p.providerId),
-        models: list,
-      });
-    }
-
-    // Sort: providers in this Virtual API first, then alphabetical
-    groups.sort((a, b) => Number(b.inRoute) - Number(a.inRoute) || a.label.localeCompare(b.label));
-
-    const extraCommon = COMMON_MODELS.filter((m) => !seenInProviders.has(m));
-    if (extraCommon.length > 0) {
-      groups.push({ label: 'Common aliases', inRoute: false, models: extraCommon });
-    }
-    return groups;
-  }, [catalog, route, accounts.data, providers.data, subscriptionGroups.data]);
 
   // Lanes follow the router's order: group members, then the route's own pool, then whoever
   // else served a request through fallback.
@@ -255,12 +219,21 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
           </Field>
           <Field label="Model">
             {(id) => (
-              <ModelSelector
-                id={id}
-                value={model}
-                onChange={setModel}
-                groups={modelGroups}
-              />
+              <>
+                <ModelPicker
+                  id={id}
+                  scoped
+                  value={model}
+                  onChange={pickModel}
+                  models={models}
+                  disabled={!routeModels}
+                  placeholder={routeModels ? undefined : modelsError ? 'Couldn’t load models' : 'Loading models…'}
+                  onRefresh={refreshModels}
+                  guidance={guidance}
+                />
+                {routeModels && <ServedByHint model={model} models={routeModels} />}
+                {!routeModels && modelsError && <p className="text-xs text-critical">{modelsError}</p>}
+              </>
             )}
           </Field>
           <Field label="Prompt">
@@ -284,11 +257,12 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
           </Field>
           <SwitchField label="Stream the reply" checked={stream} onChange={setStream} />
           <div className="grid grid-cols-2 gap-2">
-            <Button type="submit">
+            <Button type="submit" disabled={!canSend}>
               <SendIcon /> Send
             </Button>
             <Button
               variant="outline"
+              disabled={!canSend}
               onClick={(e) => e.currentTarget.form?.reportValidity() && send(BURST)}
             >
               <ZapIcon /> Burst {BURST}x
@@ -302,6 +276,9 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
           <p className="text-xs text-pretty text-muted-foreground">
             These are real requests. They use your accounts’ quota.
           </p>
+          {!route.enabled && (
+            <p className="text-xs text-warning">This Virtual API is off. Turn it on to send requests.</p>
+          )}
           {overview.data?.globalKillSwitch && (
             <p className="text-xs text-critical">Routing is paused, so requests will get a 503.</p>
           )}
@@ -353,6 +330,74 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   );
 }
 
+/** Says who will answer, and warns when they would answer with a different model. */
+function ServedByHint({ model, models }: { model: string; models: RouteModels }) {
+  if (!model) {
+    return models.onRoute.length > 0 ? null : (
+      <div className="grid gap-1 text-xs text-pretty text-muted-foreground">
+        <p>No fetched models on this route yet. Fetch them from the picker, or type a model ID.</p>
+        <PatternGuidance models={models} />
+      </div>
+    );
+  }
+  const servers = models.resolve(model);
+  if (servers.length === 0) {
+    return (
+      <div className="grid gap-1 text-xs text-pretty">
+        <p className="text-warning">Nothing on this route can take this model.</p>
+        <PatternGuidance models={models} />
+      </div>
+    );
+  }
+  // Fallbacks only matter here when they are all there is.
+  const first = servers.filter((s) => !s.fallbackOnly);
+  const shown = first.length > 0 ? first : servers;
+  const known = servers.some((s) => s.native);
+  return (
+    <div className="grid gap-1 text-xs text-pretty break-words text-muted-foreground">
+      <p>
+        {first.length > 0 ? 'Served by ' : 'Only fallbacks can take this: '}
+        {shown.slice(0, 3).map((s, i) => (
+          <span key={s.key}>
+            {i > 0 && ', '}
+            {serverLabel(s)}
+            {s.upstreamId !== model && (
+              <>
+                {' as '}
+                <span className="font-mono text-foreground">{s.upstreamId}</span>
+              </>
+            )}
+          </span>
+        ))}
+        {shown.length > 3 && ` and ${shown.length - 3} more`}
+      </p>
+      {models.forcedOverride ? (
+        <p>Every account here sends {models.forcedOverride}, whatever you ask for.</p>
+      ) : (
+        !known && <p className="text-warning">No provider on this route lists this model, so it may be rejected or swapped.</p>
+      )}
+      {!known && <PatternGuidance models={models} />}
+    </div>
+  );
+}
+
+/** Subscription groups match by glob, so models they take may be missing from the fetched list. */
+function PatternGuidance({ models }: { models: RouteModels }) {
+  if (models.groupPatterns.length === 0) return null;
+  return (
+    <p>
+      {models.groupPatterns.map((g, i) => (
+        <span key={i}>
+          {g.groupName} takes{' '}
+          {g.patterns.includes('*') ? 'any model' : <span className="font-mono">{g.patterns.join(', ')}</span>}
+          .{' '}
+        </span>
+      ))}
+      If yours isn’t listed, type its full ID.
+    </p>
+  );
+}
+
 const STATE_BADGE = {
   waiting: { variant: 'outline', text: 'Waiting' },
   answering: { variant: 'secondary', text: 'Answering' },
@@ -401,9 +446,31 @@ function RunCard({ run, color }: { run: Run; color: string }) {
               <span className="font-mono text-muted-foreground"> {served.egressIp}</span>
             )}
           </dd>
-          <dt className="text-muted-foreground">Model</dt>
-          <dd className="truncate font-mono">{served.model}</dd>
+          {served.model && served.model !== run.model ? (
+            <>
+              <dt className="text-muted-foreground">Requested</dt>
+              <dd className="min-w-0">
+                <ModelId id={run.model} />
+              </dd>
+              <dt className="text-muted-foreground">Served</dt>
+              <dd className="min-w-0">
+                <ModelId id={served.model} />
+              </dd>
+            </>
+          ) : (
+            <>
+              <dt className="text-muted-foreground">Model</dt>
+              <dd className="min-w-0">
+                <ModelId id={run.model} />
+              </dd>
+            </>
+          )}
         </dl>
+      )}
+      {!served && (
+        <div className="px-4 pt-2 text-xs">
+          <ModelId id={run.model} className="text-muted-foreground" />
+        </div>
       )}
 
       <div className="grid gap-3 px-4 py-3 text-sm">
@@ -435,165 +502,5 @@ function RunCard({ run, color }: { run: Run; color: string }) {
         {run.usage?.total_tokens !== undefined && <span>{formatInt(run.usage.total_tokens)} tokens</span>}
       </p>
     </li>
-  );
-}
-
-function ModelSelector({
-  id,
-  value,
-  onChange,
-  groups,
-}: {
-  id: string;
-  value: string;
-  onChange: (value: string) => void;
-  groups: Array<{ label: string; inRoute: boolean; models: string[] }>;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState('');
-  const containerRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    searchRef.current?.focus();
-    const onPointerDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
-
-  const q = query.trim().toLowerCase();
-  const filteredGroups = useMemo(
-    () =>
-      groups
-        .map((g) => ({
-          ...g,
-          models: q
-            ? g.models.filter(
-                (m) => m.toLowerCase().includes(q) || g.label.toLowerCase().includes(q)
-              )
-            : g.models,
-        }))
-        .filter((g) => g.models.length > 0),
-    [groups, q]
-  );
-
-  const exactMatch =
-    q.length > 0 &&
-    filteredGroups.some((g) => g.models.some((m) => m.toLowerCase() === q));
-
-  const pick = (selected: string) => {
-    onChange(selected);
-    setQuery('');
-    setOpen(false);
-  };
-
-  return (
-    <div ref={containerRef} className="relative">
-      <button
-        id={id}
-        type="button"
-        role="combobox"
-        aria-expanded={open}
-        aria-haspopup="listbox"
-        onClick={() => setOpen((o) => !o)}
-        className="flex h-9 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-left font-mono text-[13px] outline-none transition-colors hover:bg-accent/40 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/40 dark:bg-background/50"
-      >
-        <span className={cn('min-w-0 flex-1 truncate', !value && 'text-muted-foreground')}>
-          {value || 'Select a model…'}
-        </span>
-        <ChevronsUpDownIcon className="size-4 shrink-0 text-muted-foreground" />
-      </button>
-
-      {open && (
-        <div
-          role="listbox"
-          className="absolute left-0 right-0 z-50 mt-1.5 overflow-hidden rounded-lg border bg-popover text-popover-foreground shadow-lg"
-        >
-          <div className="flex items-center gap-2 border-b px-2.5 py-2">
-            <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
-            <Input
-              ref={searchRef}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  const first = filteredGroups[0]?.models[0];
-                  if (first) pick(first);
-                  else if (query.trim()) pick(query.trim());
-                }
-              }}
-              placeholder="Search models or type custom ID…"
-              className="h-7 border-0 bg-transparent px-0 font-mono text-xs shadow-none focus-visible:ring-0 dark:bg-transparent"
-            />
-          </div>
-
-          <div className="max-h-72 overflow-y-auto p-1">
-            {query.trim() && !exactMatch && (
-              <button
-                type="button"
-                onClick={() => pick(query.trim())}
-                className="flex w-full items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
-              >
-                <span className="truncate">Use &ldquo;{query.trim()}&rdquo;</span>
-                <span className="shrink-0 font-sans text-[11px] text-muted-foreground">Custom</span>
-              </button>
-            )}
-
-            {filteredGroups.length === 0 ? (
-              <p className="px-3 py-4 text-center text-xs text-muted-foreground">
-                No matching models. Press Enter to use &ldquo;{query.trim()}&rdquo;.
-              </p>
-            ) : (
-              filteredGroups.map((group) => (
-                <div key={group.label} className="mb-1 last:mb-0">
-                  <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-                    <span className="truncate">{group.label}</span>
-                    {group.inRoute && (
-                      <span className="shrink-0 rounded bg-accent px-1.5 py-0.5 text-[10px] text-accent-foreground">
-                        In route
-                      </span>
-                    )}
-                  </div>
-                  {group.models.map((m) => {
-                    const selected = m === value;
-                    return (
-                      <button
-                        key={`${group.label}-${m}`}
-                        type="button"
-                        role="option"
-                        aria-selected={selected}
-                        onClick={() => pick(m)}
-                        className={cn(
-                          'flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left font-mono text-xs transition-colors hover:bg-accent hover:text-accent-foreground',
-                          selected && 'bg-accent/70 font-medium text-accent-foreground'
-                        )}
-                      >
-                        <CheckIcon
-                          className={cn('size-3.5 shrink-0', selected ? 'opacity-100' : 'opacity-0')}
-                        />
-                        <span className="min-w-0 flex-1 truncate">{m}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-    </div>
   );
 }

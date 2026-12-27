@@ -1,7 +1,8 @@
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { DEFAULT_RATE_LIMITS, type PrivacyMode, type RoutingStrategy, type VirtualApi, type VirtualApiTarget } from '@deeproute/shared';
 import { ArrowDownIcon, ArrowUpIcon, PlusIcon, Trash2Icon } from 'lucide-react';
 import { LimitsFields } from '@/components/limits-fields';
+import { SimpleModelPicker, useRefreshModels } from '@/components/model-picker';
 import { uniqueSlug } from '@/components/provider-dialog';
 import { RouteMap } from '@/components/route-map';
 import { useRouterData } from '@/components/router-data';
@@ -32,8 +33,11 @@ import { Hint } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/use-action';
 import { api, type VirtualApiInput } from '@/lib/api';
 import { plural, slugify } from '@/lib/format';
+import { upstreamModelIds } from '@/lib/models';
 import { GROUP_STRATEGIES, laneColor, STRATEGIES, STRATEGY_ORDER } from '@/lib/routing';
 import { cn } from '@/lib/utils';
+
+const NO_MODELS: string[] = [];
 
 const NEW_ROUTE: VirtualApiInput = {
   name: '',
@@ -106,7 +110,8 @@ export function VirtualApiDialog({ vapi, onClose }: { vapi?: VirtualApi; onClose
         <DialogHeader>
           <DialogTitle>{vapi ? `Edit ${vapi.name}` : 'New Virtual API'}</DialogTitle>
           <DialogDescription>
-            One OpenAI-compatible endpoint in front of as many accounts as you like.
+            Each Virtual API gets its own API key on the shared /v1 endpoint so one key controls its
+            account pool, subscription groups, and safety limits.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
@@ -132,14 +137,8 @@ export function VirtualApiDialog({ vapi, onClose }: { vapi?: VirtualApi; onClose
                   )}
                 </Field>
                 <Field
-                  label="Slug"
-                  hint={
-                    vapi && form.slug !== vapi.slug ? (
-                      <span className="text-warning">Clients calling /r/{vapi.slug}/v1 will stop working.</span>
-                    ) : (
-                      <span className="font-mono">/r/{form.slug || '…'}/v1</span>
-                    )
-                  }
+                  label="Internal slug"
+                  hint="Identifier for logs & legacy /r/<slug>/v1 alias. Clients select this Virtual API via its API key on /v1."
                 >
                   {(id) => (
                     <Input
@@ -361,6 +360,14 @@ function TargetEditor({
   onChange: (targets: VirtualApiTarget[]) => void;
 }) {
   const { accounts, providers } = useRouterData();
+  const refreshModels = useRefreshModels();
+  const catalog = useMemo(
+    () =>
+      new Map(
+        providers.data?.map((p) => [p.id, { models: upstreamModelIds(p), defaultModel: p.defaultModel }])
+      ),
+    [providers.data]
+  );
   const byId = new Map(accounts.data?.map((a) => [a.id, a]));
   const chosen = new Set(targets.map((t) => t.accountId));
   const groups = (providers.data ?? [])
@@ -398,6 +405,7 @@ function TargetEditor({
           {targets.map((t, i) => {
             const account = byId.get(t.accountId);
             const name = account?.label ?? 'Deleted account';
+            const offered = account && catalog.get(account.providerId);
             return (
               <li key={t.accountId} className="grid grid-cols-1 gap-3 rounded-lg border p-3">
                 <div className="flex items-center gap-2">
@@ -451,15 +459,20 @@ function TargetEditor({
                       onChange={(weight) => patch(i, { weight })}
                     />
                   </label>
-                  <label className="flex min-w-56 flex-1 items-center gap-2">
+                  <div className="flex min-w-56 flex-1 items-center gap-2">
                     Model
-                    <Input
-                      className="h-8 font-mono text-xs"
+                    <SimpleModelPicker
+                      aria-label={`Model for ${name}`}
+                      className="h-8 px-2 text-xs"
                       placeholder="As requested"
+                      clearLabel="As requested"
                       value={t.modelOverride ?? ''}
-                      onChange={(e) => patch(i, { modelOverride: e.target.value })}
+                      onChange={(model) => patch(i, { modelOverride: model || null })}
+                      models={offered?.models ?? NO_MODELS}
+                      defaultModel={offered?.defaultModel}
+                      onRefresh={account && (() => refreshModels(account.providerId))}
                     />
-                  </label>
+                  </div>
                   <Hint content="Skip in normal rotation. Use only when the others fail.">
                     <label className="flex items-center gap-2">
                       <Checkbox

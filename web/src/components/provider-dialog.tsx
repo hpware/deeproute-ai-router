@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useDeferredValue, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   DEFAULT_OFF_PEAK_SCHEDULE,
   DEFAULT_PROVIDER_DATA_POLICY,
@@ -13,8 +13,10 @@ import {
 } from '@deeproute/shared';
 import { ClockIcon, PlusIcon, RefreshCwIcon, SearchIcon, Trash2Icon } from 'lucide-react';
 import { LimitsFields } from '@/components/limits-fields';
+import { MODEL_WINDOW, ModelId, SimpleModelPicker } from '@/components/model-picker';
 import { useRouterData } from '@/components/router-data';
 import { Field, fromPairs, NumberInput, PairEditor, Section, SwitchField, toPairs } from '@/components/shared';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -29,13 +31,16 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useAction } from '@/hooks/use-action';
 import { api, type ProviderInput } from '@/lib/api';
-import { slugify } from '@/lib/format';
+import { formatInt, slugify } from '@/lib/format';
+import { rankModelItems, toPickerModels } from '@/lib/models';
 
 export const CATEGORY_LABELS: Record<ProviderCategory, string> = {
   'deepseek-free': 'Free tier',
   'cloud-api': 'Cloud API',
   local: 'Local',
 };
+
+const ALIAS_VALUE_LABEL = 'Provider model ID';
 
 /** Edits a provider, or creates one from a preset. */
 export function ProviderDialog({
@@ -70,32 +75,68 @@ export function ProviderDialog({
   const [modelPairs, setModelPairs] = useState(() => toPairs(initial.modelMap));
   const [headerPairs, setHeaderPairs] = useState(() => toPairs(initial.defaultHeaders));
   const [liveModels, setLiveModels] = useState<string[]>(() => existing?.discoveredModels ?? []);
+  const [modelsFetched, setModelsFetched] = useState(false);
+  const [aliasNote, setAliasNote] = useState<string | null>(null);
+  const modelsRef = useRef<HTMLDivElement>(null);
   const [modelSearch, setModelSearch] = useState('');
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probing, runProbe] = useAction();
   const [busy, run] = useAction();
 
+  /** Lists what the form's endpoint offers. Nothing is stored until Save. */
+  const probeModels = async (): Promise<string | null> => {
+    const res = await api.probeModelsUrl({
+      baseUrl: form.baseUrl,
+      providerId: existing?.id,
+      preset: form.preset,
+      category: form.category,
+      headers: fromPairs(headerPairs),
+    });
+    if (!res.reachable) return res.error || 'Could not fetch models from endpoint';
+    setLiveModels(res.models);
+    setModelsFetched(true);
+    setProbeError(null);
+    return null;
+  };
+
   const fetchLiveModels = () =>
     void runProbe(async () => {
       setProbeError(null);
-      const res = await api.probeModelsUrl({
-        baseUrl: form.baseUrl,
-        providerId: existing?.id,
-        preset: form.preset,
-        category: form.category,
-        headers: fromPairs(headerPairs),
-      });
-      if (!res.reachable) {
-        setProbeError(res.error || 'Could not fetch models from endpoint');
-        throw new Error(res.error || 'Could not fetch models from endpoint');
-      }
-      setLiveModels(res.models);
-      if (existing) await providers.refresh();
+      const error = await probeModels();
+      if (!error) return;
+      setProbeError(error);
+      throw new Error(error);
     }, 'Fetched live models');
 
-  const filteredLiveModels = liveModels.filter(
-    (m) => !modelSearch.trim() || m.toLowerCase().includes(modelSearch.trim().toLowerCase())
-  );
+  /** Points at the row an alias click made or found, so it is never silently overwritten. */
+  const focusAlias = (index: number) =>
+    requestAnimationFrame(() => {
+      const input = modelsRef.current?.querySelector<HTMLInputElement>(
+        `[aria-label="${ALIAS_VALUE_LABEL} ${index + 1}"]`
+      );
+      input?.focus();
+      input?.scrollIntoView({ block: 'nearest' });
+    });
+
+  const addAlias = (model: string) => {
+    const key = model.split('/').pop() ?? model;
+    let index = modelPairs.findIndex((p) => p.value.trim() === model);
+    setAliasNote(null);
+    if (index === -1) index = modelPairs.findIndex((p) => p.key.trim() === key);
+    if (index === -1) {
+      index = modelPairs.length;
+      setModelPairs([...modelPairs, { key, value: model }]);
+    } else if (!modelPairs[index]!.value.trim()) {
+      setModelPairs(modelPairs.map((p, i) => (i === index ? { ...p, value: model } : p)));
+    } else if (modelPairs[index]!.value.trim() !== model) {
+      setAliasNote(
+        `“${key}” already points to ${modelPairs[index]!.value}. Change that row, or rename it and add this alias again.`
+      );
+    }
+    focusAlias(index);
+  };
+
+  const cannotProbe = !form.baseUrl || (!existing && form.baseUrl.includes('{accountId}'));
 
   const limits: RateLimitConfig = form.limits ?? DEFAULT_RATE_LIMITS;
   const dataPolicy: ProviderDataPolicy = form.dataPolicy ?? DEFAULT_PROVIDER_DATA_POLICY;
@@ -111,7 +152,9 @@ export function ProviderDialog({
     e.preventDefault();
     const input: ProviderInput = {
       ...form,
+      defaultModel: form.defaultModel.trim(),
       modelMap: fromPairs(modelPairs),
+      ...(modelsFetched ? { discoveredModels: liveModels } : {}),
       defaultHeaders: fromPairs(headerPairs),
       limits,
       dataPolicy: { ...dataPolicy, notes: dataPolicy.notes?.trim() || null },
@@ -215,12 +258,21 @@ export function ProviderDialog({
               <div className="flex flex-wrap items-end gap-2">
                 <Field label="Default model (optional)" className="min-w-0 flex-1">
                   {(id) => (
-                    <Input
+                    <SimpleModelPicker
                       id={id}
                       placeholder="Pass through requested model"
-                      className="font-mono text-[13px]"
+                      clearLabel="Pass through requested model"
                       value={form.defaultModel}
-                      onChange={(e) => set({ defaultModel: e.target.value })}
+                      onChange={(defaultModel) => set({ defaultModel })}
+                      models={liveModels}
+                      onRefresh={
+                        cannotProbe
+                          ? undefined
+                          : async () => {
+                              const error = await probeModels();
+                              return error ? [error] : [];
+                            }
+                      }
                     />
                   )}
                 </Field>
@@ -228,7 +280,7 @@ export function ProviderDialog({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={probing || !form.baseUrl || (!existing && form.baseUrl.includes('{accountId}'))}
+                  disabled={probing || cannotProbe}
                   onClick={fetchLiveModels}
                 >
                   <RefreshCwIcon className={probing ? 'animate-spin' : ''} /> Fetch live models
@@ -252,66 +304,44 @@ export function ProviderDialog({
                       <SearchIcon className="pointer-events-none absolute top-2 left-2.5 size-3.5 text-muted-foreground" />
                       <Input
                         type="search"
+                        aria-label="Filter live models"
                         placeholder="Filter (e.g. deepseek)"
                         className="h-7 pl-8 text-xs"
                         value={modelSearch}
                         onChange={(e) => setModelSearch(e.target.value)}
+                        // Enter would otherwise save the whole form.
+                        onKeyDown={(e) => e.key === 'Enter' && e.preventDefault()}
                       />
                     </div>
                   </div>
-                  <div className="flex max-h-40 flex-col gap-1 overflow-y-auto pr-1">
-                    {filteredLiveModels.slice(0, 50).map((m) => (
-                      <div
-                        key={m}
-                        className="flex items-center justify-between gap-2 rounded px-2 py-1 text-xs hover:bg-accent/50"
-                      >
-                        <span className="truncate font-mono">{m}</span>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="h-6 px-2 text-[11px]"
-                            onClick={() => set({ defaultModel: m })}
-                          >
-                            Set default
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="h-6 px-2 text-[11px]"
-                            onClick={() =>
-                              setModelPairs((prev) => [
-                                ...prev,
-                                { key: m.split('/').pop() ?? m, value: m },
-                              ])
-                            }
-                          >
-                            <PlusIcon className="size-3" /> Alias
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
-                    {filteredLiveModels.length === 0 && (
-                      <p className="py-2 text-center text-xs text-muted-foreground">No matching models</p>
-                    )}
-                    {filteredLiveModels.length > 50 && (
-                      <p className="py-1 text-center text-[11px] text-muted-foreground">
-                        Showing first 50 of {filteredLiveModels.length} — type above to narrow
-                      </p>
-                    )}
-                  </div>
+                  <LiveModelList
+                    models={liveModels}
+                    query={modelSearch}
+                    defaultModel={form.defaultModel}
+                    aliased={new Set(modelPairs.map((p) => p.value.trim()))}
+                    onSetDefault={(defaultModel) => set({ defaultModel })}
+                    onAlias={addAlias}
+                  />
                 </div>
               )}
 
-              <PairEditor
-                pairs={modelPairs}
-                onChange={setModelPairs}
-                keyLabel="Requested model"
-                valueLabel="Provider model ID"
-                addLabel="Add model alias"
-              />
+              {aliasNote && (
+                <p role="status" className="text-xs text-warning">
+                  {aliasNote}
+                </p>
+              )}
+              <div ref={modelsRef}>
+                <PairEditor
+                  pairs={modelPairs}
+                  onChange={(pairs) => {
+                    setAliasNote(null);
+                    setModelPairs(pairs);
+                  }}
+                  keyLabel="Requested model"
+                  valueLabel={ALIAS_VALUE_LABEL}
+                  addLabel="Add model alias"
+                />
+              </div>
               {modelPairs.length > 0 && (
                 <div>
                   <Button
@@ -319,7 +349,10 @@ export function ProviderDialog({
                     variant="ghost"
                     size="sm"
                     className="h-7 px-2 text-xs text-muted-foreground"
-                    onClick={() => setModelPairs([])}
+                    onClick={() => {
+                      setAliasNote(null);
+                      setModelPairs([]);
+                    }}
                   >
                     <Trash2Icon className="size-3.5" /> Clear all aliases
                   </Button>
@@ -502,6 +535,72 @@ export function ProviderDialog({
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function LiveModelList({
+  models,
+  query,
+  defaultModel,
+  aliased,
+  onSetDefault,
+  onAlias,
+}: {
+  models: string[];
+  query: string;
+  defaultModel: string;
+  aliased: Set<string>;
+  onSetDefault: (model: string) => void;
+  onAlias: (model: string) => void;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const deferredQuery = useDeferredValue(query);
+  const items = useMemo(() => toPickerModels(models), [models]);
+  const matches = useMemo(() => rankModelItems(items, deferredQuery), [items, deferredQuery]);
+  const shown = showAll ? matches : matches.slice(0, MODEL_WINDOW);
+
+  return (
+    <div className="flex max-h-56 flex-col gap-1 overflow-y-auto pr-1">
+      {shown.map(({ id }) => (
+        <div
+          key={id}
+          className="flex items-center gap-2 rounded px-2 py-1 text-xs hover:bg-accent/50"
+        >
+          <ModelId id={id} className="flex-1" />
+          <div className="flex shrink-0 items-center gap-1">
+            {aliased.has(id) && <Badge variant="outline">Aliased</Badge>}
+            {id === defaultModel ? (
+              <Badge variant="outline">Default</Badge>
+            ) : (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => onSetDefault(id)}
+              >
+                Set default
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => onAlias(id)}
+            >
+              <PlusIcon className="size-3" /> Alias
+            </Button>
+          </div>
+        </div>
+      ))}
+      {matches.length === 0 && (
+        <p className="py-2 text-center text-xs text-muted-foreground">No matching models</p>
+      )}
+      {shown.length < matches.length && (
+        <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setShowAll(true)}>
+          Show all {formatInt(matches.length)}
+        </Button>
+      )}
+    </div>
   );
 }
 

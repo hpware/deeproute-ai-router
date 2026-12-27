@@ -61,20 +61,53 @@ function resolveVirtualApi(
   };
 }
 
-function buildModelsList(store: RouterDatabase) {
-  const providers = store.listProviders().filter((p) => p.enabled);
-  const modelIds = new Set<string>([
-    'deepseek-chat',
-    'deepseek-reasoner',
-    'deepseek-r1',
-    'deepseek-v3',
-    'deepseek-v4.1-flash',
-    'deepseek-v4.1-flash-train',
-  ]);
+function buildModelsList(store: RouterDatabase, vapi?: VirtualApi | null) {
+  const allProviders = store.listProviders().filter((p) => p.enabled);
+  let providers = allProviders;
+  const extraModels = new Set<string>();
+
+  if (vapi) {
+    const accounts = store.listAccounts().filter((a) => a.enabled);
+    const accountMap = new Map(accounts.map((a) => [a.id, a]));
+    const providerMap = new Map(allProviders.map((p) => [p.id, p]));
+    const scopedProviderIds = new Set<string>();
+
+    const attachedGroups = (vapi.groupIds ?? [])
+      .map((id) => store.getSubscriptionGroup(id))
+      .filter((g): g is NonNullable<typeof g> => Boolean(g && g.enabled));
+
+    for (const g of attachedGroups) {
+      for (const accId of g.accountIds) {
+        const acc = accountMap.get(accId);
+        if (!acc || !providerMap.has(acc.providerId)) continue;
+        scopedProviderIds.add(acc.providerId);
+        if (acc.modelOverride) extraModels.add(acc.modelOverride);
+      }
+    }
+
+    for (const t of vapi.targets) {
+      const acc = accountMap.get(t.accountId);
+      if (!acc || !providerMap.has(acc.providerId)) continue;
+      scopedProviderIds.add(acc.providerId);
+      if (t.modelOverride) extraModels.add(t.modelOverride);
+      if (acc.modelOverride) extraModels.add(acc.modelOverride);
+    }
+
+    if (scopedProviderIds.size > 0) {
+      providers = allProviders.filter((p) => scopedProviderIds.has(p.id));
+    } else if (attachedGroups.length === 0 && vapi.targets.length === 0) {
+      const cloud = allProviders.filter((p) => !p.isLocal);
+      providers = cloud.length > 0 ? cloud : allProviders;
+    } else {
+      providers = [];
+    }
+  }
+
+  const modelIds = new Set<string>(extraModels);
   for (const p of providers) {
-    if (p.defaultModel) modelIds.add(p.defaultModel);
-    for (const k of Object.keys(p.modelMap)) modelIds.add(k);
     for (const m of p.discoveredModels) modelIds.add(m);
+    for (const k of Object.keys(p.modelMap)) modelIds.add(k);
+    if (p.defaultModel) modelIds.add(p.defaultModel);
   }
   const nowSec = Math.floor(Date.now() / 1000);
   return {
@@ -113,14 +146,28 @@ export function registerOpenAIRoutes(
   };
 
   // Standard OpenAI, Anthropic (/v1/messages), and Codex Responses (/v1/responses) paths
-  app.get('/v1/models', async () => buildModelsList(store));
+  // Virtual API selection is controlled by the caller's API key (Authorization: Bearer or x-api-key).
+  app.get('/v1/models', async (req, reply) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      const resolved = resolveVirtualApi(store, req);
+      if (!resolved.vapi) {
+        return reply.status(resolved.errorStatus ?? 401).send({
+          error: { message: resolved.errorMessage, type: 'authentication_error' },
+        });
+      }
+      return buildModelsList(store, resolved.vapi);
+    }
+    const openRoute = store.listVirtualApis().find((v) => v.enabled && !v.requireAuth);
+    return buildModelsList(store, openRoute ?? null);
+  });
   app.post('/v1/chat/completions', async (req, reply) => handle(req, reply, '/chat/completions'));
   app.post('/v1/completions', async (req, reply) => handle(req, reply, '/completions'));
   app.post('/v1/embeddings', async (req, reply) => handle(req, reply, '/embeddings'));
   app.post('/v1/messages', async (req, reply) => handle(req, reply, '/messages'));
   app.post('/v1/responses', async (req, reply) => handle(req, reply, '/responses'));
 
-  // Named Virtual API slug paths (/r/:slug/v1/*)
+  // Legacy named Virtual API slug paths (/r/:slug/v1/*) kept for backwards compatibility
   app.get('/r/:slug/v1/models', async (req, reply) => {
     const { slug } = req.params as { slug: string };
     const resolved = resolveVirtualApi(store, req, slug);
@@ -129,7 +176,7 @@ export function registerOpenAIRoutes(
         error: { message: resolved.errorMessage, type: 'authentication_error' },
       });
     }
-    return buildModelsList(store);
+    return buildModelsList(store, resolved.vapi);
   });
 
   app.post('/r/:slug/v1/chat/completions', async (req, reply) => {

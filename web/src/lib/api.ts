@@ -125,6 +125,8 @@ export interface ProviderInput {
   baseUrl: string;
   defaultModel: string;
   modelMap: Record<string, string>;
+  /** Send only after fetching a new list; leaving it out keeps the stored one. */
+  discoveredModels?: string[];
   defaultHeaders: Record<string, string>;
   supportsStreaming: boolean;
   isLocal: boolean;
@@ -486,7 +488,10 @@ function readServedBy(headers: Headers): ServedBy | null {
 }
 
 export async function sendChat(req: ChatRequest): Promise<void> {
-  const res = await fetch(`/r/${seg(req.slug)}/v1/chat/completions`, {
+  const endpoint = req.apiKey
+    ? '/v1/chat/completions'
+    : `/r/${seg(req.slug)}/v1/chat/completions`;
+  const res = await fetch(endpoint, {
     method: 'POST',
     signal: req.signal,
     headers: {

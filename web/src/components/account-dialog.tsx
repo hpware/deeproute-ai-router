@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { DEFAULT_RATE_LIMITS, type Account, type Provider } from '@deeproute/shared';
 import { LimitsFields } from '@/components/limits-fields';
+import { SimpleModelPicker, useRefreshModels } from '@/components/model-picker';
 import { useRouterData } from '@/components/router-data';
 import { Field, fromPairs, NumberInput, PairEditor, Section, SwitchField, toPairs } from '@/components/shared';
 import { Button } from '@/components/ui/button';
@@ -18,6 +19,7 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useAction } from '@/hooks/use-action';
 import { api } from '@/lib/api';
+import { upstreamModelIds } from '@/lib/models';
 
 const NO_PIN = 'none';
 
@@ -30,7 +32,11 @@ export function AccountDialog({
   account?: Account;
   onClose: () => void;
 }) {
-  const { accounts, egress } = useRouterData();
+  const { accounts, egress, providers } = useRouterData();
+  const refreshModels = useRefreshModels();
+  // The prop is a snapshot from when the dialog opened; a refresh lands in the shared list.
+  const liveProvider = providers.data?.find((p) => p.id === provider.id) ?? provider;
+  const models = useMemo(() => upstreamModelIds(liveProvider), [liveProvider]);
   const siblings = accounts.data?.filter((a) => a.providerId === provider.id).length ?? 0;
   const [label, setLabel] = useState(account?.label ?? `${provider.name} #${siblings + 1}`);
   const [apiKey, setApiKey] = useState('');
@@ -212,12 +218,15 @@ export function AccountDialog({
                   hint="Always use this model ID here, whatever the client asks for."
                 >
                   {(id) => (
-                    <Input
+                    <SimpleModelPicker
                       id={id}
-                      className="font-mono text-[13px]"
-                      placeholder="Use the provider’s model map"
+                      placeholder="As requested"
+                      clearLabel="As requested"
                       value={modelOverride}
-                      onChange={(e) => setModelOverride(e.target.value)}
+                      onChange={setModelOverride}
+                      models={models}
+                      defaultModel={liveProvider.defaultModel}
+                      onRefresh={() => refreshModels(provider.id)}
                     />
                   )}
                 </Field>

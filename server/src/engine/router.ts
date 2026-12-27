@@ -44,6 +44,9 @@ function isProviderModelMatch(
   if (target?.modelOverride || account.modelOverride) return true;
   const stripped = req.replace(/-(no-train|private|train)$/i, '');
   if (provider.modelMap[req] || (stripped && provider.modelMap[stripped])) return true;
+  if (provider.defaultModel && (provider.defaultModel === req || (stripped && provider.defaultModel === stripped))) {
+    return true;
+  }
   if (
     provider.discoveredModels.includes(req) ||
     (stripped && provider.discoveredModels.includes(stripped))

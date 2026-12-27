@@ -2250,4 +2250,101 @@ describe('DeepRoute AI Router End-to-End', () => {
     assert.equal(r2.headers.get('x-deeproute-account'), 'NVIDIA-Match');
     assert.equal(r2.headers.get('x-deeproute-attempts'), '2');
   });
+
+  it('routes unified /v1/models and /v1/chat/completions strictly by API key (Virtual API key controls routing)', async () => {
+    upstreamA.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_key_a',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'from key A' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        })
+      );
+    });
+    upstreamB.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_key_b',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'from key B' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        })
+      );
+    });
+
+    const provKeyA = ctx.store.createProvider({
+      name: 'Key-Scoped Provider A',
+      slug: 'key-scoped-a',
+      category: 'cloud-api',
+      preset: 'custom',
+      baseUrl: `${upstreamA.url}/v1`,
+      defaultModel: '',
+    });
+    ctx.store.updateProvider(provKeyA.id, { discoveredModels: ['model-only-on-a'] });
+
+    const provKeyB = ctx.store.createProvider({
+      name: 'Key-Scoped Provider B',
+      slug: 'key-scoped-b',
+      category: 'cloud-api',
+      preset: 'custom',
+      baseUrl: `${upstreamB.url}/v1`,
+      defaultModel: '',
+    });
+    ctx.store.updateProvider(provKeyB.id, { discoveredModels: ['model-only-on-b'] });
+
+    const accA = ctx.store.createAccount({ providerId: provKeyA.id, label: 'KeyA-Acct', apiKey: 'sk-a' });
+    const accB = ctx.store.createAccount({ providerId: provKeyB.id, label: 'KeyB-Acct', apiKey: 'sk-b' });
+
+    const vapiA = ctx.store.createVirtualApi({
+      name: 'Key A Pool',
+      slug: 'key-a-pool',
+      targets: [{ accountId: accA.id, weight: 1, order: 0 }],
+      fallbackToLocal: false,
+    });
+    const vapiB = ctx.store.createVirtualApi({
+      name: 'Key B Pool',
+      slug: 'key-b-pool',
+      targets: [{ accountId: accB.id, weight: 1, order: 0 }],
+      fallbackToLocal: false,
+    });
+
+    // Same URL (/v1/models), different API keys -> scoped model lists
+    const mA = (await (
+      await fetch(`${routerUrl}/v1/models`, { headers: { Authorization: `Bearer ${vapiA.apiKey}` } })
+    ).json()) as { data: Array<{ id: string }> };
+    assert.deepEqual(
+      mA.data.map((m) => m.id),
+      ['model-only-on-a']
+    );
+
+    const mB = (await (
+      await fetch(`${routerUrl}/v1/models`, { headers: { 'x-api-key': vapiB.apiKey } })
+    ).json()) as { data: Array<{ id: string }> };
+    assert.deepEqual(
+      mB.data.map((m) => m.id),
+      ['model-only-on-b']
+    );
+
+    // Same URL (/v1/chat/completions), different API keys -> routed strictly to each key's Virtual API
+    const cA = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiA.apiKey}` },
+      body: JSON.stringify({ model: 'model-only-on-a', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(cA.status, 200);
+    assert.equal(cA.headers.get('x-deeproute-account'), 'KeyA-Acct');
+
+    const cB = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': vapiB.apiKey },
+      body: JSON.stringify({ model: 'model-only-on-b', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(cB.status, 200);
+    assert.equal(cB.headers.get('x-deeproute-account'), 'KeyB-Acct');
+  });
 });

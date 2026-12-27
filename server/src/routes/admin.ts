@@ -121,6 +121,7 @@ const providerCreateSchema = z.object({
     ),
   defaultModel: z.string().max(200).optional().default(''),
   modelMap: z.record(z.string(), z.string()).optional(),
+  discoveredModels: z.array(z.string().max(240)).max(2000).optional(),
   defaultHeaders: z.record(z.string(), z.string()).optional(),
   supportsStreaming: z.boolean().optional(),
   isLocal: z.boolean().optional(),
@@ -388,14 +389,7 @@ export function registerAdminRoutes(
 
   app.get('/api/models', async () => {
     const providers = store.listProviders().filter((p) => p.enabled);
-    const allModels = new Set<string>([
-      'deepseek-chat',
-      'deepseek-reasoner',
-      'deepseek-r1',
-      'deepseek-v3',
-      'deepseek-v4.1-flash',
-      'deepseek-v4.1-flash-train',
-    ]);
+    const allModels = new Set<string>();
     const byProvider = providers.map((p) => {
       if (p.defaultModel) allModels.add(p.defaultModel);
       for (const alias of Object.keys(p.modelMap)) allModels.add(alias);
@@ -444,31 +438,48 @@ export function registerAdminRoutes(
       apiKey?: string;
       headers?: Record<string, string>;
     };
-    if (body.providerId) {
-      const provider = store.getProvider(body.providerId);
-      if (provider) {
-        const effectiveProvider =
-          body.category && body.category !== provider.category
-            ? { ...provider, category: body.category as typeof provider.category }
-            : provider;
-        const res = await discoverLocalModels(store, effectiveProvider, egress);
-        return res;
-      }
+
+    const existingProvider = body.providerId ? store.getProvider(body.providerId) : null;
+    // Only use saved discoverLocalModels when no custom baseUrl/headers were supplied in the form
+    if (existingProvider && !body.baseUrl) {
+      return discoverLocalModels(store, existingProvider, egress);
     }
-    if (!body.baseUrl || typeof body.baseUrl !== 'string') {
+
+    const baseUrl = body.baseUrl?.trim() || existingProvider?.baseUrl;
+    if (!baseUrl) {
       return reply.status(400).send({ error: 'baseUrl is required' });
     }
-    const headers: Record<string, string> = { ...(body.headers ?? {}) };
-    if (body.apiKey?.trim()) {
-      headers.Authorization = `Bearer ${body.apiKey.trim()}`;
+
+    // Pull saved account credentials/egress for auth when probing an edited existing provider,
+    // WITHOUT mutating the DB until the user clicks Save.
+    const accounts = existingProvider
+      ? store.listAccounts().filter((a) => a.providerId === existingProvider.id && a.enabled)
+      : [];
+    const authAccount = accounts.find((a) => a.apiKey) ?? accounts[0] ?? null;
+
+    const headers: Record<string, string> = {
+      ...(body.headers ?? existingProvider?.defaultHeaders ?? {}),
+      ...(authAccount?.customHeaders ?? {}),
+    };
+    const token = body.apiKey?.trim() || authAccount?.apiKey;
+    if (token && !headers.Authorization && !headers.authorization) {
+      headers.Authorization = `Bearer ${token}`;
     }
+
+    const egressProfile =
+      existingProvider && !existingProvider.isLocal && authAccount?.egressProfileId
+        ? store.getEgressProfile(authAccount.egressProfileId)
+        : null;
+
+    const effectiveCategory = body.category ?? existingProvider?.category;
     return probeModelsAtUrl({
-      baseUrl: body.baseUrl,
-      preset: body.preset,
-      freeOnly: body.freeOnly ?? body.category === 'deepseek-free',
-      externalAccountId: body.externalAccountId,
+      baseUrl,
+      preset: body.preset ?? existingProvider?.preset,
+      freeOnly: body.freeOnly ?? effectiveCategory === 'deepseek-free',
+      externalAccountId: body.externalAccountId ?? authAccount?.externalAccountId,
       headers,
       egress,
+      egressProfile,
     });
   });
 

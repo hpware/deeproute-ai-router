@@ -23,7 +23,7 @@ export default function VirtualApisPage() {
     <>
       <PageHeader
         title="Virtual APIs"
-        description="Each one is an OpenAI-compatible endpoint with its own key, account pool and routing rule."
+        description="Every Virtual API shares one unified /v1 endpoint — the API key you pass in Authorization: Bearer or x-api-key selects which pool, subscription groups, and privacy limits handle the request."
       >
         <Button onClick={() => setEditing('new')}>
           <PlusIcon /> New Virtual API
@@ -60,7 +60,7 @@ function VirtualApiCard({ vapi, onEdit }: { vapi: VirtualApi; onEdit: () => void
       await virtualApis.refresh();
     }, message);
 
-  const baseUrl = `${resolvePublicOrigin(health.data)}/r/${vapi.slug}/v1`;
+  const baseUrl = `${resolvePublicOrigin(health.data)}/v1`;
   const strategy =
     vapi.strategy === 'alternating'
       ? vapi.alternateEvery === 1

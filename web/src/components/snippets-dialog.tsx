@@ -13,24 +13,24 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { resolvePublicOrigin } from '@/lib/api';
 
 function buildSnippets(vapi: VirtualApi, key: string, origin: string) {
-  const baseUrl = `${origin}/r/${vapi.slug}/v1`;
-  const claudeBaseUrl = `${origin}/r/${vapi.slug}`;
-  const auth = vapi.requireAuth ? ` \\\n  -H "Authorization: Bearer ${key}"` : '';
+  const baseUrl = `${origin}/v1`;
+  const claudeBaseUrl = origin;
+  const auth = ` \\\n  -H "Authorization: Bearer ${key}"`;
   return {
     curl: `curl ${baseUrl}/chat/completions \\
   -H "Content-Type: application/json"${auth} \\
   -d '{
-    "model": "deepseek-r1",
+    "model": "gpt-5.3-codex",
     "messages": [{ "role": "user", "content": "Hello" }]
   }'`,
-    claudeCode: `# Point Claude Code at DeepRoute (/v1/messages + Claude Subs group)
+    claudeCode: `# Point Claude Code at DeepRoute — API key selects "${vapi.name}"
 export ANTHROPIC_BASE_URL="${claudeBaseUrl}"
-export ANTHROPIC_AUTH_TOKEN="${vapi.requireAuth ? key : 'not-needed'}"
+export ANTHROPIC_AUTH_TOKEN="${key}"
 
 claude`,
-    codexCli: `# Point Codex / OpenAI Responses clients at DeepRoute (/v1/responses + GPT Subs group)
+    codexCli: `# Point Codex / OpenAI Responses clients at DeepRoute — API key selects "${vapi.name}"
 export OPENAI_BASE_URL="${baseUrl}"
-export OPENAI_API_KEY="${vapi.requireAuth ? key : 'not-needed'}"
+export OPENAI_API_KEY="${key}"
 
 curl ${baseUrl}/responses \\
   -H "Content-Type: application/json"${auth} \\
@@ -42,11 +42,11 @@ curl ${baseUrl}/responses \\
 
 const client = new OpenAI({
   baseURL: '${baseUrl}',
-  apiKey: '${vapi.requireAuth ? key : 'not-needed'}',
+  apiKey: '${key}', // selects "${vapi.name}"
 });
 
 const stream = await client.chat.completions.create({
-  model: 'deepseek-r1',
+  model: 'gpt-5.3-codex',
   messages: [{ role: 'user', content: 'Hello' }],
   stream: true,
 });
@@ -58,11 +58,11 @@ for await (const chunk of stream) {
 
 client = OpenAI(
     base_url="${baseUrl}",
-    api_key="${vapi.requireAuth ? key : 'not-needed'}",
+    api_key="${key}",  # selects "${vapi.name}"
 )
 
 reply = client.chat.completions.create(
-    model="deepseek-r1",
+    model="gpt-5.3-codex",
     messages=[{"role": "user", "content": "Hello"}],
 )
 print(reply.choices[0].message.content)`,
@@ -90,9 +90,8 @@ export function SnippetsDialog({ vapi, onClose }: { vapi: VirtualApi; onClose: (
         <DialogHeader>
           <DialogTitle>Call {vapi.name}</DialogTitle>
           <DialogDescription>
-            {vapi.requireAuth
-              ? 'The key is hidden here. Copying includes the full key.'
-              : 'This route needs no key.'}
+            All Virtual APIs use the shared <code className="font-mono text-xs">/v1</code> endpoint; this
+            key selects {vapi.name}. The key is masked below — copying includes the full key.
           </DialogDescription>
         </DialogHeader>
         <DialogBody>

@@ -51,10 +51,11 @@ export function DialogHeader({ className, ...props }: ComponentProps<'div'>) {
 
 /**
  * Scrolling middle section; keeps the header and footer in view on long forms.
+ * relative keeps Radix's hidden form inputs in here, or they make the whole dialog scrollable.
  * grid-cols-1 lets a grid body shrink below its widest child instead of scrolling sideways.
  */
 export function DialogBody({ className, ...props }: ComponentProps<'div'>) {
-  return <div className={cn('min-h-0 flex-1 grid-cols-1 overflow-y-auto p-5', className)} {...props} />;
+  return <div className={cn('relative min-h-0 flex-1 grid-cols-1 overflow-y-auto p-5', className)} {...props} />;
 }
 
 export function DialogFooter({ className, ...props }: ComponentProps<'div'>) {
