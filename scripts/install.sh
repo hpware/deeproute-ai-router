@@ -89,14 +89,14 @@ case "$MODE" in
 esac
 
 if [ "${BUILD_LOCAL:-0}" = "1" ]; then
-  docker compose "$@" up -d --build
+  docker compose "$@" up -d --build --force-recreate
 else
   echo "Pulling latest image from GHCR (falls back to local build if private/unavailable)..."
   if docker compose "$@" pull; then
     docker compose "$@" up -d --no-build
   else
-    echo "GHCR pull unavailable (if private, run: docker login ghcr.io). Starting with local build/image..."
-    docker compose "$@" up -d
+    echo "GHCR pull unavailable (if private, run: docker login ghcr.io). Rebuilding locally from git checkout..."
+    docker compose "$@" up -d --build
   fi
 fi
 
