@@ -53,6 +53,7 @@ function isRetryableStatus(statusCode: number): boolean {
     statusCode === 403 ||
     statusCode === 404 ||
     statusCode === 408 ||
+    statusCode === 410 ||
     statusCode === 429 ||
     statusCode >= 500
   );
@@ -67,7 +68,26 @@ function isModelUnavailable400(errorBody: string): boolean {
     lower.includes('does not exist') ||
     lower.includes('no such model') ||
     lower.includes('unknown model') ||
-    lower.includes('is not a valid model')
+    lower.includes('invalid model') ||
+    lower.includes('is not a valid model') ||
+    lower.includes('model is not supported')
+  );
+}
+
+/**
+ * Distinguishes model/tier-specific HTTP 403 rejections (e.g. Cloudflare Workers Free plan
+ * blocking a paid-only model) from account-wide auth/key 403 failures, so requesting one
+ * unavailable model never puts a healthy account into a 5-minute cooldown.
+ */
+function isModelRestricted403(errorBody: string): boolean {
+  const lower = errorBody.toLowerCase();
+  return (
+    lower.includes('not available on the') ||
+    lower.includes('not available on your') ||
+    lower.includes('does not have access to model') ||
+    lower.includes('model_not_found') ||
+    lower.includes('no access to model') ||
+    lower.includes('upgrade to access this model')
   );
 }
 
@@ -292,9 +312,15 @@ export class ProxyExecutor {
         lastError = outcome.errorMessage;
         lastStatus = outcome.statusCode;
         skippedReasons.push(`${activeCandidate.account.label}:HTTP_${outcome.statusCode}`);
-        // HTTP 404 or model-decommissioned/not-found 400 fails over to the next candidate
-        // without opening the account's circuit breaker or cooling it down for other models.
-        if (outcome.statusCode !== 404 && outcome.statusCode !== 400) {
+        // HTTP 404/410, model-decommissioned/not-found 400, or plan-restricted-model 403
+        // fails over to the next candidate without opening the account's circuit breaker
+        // or cooling it down for other valid models.
+        const isModelOnlyRejection =
+          outcome.statusCode === 404 ||
+          outcome.statusCode === 410 ||
+          outcome.statusCode === 400 ||
+          (outcome.statusCode === 403 && isModelRestricted403(outcome.errorMessage));
+        if (!isModelOnlyRejection) {
           const effectiveFailureConfig =
             activeCandidate.groupCooldownMs && activeCandidate.groupCooldownMs > 0
               ? { ...globalConfig, rateLimitCooldownMs: activeCandidate.groupCooldownMs }
@@ -564,6 +590,31 @@ export class ProxyExecutor {
                   candidate.egressProfile?.lastObservedIp ||
                   candidate.egressProfile?.bindIp ||
                   'direct';
+                this.telemetry.record({
+                  requestId,
+                  timestamp: new Date().toISOString(),
+                  virtualApiId: vapi.id,
+                  virtualApiSlug: vapi.slug,
+                  providerId: candidate.provider.id,
+                  providerName: candidate.provider.name,
+                  accountId: candidate.account.id,
+                  accountLabel: candidate.account.label,
+                  egressProfileId: candidate.egressProfile?.id ?? null,
+                  egressName,
+                  requestedModel,
+                  upstreamModel: candidate.upstreamModel,
+                  statusCode: 400,
+                  promptTokens: 0,
+                  completionTokens: 0,
+                  totalTokens: 0,
+                  latencyMs: Date.now() - startedAt,
+                  ttftMs: null,
+                  stream: isStream,
+                  attempts: attemptsMade,
+                  failoverReason: skippedReasons.join(', ') || null,
+                  errorMessage: errText.slice(0, 500) || 'Upstream returned HTTP 400',
+                  isLocal: candidate.provider.isLocal,
+                });
                 reply.status(400);
                 reply.header('Content-Type', upstreamRes.headers['content-type'] || 'application/json');
                 reply.header('x-deeproute-request-id', requestId);

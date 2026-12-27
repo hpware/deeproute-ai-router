@@ -237,13 +237,15 @@ export function buildRouteModels(
     const lists = (c: Candidate) => listsModel(c.catalog, id) || listsModel(c.catalog, stripped);
     let active = primary.filter(allowed);
     let unmatched: Candidate[] = [];
-    if (active.length > 1) {
+    if (active.length > 0) {
       const matched = active.filter(
         (c) => c.override !== null || lists(c) || matchesNamespace(id, c.catalog.provider)
       );
       if (matched.length > 0 && matched.length < active.length) {
         if (!isStrictNamespace(id)) unmatched = active.filter((c) => !matched.includes(c));
         active = matched;
+      } else if (matched.length === 0 && isStrictNamespace(id)) {
+        active = [];
       }
     }
 

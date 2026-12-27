@@ -2716,4 +2716,118 @@ describe('DeepRoute AI Router End-to-End', () => {
       await splitCtx.close();
     }
   });
+
+  it('fails over cleanly on HTTP 410 Gone, 400 invalid model ID, and plan-restricted 403 without cooling down the account, and never sprays strict namespaces when owner is filtered', async () => {
+    // 1. HTTP 410 Gone (NVIDIA NIM EOL) fails over to backup without opening circuit breaker
+    upstreamA.setBehavior((_req, _body, res) => {
+      res.writeHead(410, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 410, detail: 'Model has reached its end of life' }));
+    });
+    upstreamB.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_410_ok',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'recovered after 410' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        })
+      );
+    });
+
+    const prov410A = ctx.store.createProvider({
+      name: 'EOL-410-Prov',
+      slug: 'eol-410-prov',
+      category: 'cloud-api',
+      preset: 'nvidia-nim',
+      baseUrl: `${upstreamA.url}/v1`,
+      defaultModel: '',
+      modelMap: { 'deepseek-v4.1-flash': 'deepseek-ai/deepseek-v4.1-flash' },
+    });
+    const prov410B = ctx.store.createProvider({
+      name: 'Live-Backup-Prov',
+      slug: 'live-backup-prov',
+      category: 'cloud-api',
+      preset: 'opencode-go',
+      baseUrl: `${upstreamB.url}/v1`,
+      defaultModel: '',
+    });
+    ctx.store.updateProvider(prov410B.id, { discoveredModels: ['deepseek-v4.1-flash'] });
+
+    const acc410A = ctx.store.createAccount({ providerId: prov410A.id, label: 'EOL-Acct-A', apiKey: 'sk-a', priority: 1 });
+    const acc410B = ctx.store.createAccount({ providerId: prov410B.id, label: 'Live-Acct-B', apiKey: 'sk-b', priority: 2 });
+
+    const vapi410 = ctx.store.createVirtualApi({
+      name: '410 Failover Route',
+      slug: 'failover-410',
+      strategy: 'priority-failover',
+      targets: [
+        { accountId: acc410A.id, weight: 1, order: 0 },
+        { accountId: acc410B.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+    });
+
+    const res410 = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapi410.apiKey}` },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res410.status, 200);
+    assert.equal(res410.headers.get('x-deeproute-account'), 'Live-Acct-B');
+    assert.equal(ctx.limiter.getAccountRuntime(acc410A.id).consecutiveFailures, 0);
+
+    // 2. Plan-restricted HTTP 403 on Cloudflare model does NOT cool down the account for subsequent models
+    upstreamA.setBehavior((_req, _body, res) => {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          errors: [
+            {
+              message:
+                'AiError: Model @cf/thinkingmachines/inkling-2-small is not available on the Workers Free plan. Upgrade to access this model',
+            },
+          ],
+        })
+      );
+    });
+    const res403 = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapi410.apiKey}` },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res403.status, 200);
+    assert.equal(ctx.limiter.getAccountRuntime(acc410A.id).cooldownUntil, null);
+    assert.equal(ctx.limiter.getAccountRuntime(acc410A.id).consecutiveFailures, 0);
+
+    // 3. HTTP 400 "invalid model ID" fails over cleanly
+    upstreamA.setBehavior((_req, _body, res) => {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'invalid model ID', type: 'invalid_request_error' } }));
+    });
+    const resInvalidModel = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapi410.apiKey}` },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(resInvalidModel.status, 200);
+    assert.equal(resInvalidModel.headers.get('x-deeproute-account'), 'Live-Acct-B');
+
+    // 4. Strictly namespaced model (openrouter/free) is NEVER sprayed to Groq/OpenAI when OpenRouter is filtered out by privacyMode
+    const vapiStrict = ctx.store.createVirtualApi({
+      name: 'Strict Namespace Privacy Route',
+      slug: 'strict-namespace-privacy',
+      strategy: 'priority-failover',
+      privacyMode: 'no-training',
+      targets: [{ accountId: acc410B.id, weight: 1, order: 0 }],
+      fallbackToLocal: false,
+    });
+    const resStrict = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiStrict.apiKey}` },
+      body: JSON.stringify({ model: 'openrouter/free', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(resStrict.status, 503);
+  });
 });

@@ -502,7 +502,7 @@ export class RoutingEngine {
     // route across the matching candidates first before falling back to unmatched providers.
     let activePrimaryItems = primaryItems;
     let unmatchedFallback: RouteCandidate[] = [];
-    if (primaryItems.length > 1 && requestedModel) {
+    if (primaryItems.length > 0 && requestedModel) {
       const matched = primaryItems.filter((item) =>
         isProviderModelMatch(requestedModel, item.target, item.candidate.account, item.candidate.provider)
       );
@@ -514,6 +514,11 @@ export class RoutingEngine {
             .filter((item) => !matchedIds.has(item.candidate.account.id))
             .map((item) => item.candidate);
         }
+      } else if (matched.length === 0 && isStrictlyNamespacedModel(requestedModel)) {
+        // Never spray strictly namespaced models (@cf/*, *:free, openrouter/*)
+        // to unrelated providers (e.g. Groq/OpenAI) when their owning provider was
+        // filtered out by privacyMode, off-peak lock, or disabled state.
+        activePrimaryItems = [];
       }
     }
 
