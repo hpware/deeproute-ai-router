@@ -2844,6 +2844,9 @@ describe('DeepRoute AI Router End-to-End', () => {
     }>;
     const byId = new Map(presets.map((p) => [p.preset, p]));
     for (const expected of [
+      'inferaft',
+      'aethercomputee',
+      'ovh-ai',
       'modelscope',
       'amd-radeon',
       'pollinations',

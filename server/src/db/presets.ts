@@ -79,6 +79,69 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
       'Free 10,000 Neurons/day per account (~300k/month; Gemma 4 26B, Meta Llama, DeepSeek, Qwen). Pool multiple free CF accounts under Subscription groups with optional daily RPD/TPD safety locks.',
   },
   {
+    preset: 'inferaft',
+    name: 'Inferaft',
+    category: 'deepseek-free',
+    baseUrl: 'https://inferaft.com/v1',
+    defaultModel: 'deepseek-v4.1-flash',
+    modelMap: {
+      'deepseek-v4.1-flash': 'deepseek-v4.1-flash',
+    },
+    defaultHeaders: {},
+    isLocal: false,
+    limits: { tpd: 5_000_000, maxConcurrency: 2 },
+    dataPolicy: {
+      storesData: true,
+      trainsOnData: false,
+      zeroDataRetention: false,
+      notes: 'Free DeepSeek V4.1 Flash tier (5M tokens/day, 2 concurrent; Google sign-in).',
+    },
+    notes:
+      'Inferaft free DeepSeek V4.1 Flash tier (5M tokens/day, 2 concurrent). Google sign-in required.',
+  },
+  {
+    preset: 'aethercomputee',
+    name: 'AetherComputee',
+    category: 'deepseek-free',
+    baseUrl: 'https://api.aethercomputee.com/v1',
+    defaultModel: 'deepseek-v4.1-flash',
+    modelMap: {
+      'deepseek-v4.1-flash': 'deepseek-v4.1-flash',
+    },
+    defaultHeaders: {},
+    isLocal: false,
+    limits: { rpm: 5, tpd: 5_000_000, maxConcurrency: 5 },
+    dataPolicy: {
+      storesData: true,
+      trainsOnData: false,
+      zeroDataRetention: false,
+      notes: 'Free DeepSeek V4.1 Flash tier (5M tokens/day, 5 RPM, 5 concurrent; daily manual claim).',
+    },
+    notes:
+      'AetherComputee free DeepSeek V4.1 Flash tier (5M tokens/day, 5 RPM, 5 concurrent; daily manual claim).',
+  },
+  {
+    preset: 'ovh-ai',
+    name: 'OVHcloud AI Endpoints',
+    category: 'deepseek-free',
+    baseUrl: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1',
+    defaultModel: 'DeepSeek-V4.1-Flash-1017',
+    modelMap: {
+      'deepseek-v4.1-flash': 'DeepSeek-V4.1-Flash-1017',
+    },
+    defaultHeaders: {},
+    isLocal: false,
+    limits: { rpm: 2 },
+    dataPolicy: {
+      storesData: false,
+      trainsOnData: false,
+      zeroDataRetention: true,
+      notes: 'OVHcloud EU AI Endpoints anonymous free tier (2 RPM, no API key required; ZDR).',
+    },
+    notes:
+      'OVHcloud AI Endpoints anonymous tier (2 RPM, no API key needed — usable immediately). Serves DeepSeek-V4.1-Flash-1017.',
+  },
+  {
     preset: 'modelscope',
     name: 'ModelScope',
     category: 'deepseek-free',
@@ -157,15 +220,16 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
       storesData: true,
       trainsOnData: true,
       zeroDataRetention: false,
-      notes: 'Free aggregator tier (10 RPM, 50 RPD); treat free routes as non-ZDR.',
+      notes:
+        'Free aggregator tier (10 RPM, 50 RPD; may require established GitHub linked for free quota); treat as non-ZDR.',
     },
     notes:
-      'OrcaRouter free tier (10 RPM, 50 req/day). Maps deepseek-v4.1-flash -> deepseek/deepseek-v4.1-flash-1214-free.',
+      'OrcaRouter free tier (10 RPM, 50 req/day; may need linked GitHub). Maps deepseek-v4.1-flash -> deepseek/deepseek-v4.1-flash-1214-free.',
   },
   {
     preset: 'cheapllm',
     name: 'CheapLLM',
-    category: 'deepseek-free',
+    category: 'cloud-api',
     baseUrl: 'https://cheapllm.shop/v1',
     defaultModel: '',
     modelMap: {},
@@ -176,10 +240,10 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
       storesData: true,
       trainsOnData: false,
       zeroDataRetention: false,
-      notes: 'Community free spillover gateway (1 concurrent request); treat as non-ZDR.',
+      notes: 'Prepaid credit gateway (DeepSeek ~$0.06/1M in, $0.50/1M out; 1 concurrent); non-ZDR.',
     },
     notes:
-      'CheapLLM free tier (1 concurrent request). Click "Fetch live models" to populate active model IDs.',
+      'CheapLLM prepaid credit API (DeepSeek is paid ~$0.06/$0.50 per 1M, not free; 1 concurrent). Click "Fetch live models".',
   },
   {
     preset: 'supertoken',
