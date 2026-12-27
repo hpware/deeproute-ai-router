@@ -80,6 +80,25 @@ function isStrictlyNamespacedModel(requestedModel: string): boolean {
   return lower.startsWith('@cf/') || lower.endsWith(':free') || lower.startsWith('openrouter/');
 }
 
+/**
+ * Whether an unmatched provider is still a plausible fallback after other providers in the
+ * same pool explicitly matched `requestedModel`. Providers whose fetched catalog already
+ * excludes the model (or single-vendor endpoints like OpenAI/Anthropic/Cloudflare) are skipped
+ * so a 429 on the true owner never sprays unrelated providers and hides the real error.
+ */
+function canServeAsUnmatchedFallback(provider: Provider): boolean {
+  if (provider.discoveredModels.length > 0) return false;
+  if (
+    provider.preset === 'openai' ||
+    provider.preset === 'anthropic' ||
+    provider.preset === 'cloudflare' ||
+    provider.preset === 'deepseek'
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function matchesGroupModelPatterns(model: string, patterns: string[]): boolean {
   if (!patterns || patterns.length === 0) return true;
   return patterns.some((pat) => matchesGlobPattern(model, pat));
@@ -511,7 +530,11 @@ export class RoutingEngine {
         if (!isStrictlyNamespacedModel(requestedModel)) {
           const matchedIds = new Set(matched.map((m) => m.candidate.account.id));
           unmatchedFallback = primaryItems
-            .filter((item) => !matchedIds.has(item.candidate.account.id))
+            .filter(
+              (item) =>
+                !matchedIds.has(item.candidate.account.id) &&
+                canServeAsUnmatchedFallback(item.candidate.provider)
+            )
             .map((item) => item.candidate);
         }
       } else if (matched.length === 0 && isStrictlyNamespacedModel(requestedModel)) {

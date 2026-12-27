@@ -2878,4 +2878,100 @@ describe('DeepRoute AI Router End-to-End', () => {
       await fetch(`${routerUrl}/api/providers/${created.id}`, { method: 'DELETE' });
     }
   });
+
+  it('does not spray a provider-specific discovered model ID to unrelated providers with known catalogs on 429, and retries OpenCode Go "isn\'t included" 400', async () => {
+    // 1. OVH returns 429 on its own model ID -> should NOT spray OpenCode Go (whose catalog excludes it)
+    upstreamA.setBehavior((_req, _body, res) => {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'OVH 2 RPM limit reached' } }));
+    });
+    let hitUnrelated = false;
+    upstreamB.setBehavior((_req, _body, res) => {
+      hitUnrelated = true;
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: "Model DeepSeek-V4.1-Flash-1017 isn't included in OpenCode Go.",
+          },
+        })
+      );
+    });
+
+    const provOvh = ctx.store.createProvider({
+      name: 'OVH Catalog Test',
+      slug: 'ovh-catalog-test',
+      category: 'deepseek-free',
+      preset: 'ovh-ai',
+      baseUrl: `${upstreamA.url}/v1`,
+      defaultModel: 'DeepSeek-V4.1-Flash-1017',
+    });
+    ctx.store.updateProvider(provOvh.id, { discoveredModels: ['DeepSeek-V4.1-Flash-1017'] });
+
+    const provOc = ctx.store.createProvider({
+      name: 'OpenCode Catalog Test',
+      slug: 'opencode-catalog-test',
+      category: 'cloud-api',
+      preset: 'opencode-go',
+      baseUrl: `${upstreamB.url}/v1`,
+      defaultModel: '',
+    });
+    ctx.store.updateProvider(provOc.id, { discoveredModels: ['deepseek-v4.1-flash', 'glm-5.3'] });
+
+    const accOvh = ctx.store.createAccount({ providerId: provOvh.id, label: 'OVH-Cat-Acct', apiKey: '', priority: 1 });
+    const accOc = ctx.store.createAccount({ providerId: provOc.id, label: 'OC-Cat-Acct', apiKey: 'sk-oc', priority: 2 });
+
+    const vapiCat = ctx.store.createVirtualApi({
+      name: 'Catalog Isolation Route',
+      slug: 'catalog-isolation-route',
+      strategy: 'priority-failover',
+      targets: [
+        { accountId: accOvh.id, weight: 1, order: 0 },
+        { accountId: accOc.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+    });
+
+    const res429 = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiCat.apiKey}` },
+      body: JSON.stringify({ model: 'DeepSeek-V4.1-Flash-1017', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res429.status, 429);
+    assert.equal(hitUnrelated, false);
+    const body429 = (await res429.json()) as { error: { message: string } };
+    assert.match(body429.error.message, /OVH 2 RPM limit reached/);
+
+    // 2. When OpenCode Go DOES get hit directly with an unincluded model, "isn't included in" 400 fails over cleanly
+    upstreamA.setBehavior((_req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_oc_failover',
+          object: 'chat.completion',
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'recovered from unincluded 400' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        })
+      );
+    });
+    const vapiUnincluded = ctx.store.createVirtualApi({
+      name: 'Unincluded 400 Failover Route',
+      slug: 'unincluded-400-route',
+      strategy: 'priority-failover',
+      targets: [
+        { accountId: accOc.id, weight: 1, order: 0 },
+        { accountId: accOvh.id, weight: 1, order: 1 },
+      ],
+      fallbackToLocal: false,
+    });
+    ctx.limiter.resetAccount(accOvh.id);
+    const resUninc = await fetch(`${routerUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiUnincluded.apiKey}` },
+      body: JSON.stringify({ model: 'totally-unknown-model', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(resUninc.status, 200);
+    assert.equal(resUninc.headers.get('x-deeproute-account'), 'OVH-Cat-Acct');
+  });
 });

@@ -75,6 +75,16 @@ function matchesNamespace(id: string, { preset }: Provider): boolean {
 
 const isStrictNamespace = (id: string) => /^(@cf\/|openrouter\/)|:free$/i.test(id);
 
+function canServeAsUnmatchedFallback(provider: Provider): boolean {
+  if (provider.discoveredModels.length > 0) return false;
+  return (
+    provider.preset !== 'openai' &&
+    provider.preset !== 'anthropic' &&
+    provider.preset !== 'cloudflare' &&
+    provider.preset !== 'deepseek'
+  );
+}
+
 interface ProviderCatalog {
   provider: Provider;
   discovered: Set<string>;
@@ -242,7 +252,11 @@ export function buildRouteModels(
         (c) => c.override !== null || lists(c) || matchesNamespace(id, c.catalog.provider)
       );
       if (matched.length > 0 && matched.length < active.length) {
-        if (!isStrictNamespace(id)) unmatched = active.filter((c) => !matched.includes(c));
+        if (!isStrictNamespace(id)) {
+          unmatched = active.filter(
+            (c) => !matched.includes(c) && canServeAsUnmatchedFallback(c.catalog.provider)
+          );
+        }
         active = matched;
       } else if (matched.length === 0 && isStrictNamespace(id)) {
         active = [];

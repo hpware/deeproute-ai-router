@@ -70,7 +70,9 @@ function isModelUnavailable400(errorBody: string): boolean {
     lower.includes('unknown model') ||
     lower.includes('invalid model') ||
     lower.includes('is not a valid model') ||
-    lower.includes('model is not supported')
+    lower.includes('model is not supported') ||
+    lower.includes("isn't included in") ||
+    lower.includes('is not included in')
   );
 }
 
