@@ -50,7 +50,10 @@ function createFastifyInstance(logger: boolean): FastifyInstance {
     bodyLimit: 16 * 1024 * 1024, // Hard ceiling; finer limit enforced by GlobalSafetyConfig
     keepAliveTimeout: 65_000,
     requestTimeout: 0, // Streaming LLM reasoning responses can stay open for minutes
-    connectionTimeout: 30_000,
+    // Disable raw socket inactivity reaper (server.timeout): ProxyExecutor enforces
+    // per-account/route ttftTimeoutMs & totalTimeoutMs and returns clean JSON or failover
+    // instead of dropping slow reasoning/local-GPU clients with RemoteDisconnected at 30s.
+    connectionTimeout: 0,
   });
 }
 
