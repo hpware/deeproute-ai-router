@@ -71,7 +71,10 @@ function extractSessionKey(
   request: FastifyRequest,
   rawBody: Record<string, unknown>
 ): string | null {
-  const hSession = request.headers['x-session-id'] ?? request.headers['anthropic-session-id'];
+  const hSession =
+    request.headers['x-opencode-session'] ??
+    request.headers['x-session-id'] ??
+    request.headers['anthropic-session-id'];
   if (typeof hSession === 'string' && hSession.trim()) return hSession.trim().slice(0, 160);
   if (typeof rawBody.prompt_cache_key === 'string' && rawBody.prompt_cache_key.trim()) {
     return rawBody.prompt_cache_key.trim().slice(0, 160);
@@ -82,6 +85,28 @@ function extractSessionKey(
     if (typeof uid === 'string' && uid.trim()) return uid.trim().slice(0, 160);
   }
   return null;
+}
+
+function deriveStableOpenCodeSession(
+  vapiId: string,
+  rawBody: Record<string, unknown>
+): string {
+  const hash = crypto.createHash('sha256').update(vapiId);
+  if (Array.isArray(rawBody.messages) && rawBody.messages.length > 0) {
+    // Anchor on system prompt + first user message so multi-turn chats keep the same KV-cache session
+    const anchor = rawBody.messages.slice(0, 2);
+    hash.update(JSON.stringify(anchor));
+  } else if (typeof rawBody.system === 'string') {
+    hash.update(rawBody.system.slice(0, 1024));
+  } else if (typeof rawBody.input === 'string') {
+    hash.update(rawBody.input.slice(0, 1024));
+  }
+  return `ses_dr_${hash.digest('hex').slice(0, 24)}`;
+}
+
+function hasHeaderCI(headers: Record<string, string>, name: string): boolean {
+  const lower = name.toLowerCase();
+  return Object.keys(headers).some((k) => k.toLowerCase() === lower);
 }
 
 export class ProxyExecutor {
@@ -342,6 +367,7 @@ export class ProxyExecutor {
       candidate,
       endpointPath,
       incomingHeaders,
+      sessionKey,
       rawBody,
       requestedModel,
       isStream,
@@ -413,13 +439,30 @@ export class ProxyExecutor {
     if (endpointPath === '/messages') {
       for (const hName of ['anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access']) {
         const val = incomingHeaders[hName];
-        if (typeof val === 'string' && val.trim() && !headers[hName]) {
+        if (typeof val === 'string' && val.trim() && !hasHeaderCI(headers, hName)) {
           headers[hName] = val.trim();
         }
       }
-      if (!headers['anthropic-version']) {
+      if (!hasHeaderCI(headers, 'anthropic-version')) {
         headers['anthropic-version'] = '2023-06-01';
       }
+    }
+
+    // Forward OpenCode routing/session headers (and synthesize a stable session ID for OpenCode Go
+    // when standard OpenAI SDKs or Playground callers don't send x-opencode-session).
+    for (const hName of ['x-opencode-session', 'x-opencode-request', 'x-opencode-client']) {
+      const val = incomingHeaders[hName];
+      if (typeof val === 'string' && val.trim() && !hasHeaderCI(headers, hName)) {
+        headers[hName] = val.trim();
+      }
+    }
+    const isOpenCodeGo =
+      candidate.provider.preset === 'opencode-go' ||
+      targetUrl.hostname.toLowerCase() === 'opencode.ai' ||
+      targetUrl.hostname.toLowerCase().endsWith('.opencode.ai');
+    if (isOpenCodeGo && !hasHeaderCI(headers, 'x-opencode-session')) {
+      headers['x-opencode-session'] =
+        sessionKey || deriveStableOpenCodeSession(vapi.id, rawBody);
     }
 
     if (candidate.account.apiKey) {

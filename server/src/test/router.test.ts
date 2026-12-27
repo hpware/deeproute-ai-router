@@ -1628,7 +1628,13 @@ describe('DeepRoute AI Router End-to-End', () => {
   });
 
   it('supports OpenCode Go and OpenDesign Go bulk key grouping across /v1/chat/completions, /v1/messages, and /v1/responses', async () => {
-    const ocHits: Array<{ path: string; auth: string; xApiKey: string; model: string }> = [];
+    const ocHits: Array<{
+      path: string;
+      auth: string;
+      xApiKey: string;
+      ocSession: string;
+      model: string;
+    }> = [];
     const odHits: Array<{ path: string; auth: string; xApiKey: string; model: string }> = [];
     let ocKey1RateLimited = false;
 
@@ -1640,10 +1646,11 @@ describe('DeepRoute AI Router End-to-End', () => {
         const urlPath = req.url ?? '';
         const auth = String(req.headers.authorization ?? '');
         const xApiKey = String(req.headers['x-api-key'] ?? '');
+        const ocSession = String(req.headers['x-opencode-session'] ?? '');
         const model = String(body.model ?? '');
 
         if (urlPath.startsWith('/zen/go/v1')) {
-          ocHits.push({ path: urlPath, auth, xApiKey, model });
+          ocHits.push({ path: urlPath, auth, xApiKey, ocSession, model });
           if (ocKey1RateLimited && auth.includes('oc-go-key-1')) {
             res.writeHead(429, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: { message: 'OpenCode Go sub 1 rate limited' } }));
@@ -1768,8 +1775,10 @@ describe('DeepRoute AI Router End-to-End', () => {
       assert.equal(r1.status, 200);
       assert.equal(decodeURIComponent(r1.headers.get('x-deeproute-group') || ''), 'OpenCode Go Subs');
       assert.equal(decodeURIComponent(r1.headers.get('x-deeproute-account') || ''), 'OC Go #1');
+      // Auto-generated stable x-opencode-session must be sent even when caller omitted it
+      assert.ok(ocHits[0]!.ocSession.startsWith('ses_dr_'));
 
-      // Anthropic /v1/messages to minimax-m3 -> OpenCode Go #1 (with 429 spillover to #2 + x-api-key forwarded!)
+      // Anthropic /v1/messages to minimax-m3 -> OpenCode Go #1 (with 429 spillover to #2 + x-api-key + x-opencode-session passthrough!)
       ocKey1RateLimited = true;
       const r2 = await fetch(`${routerUrl}/r/go-subs-pool/v1/messages`, {
         method: 'POST',
@@ -1777,6 +1786,7 @@ describe('DeepRoute AI Router End-to-End', () => {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${goVapi.apiKey}`,
           'anthropic-version': '2023-06-01',
+          'x-opencode-session': 'ses_client_provided_123',
         },
         body: JSON.stringify({
           model: 'minimax-m3',
@@ -1790,6 +1800,7 @@ describe('DeepRoute AI Router End-to-End', () => {
       const lastOcHit = ocHits[ocHits.length - 1]!;
       assert.equal(lastOcHit.auth, 'Bearer oc-go-key-2');
       assert.equal(lastOcHit.xApiKey, 'oc-go-key-2');
+      assert.equal(lastOcHit.ocSession, 'ses_client_provided_123');
 
       // /v1/responses to gpt-6-luna -> OpenDesign Go #1 (catch-all '*' group)
       const r3 = await fetch(`${routerUrl}/r/go-subs-pool/v1/responses`, {
