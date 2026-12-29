@@ -827,6 +827,9 @@ export function registerAdminRoutes(
     if ((parsed.data.authMethod ?? 'key') === 'key' && !parsed.data.privateKey?.trim()) {
       return reply.status(400).send({ error: 'A private key is required for SSH key authentication.' });
     }
+    if (parsed.data.authMethod === 'password' && !parsed.data.password) {
+      return reply.status(400).send({ error: 'A password is required for SSH password authentication.' });
+    }
     const localPort =
       parsed.data.localPort && parsed.data.localPort >= 1024
         ? parsed.data.localPort
@@ -894,6 +897,15 @@ export function registerAdminRoutes(
       return reply
         .status(400)
         .send({ error: 'Local SOCKS5 port must be 0 (keep/auto) or between 1024 and 65535.' });
+    }
+    const nextAuthMethod = parsed.data.authMethod ?? existing.authMethod;
+    const hasEffectiveKey = Boolean(parsed.data.privateKey?.trim() || existing.privateKey.trim());
+    const hasEffectivePassword = Boolean(parsed.data.password || existing.password);
+    if (nextAuthMethod === 'key' && !hasEffectiveKey) {
+      return reply.status(400).send({ error: 'A private key is required for SSH key authentication.' });
+    }
+    if (nextAuthMethod === 'password' && !hasEffectivePassword) {
+      return reply.status(400).send({ error: 'A password is required for SSH password authentication.' });
     }
     const wasConnected = sshTunnels.getTunnel(id)?.status === 'connected';
     const nextLocalPort =

@@ -232,9 +232,22 @@ export class ProxyExecutor {
     const candidates = this.router.selectCandidates(vapi, requestedModel, Date.now(), sessionKey, skippedReasons);
     if (candidates.length === 0) {
       const routeName = `Virtual API "${vapi.name}" (${vapi.slug})`;
-      const message = skippedReasons.length
-        ? `No available upstream accounts for ${routeName}.`
-        : `No enabled upstream accounts configured for ${routeName}. Add an account in the DeepRoute dashboard.`;
+      let message: string;
+      if (skippedReasons.length) {
+        message = `No available upstream accounts for ${routeName}.`;
+      } else {
+        const providerById = new Map(this.store.listProviders().map((p) => [p.id, p]));
+        const hasSyncedEnabledProvider = this.store
+          .listAccounts()
+          .some((a) => {
+            if (!a.enabled) return false;
+            const p = providerById.get(a.providerId);
+            return Boolean(p?.enabled && p.discoveredModels.length > 0);
+          });
+        message = hasSyncedEnabledProvider
+          ? `Model "${requestedModel}" wasn't found in any synced provider catalog for ${routeName}. Sync models or pick a listed model.`
+          : `No enabled upstream accounts configured for ${routeName}. Add an account in the DeepRoute dashboard.`;
+      }
       reply.status(503).send({
         error: {
           message: skippedReasons.length === 1 ? `${message} ${skippedReasons[0]}` : message,
@@ -259,6 +272,9 @@ export class ProxyExecutor {
     const requested = rawBody[limitField];
     const requestedMax = typeof requested === 'number' && requested > 0 ? requested : 0;
     const n = Math.max(1, Math.min(128, Math.floor(Number(rawBody.n) || 1)));
+    const bestOf = Math.max(1, Math.min(128, Math.floor(Number(rawBody.best_of) || 1)));
+    const promptBatch = Array.isArray(rawBody.prompt) ? Math.max(1, Math.min(128, rawBody.prompt.length)) : 1;
+    const completionFactor = promptBatch * Math.max(n, bestOf);
 
     for (const candidate of candidates) {
       if (reply.raw.destroyed || reply.raw.headersSent) return;
@@ -278,11 +294,11 @@ export class ProxyExecutor {
           outputLimit = Math.min(requestedMax, effectiveClamp);
         } else {
           const budget = this.limiter.remainingTokenBudget(globalConfig, vapi, candidate.provider, candidate.account, now);
-          const feasible = Math.max(1, Math.floor((budget - promptEstimate) / n));
+          const feasible = Math.max(1, Math.floor((budget - promptEstimate) / completionFactor));
           outputLimit = Math.min(feasible, Number.isFinite(effectiveClamp) ? effectiveClamp : 512);
         }
       }
-      const tokens = Math.max(1, promptEstimate + Math.ceil(outputLimit) * n);
+      const tokens = Math.max(1, promptEstimate + Math.ceil(outputLimit) * completionFactor);
       const retry = attemptsMade > 0;
       // Check and reserve synchronously, before yielding to any other admission.
       const clientChecks = [

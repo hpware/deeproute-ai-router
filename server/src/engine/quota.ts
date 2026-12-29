@@ -33,11 +33,29 @@ function usageUrls(account: AccountRecord, provider: Provider): string[] {
   ])];
 }
 
-const windowSchema = z.object({
-  status: z.enum(['ok', 'rate-limited', 'unknown']).catch('unknown'),
-  percent: z.number().finite().catch(0).transform(n => Math.max(0, Math.min(100, n))),
-  resetsAt: z.string().datetime({ offset: true }).refine(s => Number.isFinite(Date.parse(s))).nullable().catch(null),
-}).nullable().catch(null);
+const windowSchema = z
+  .object({
+    status: z.enum(['ok', 'rate-limited', 'unknown']).optional().catch('unknown'),
+    percent: z.number().finite().optional(),
+    resetsAt: z
+      .string()
+      .datetime({ offset: true })
+      .refine(s => Number.isFinite(Date.parse(s)))
+      .nullable()
+      .catch(null)
+      .optional(),
+  })
+  .refine(
+    w => typeof w.percent === 'number' || w.status === 'ok' || w.status === 'rate-limited',
+    { message: 'Window must include percent or status' }
+  )
+  .transform((w): QuotaWindowStatus => ({
+    status: w.status ?? 'unknown',
+    percent: Math.max(0, Math.min(100, w.percent ?? 0)),
+    resetsAt: w.resetsAt ?? null,
+  }))
+  .nullable()
+  .catch(null);
 
 const usageSchema = z.object({
   rolling: windowSchema,

@@ -397,6 +397,31 @@ export class RouterDatabase {
           }
         }
       }
+      const mistralMarker = this.db.prepare('INSERT OR IGNORE INTO migrations (name) VALUES (?)')
+        .run('conservative-zdr-defaults-mistral');
+      if (mistralMarker.changes) {
+        const legacyMistralNotes = [
+          'Requires activated ZDR for stateless API requests and training opt-out.',
+        ];
+        const rows = this.db.prepare('SELECT id, data_policy_json FROM providers WHERE preset = ?');
+        const update = this.db.prepare('UPDATE providers SET data_policy_json = ?, updated_at = ? WHERE id = ?');
+        const now = new Date().toISOString();
+        for (const row of rows.all('mistral')) {
+          const policy = safeJsonParse<Partial<ProviderDataPolicy>>(row.data_policy_json, {});
+          if (policy?.zeroDataRetention !== true) continue;
+          if (policy.notes != null && !legacyMistralNotes.includes(policy.notes)) continue;
+          update.run(
+            JSON.stringify({
+              storesData: Boolean(policy.storesData),
+              trainsOnData: Boolean(policy.trainsOnData),
+              zeroDataRetention: false,
+              notes: policy.notes ?? legacyMistralNotes[0],
+            }),
+            now,
+            row.id
+          );
+        }
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');

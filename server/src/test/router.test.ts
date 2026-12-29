@@ -4437,3 +4437,119 @@ it('checks the configured Docker port and reports logs after 30 failed installer
   assert.equal(success.status, 0);
   assert.match(success.stdout, /is running/);
 });
+
+it('reserves batched prompt and best_of completions, rejects empty nested quota windows, migrates legacy Mistral ZDR, and validates SSH credentials on PUT', async t => {
+  // 1. Batched prompt array & best_of both respect 1,000 TPD route budget
+  const mock = await startMockUpstream('batch-budget');
+  t.after(mock.close);
+  const { store, app, quota, close } = await createRouterApp({ dbPath: ':memory:', seedDefaults: false });
+  t.after(close);
+
+  const prov = store.createProvider({
+    name: 'Batch Prov', slug: 'batch-prov', category: 'cloud-api', preset: 'custom',
+    baseUrl: `${mock.url}/v1`, defaultModel: 'm1', discoveredModels: ['m1'],
+  });
+  const acc = store.createAccount({ providerId: prov.id, label: 'Batch Acct', apiKey: 'sk-batch' });
+  const vapi = store.createVirtualApi({
+    name: 'Budget 1k', slug: 'budget-1k',
+    targets: [{ accountId: acc.id, weight: 1, order: 0 }],
+    limits: { tpd: 1000 },
+    fallbackToLocal: false,
+  });
+
+  const batched = await app.inject({
+    method: 'POST', url: '/v1/completions',
+    headers: { authorization: `Bearer ${vapi.apiKey}` },
+    payload: { model: 'm1', prompt: ['hello', 'world'], max_tokens: 900 },
+  });
+  assert.equal(batched.statusCode, 429);
+
+  const bestOf = await app.inject({
+    method: 'POST', url: '/v1/completions',
+    headers: { authorization: `Bearer ${vapi.apiKey}` },
+    payload: { model: 'm1', prompt: 'hello', best_of: 2, max_tokens: 900 },
+  });
+  assert.equal(bestOf.statusCode, 429);
+  assert.equal(mock.hits.length, 0);
+
+  // Unknown model on synced catalog produces actionable catalog-sync error
+  const unknownModel = await app.inject({
+    method: 'POST', url: '/v1/chat/completions',
+    headers: { authorization: `Bearer ${vapi.apiKey}` },
+    payload: { model: 'brand-new-model-v9', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(unknownModel.statusCode, 503);
+  assert.match(unknownModel.payload, /synced provider catalog/i);
+
+  // 2. Empty nested quota window {"rolling":{}} must NOT clear prior exhaustion
+  let usagePayload = JSON.stringify({
+    usage: { rolling: { status: 'rate-limited', percent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString() } },
+  });
+  const usageServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(usagePayload);
+  });
+  await new Promise<void>(resolve => usageServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => usageServer.close(() => resolve())));
+  const uPort = (usageServer.address() as { port: number }).port;
+
+  const ocProv = store.createProvider({
+    name: 'OC Empty Nested', slug: 'oc-empty-nested', category: 'cloud-api', preset: 'opencode-go',
+    baseUrl: `http://127.0.0.1:${uPort}/zen/go/v1`, defaultModel: '',
+  });
+  const ocAcc = store.createAccount({ providerId: ocProv.id, label: 'OC Acct', apiKey: 'sk-oc' });
+  const firstQuota = await quota.refreshAccount(ocAcc.id);
+  assert.equal(firstQuota?.exhausted, true);
+  assert.equal(firstQuota?.maxPercent, 100);
+  const firstFetchedAt = firstQuota?.fetchedAt;
+
+  usagePayload = JSON.stringify({ rolling: {} });
+  const afterMalformed = await quota.refreshAccount(ocAcc.id);
+  assert.equal(afterMalformed?.exhausted, true);
+  assert.equal(afterMalformed?.maxPercent, 100);
+  assert.equal(afterMalformed?.fetchedAt, firstFetchedAt);
+  assert.ok(afterMalformed?.error);
+
+  // 3. SSH tunnel rejects empty password on POST and switching password -> key without key on PUT
+  const badPw = await app.inject({
+    method: 'POST', url: '/api/ssh-tunnels',
+    payload: { name: 'Empty PW', host: '203.0.113.50', username: 'relay', authMethod: 'password', password: '' },
+  });
+  assert.equal(badPw.statusCode, 400);
+
+  const okPw = await app.inject({
+    method: 'POST', url: '/api/ssh-tunnels',
+    payload: { name: 'Valid PW', host: '203.0.113.51', username: 'relay', authMethod: 'password', password: 'secret', autoConnect: false },
+  });
+  assert.equal(okPw.statusCode, 201);
+  const switchToKey = await app.inject({
+    method: 'PUT', url: `/api/ssh-tunnels/${okPw.json().id}`,
+    payload: { authMethod: 'key' },
+  });
+  assert.equal(switchToKey.statusCode, 400);
+
+  // 4. Legacy Mistral paid-tier ZDR note is migrated to zeroDataRetention: false
+  const migDir = mkdtempSync(join(tmpdir(), 'deeproute-mistral-zdr-'));
+  t.after(() => rmSync(migDir, { recursive: true, force: true }));
+  const migDbPath = join(migDir, 'router.db');
+  const legacyCtx = await createRouterApp({ dbPath: migDbPath, seedDefaults: false });
+  const mistralProv = legacyCtx.store.createProvider({
+    name: 'Mistral Legacy', slug: 'mistral-legacy', category: 'cloud-api', preset: 'mistral',
+    baseUrl: 'https://api.mistral.ai/v1', defaultModel: '',
+    dataPolicy: {
+      storesData: false,
+      trainsOnData: false,
+      zeroDataRetention: true,
+      notes: 'Requires activated ZDR for stateless API requests and training opt-out.',
+    },
+  });
+  // Simulate pre-v2 DB by removing only the mistral migration marker
+  (legacyCtx.store as unknown as { db: { prepare: (s: string) => { run: (v: string) => void } } }).db
+    .prepare('DELETE FROM migrations WHERE name = ?')
+    .run('conservative-zdr-defaults-mistral');
+  await legacyCtx.close();
+
+  const upgradedCtx = await createRouterApp({ dbPath: migDbPath, seedDefaults: false });
+  t.after(upgradedCtx.close);
+  assert.equal(upgradedCtx.store.getProvider(mistralProv.id)?.dataPolicy.zeroDataRetention, false);
+});
