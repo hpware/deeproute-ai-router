@@ -352,6 +352,42 @@ const sshTunnelUpdateSchema = sshTunnelCreateSchema.partial().extend({
 
 const groupMemberSchema = z.object({ accountId: z.string().min(1) });
 
+type SubImportFamily = 'claude' | 'gpt' | 'opencode-go' | 'opendesign-go' | 'vercel-token-pass' | 'cloudflare';
+
+/** Exact provider names (CLIProxyAPI `type` values and filename prefixes) per subscription family. */
+const CLIPROXY_FAMILY_ALIASES = new Map<string, SubImportFamily>([
+  ['claude', 'claude'],
+  ['anthropic', 'claude'],
+  ['codex', 'gpt'],
+  ['chatgpt', 'gpt'],
+  ['openai', 'gpt'],
+  ['gpt', 'gpt'],
+  ['opencode', 'opencode-go'],
+  ['opencode-go', 'opencode-go'],
+  ['opendesign', 'opendesign-go'],
+  ['open-design', 'opendesign-go'],
+  ['opendesign-go', 'opendesign-go'],
+  ['vercel', 'vercel-token-pass'],
+  ['token-pass', 'vercel-token-pass'],
+  ['vercel-token-pass', 'vercel-token-pass'],
+  ['cloudflare', 'cloudflare'],
+]);
+
+/**
+ * A declared type is authoritative: an unsupported one is rejected whatever the file is called.
+ * Only untyped files are judged by their token prefix, then by how the filename starts.
+ */
+function detectCliProxyFamily(declaredType: string, filename: string, token: string): SubImportFamily | null {
+  if (declaredType) return CLIPROXY_FAMILY_ALIASES.get(declaredType.replace(/[\s_]+/g, '-')) ?? null;
+  if (token.startsWith('vck_')) return 'vercel-token-pass';
+  if (token.startsWith('sk-ant-')) return 'claude';
+  const name = filename.toLowerCase().replace(/[\s_]+/g, '-');
+  for (const [alias, family] of CLIPROXY_FAMILY_ALIASES) {
+    if (name.startsWith(alias) && /^([^a-z0-9]|$)/.test(name.slice(alias.length))) return family;
+  }
+  return null;
+}
+
 /** The pathname as the router sees it: percent-decoded, without query, `//` or dot segments. */
 function normalizedPathname(url: string): string {
   const raw = url.split(/[?#]/, 1)[0] ?? '';
@@ -931,8 +967,9 @@ export function registerAdminRoutes(
       egressProfileId = eg.id;
     }
 
+    let created: ReturnType<RouterDatabase['createSshTunnel']>;
     try {
-      const created = store.createSshTunnel({
+      created = store.createSshTunnel({
         name: parsed.data.name.trim(),
         host: parsed.data.host.trim(),
         port: parsed.data.port ?? 22,
@@ -947,15 +984,15 @@ export function registerAdminRoutes(
         autoConnect: parsed.data.autoConnect ?? true,
         egressProfileId,
       });
-      if (parsed.data.connectNow) {
-        const connected = await sshTunnels.connect(created.id);
-        return reply.status(201).send(connected);
-      }
-      return reply.status(201).send(sshTunnels.toPublicProfile(created));
     } catch (err) {
       if (egressProfileId) store.deleteEgressProfile(egressProfileId);
       return reply.status(409).send({ error: err instanceof Error ? err.message : String(err) });
     }
+    if (parsed.data.connectNow) {
+      // A failed connect leaves a saved tunnel in "error", which routing skips.
+      await sshTunnels.connect(created.id).catch(() => {});
+    }
+    return reply.status(201).send(sshTunnels.getTunnel(created.id));
   });
 
   app.put('/api/ssh-tunnels/:id', async (req, reply) => {
@@ -1350,14 +1387,6 @@ export function registerAdminRoutes(
     return { deleted: true };
   });
 
-  type SubImportFamily =
-    | 'claude'
-    | 'gpt'
-    | 'opencode-go'
-    | 'opendesign-go'
-    | 'vercel-token-pass'
-    | 'cloudflare';
-
   const ensureProviderForSubFamily = (
     family: SubImportFamily,
     providerIdOverride?: string | null,
@@ -1468,7 +1497,8 @@ export function registerAdminRoutes(
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
 
-    const importEgressId = parsed.data.egressProfileId || null;
+    // Omitted keeps an existing account's pin; an explicit null removes it.
+    const importEgressId = parsed.data.egressProfileId === '' ? undefined : parsed.data.egressProfileId;
     if (importEgressId && !store.getEgressProfile(importEgressId)) {
       return reply.status(400).send({ error: 'Egress profile does not exist' });
     }
@@ -1495,8 +1525,10 @@ export function registerAdminRoutes(
       const fname = item.filename || `cliproxy-${i + 1}.json`;
       try {
         const raw = JSON.parse(item.content) as Record<string, unknown>;
-        const rawType = String(raw.type ?? raw.provider ?? raw.service ?? '').toLowerCase();
-        const fnameLower = fname.toLowerCase();
+        const declaredType =
+          [raw.type, raw.provider, raw.service]
+            .map((value) => String(value ?? '').trim().toLowerCase())
+            .find(Boolean) ?? '';
 
         // Extract bearer/access token from standard CLIProxyAPI auth JSON fields
         const tokenObj = (raw.token && typeof raw.token === 'object' ? raw.token : null) as Record<
@@ -1519,37 +1551,14 @@ export function registerAdminRoutes(
         }
 
         // Never default to GPT: that would send e.g. a Gemini token to api.openai.com.
-        // The filename only counts as an OpenAI hint when the file declares no type.
-        const detectedFamily: SubImportFamily | null =
-          parsed.data.familyOverride && parsed.data.familyOverride !== 'auto'
-            ? parsed.data.familyOverride
-            : rawType.includes('vercel') ||
-                rawType.includes('token-pass') ||
-                fnameLower.includes('vercel') ||
-                accessToken.startsWith('vck_')
-              ? 'vercel-token-pass'
-              : rawType.includes('cloudflare') || fnameLower.includes('cloudflare')
-                ? 'cloudflare'
-                : rawType.includes('opendesign') ||
-                    rawType.includes('open-design') ||
-                    fnameLower.includes('opendesign') ||
-                    fnameLower.includes('open-design')
-                  ? 'opendesign-go'
-                  : rawType.includes('opencode') || fnameLower.includes('opencode')
-                    ? 'opencode-go'
-                    : rawType.includes('claude') ||
-                        rawType.includes('anthropic') ||
-                        fnameLower.includes('claude') ||
-                        accessToken.startsWith('sk-ant-')
-                      ? 'claude'
-                      : /codex|chatgpt|openai/.test(rawType || fnameLower)
-                        ? 'gpt'
-                        : null;
+        const override = parsed.data.familyOverride;
+        const detectedFamily =
+          override && override !== 'auto' ? override : detectCliProxyFamily(declaredType, fname, accessToken);
 
         if (!detectedFamily) {
           errors.push({
             filename: fname,
-            error: `Unsupported provider type "${rawType || 'unknown'}". Supported: claude, codex/chatgpt/openai, opencode, opendesign, vercel, cloudflare (or choose a family override).`,
+            error: `Unsupported provider type "${declaredType || 'unknown'}". Supported: claude, codex/chatgpt/openai, opencode, opendesign, vercel, cloudflare (or choose a family override).`,
           });
           continue;
         }
@@ -1602,14 +1611,14 @@ export function registerAdminRoutes(
           const account = existing
             ? store.updateAccount(existing.id, {
                 ...credentials,
-                ...(importEgressId ? { egressProfileId: importEgressId } : {}),
+                ...(importEgressId !== undefined ? { egressProfileId: importEgressId } : {}),
               })!
             : store.createAccount({
                 ...credentials,
                 providerId,
                 label,
                 authType,
-                egressProfileId: importEgressId,
+                egressProfileId: importEgressId ?? null,
               });
           store.addSubscriptionGroupMember(group.id, account.id);
 

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import type { VpnProfile, VpnProtocol } from '@deeproute/shared';
 import {
   CircleAlertIcon,
@@ -29,7 +29,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/use-action';
 import { useResource } from '@/hooks/use-resource';
-import { api, type VpnExport } from '@/lib/api';
+import { api, onAdminUnlocked, type VpnExport } from '@/lib/api';
 import { maskProxyUrl, plural } from '@/lib/format';
 
 const PROTOCOLS: Record<VpnProtocol, { label: string; hint: string }> = {
@@ -49,6 +49,8 @@ const STATUS = {
 export function VpnSection({ onChanged }: { onChanged: () => void }) {
   const { egress } = useRouterData();
   const vpns = useResource(api.vpnProfiles, 15_000);
+  const reloadVpns = vpns.refresh;
+  useEffect(() => onAdminUnlocked(() => void reloadVpns()), [reloadVpns]);
   const [adding, setAdding] = useState(false);
   const [exported, setExported] = useState<VpnExport | null>(null);
 

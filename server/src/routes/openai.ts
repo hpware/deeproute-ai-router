@@ -29,10 +29,7 @@ function resolveVirtualApi(
     if (!vapi) {
       return { errorStatus: 404, errorMessage: `Virtual API route "${slug}" not found.` };
     }
-    if (!vapi.enabled) {
-      return { errorStatus: 503, errorMessage: `Virtual API route "${slug}" is disabled.` };
-    }
-    if (vapi.requireAuth && token !== vapi.apiKey) {
+    if (vapi.enabled && vapi.requireAuth && token !== vapi.apiKey) {
       return { errorStatus: 401, errorMessage: `Invalid or missing Bearer API key for route "${slug}".` };
     }
     return { vapi };
@@ -42,9 +39,6 @@ function resolveVirtualApi(
     const vapi = store.getVirtualApiByKey(token);
     if (!vapi) {
       return { errorStatus: 401, errorMessage: 'Invalid DeepRoute Virtual API key.' };
-    }
-    if (!vapi.enabled) {
-      return { errorStatus: 503, errorMessage: `Virtual API "${vapi.name}" is disabled.` };
     }
     return { vapi };
   }
@@ -62,20 +56,6 @@ function resolveVirtualApi(
   };
 }
 
-function buildModelsList(router: RoutingEngine, vapi: VirtualApi) {
-  const modelIds = router.availableModels(vapi);
-  const nowSec = Math.floor(Date.now() / 1000);
-  return {
-    object: 'list',
-    data: modelIds.map((id) => ({
-      id,
-      object: 'model',
-      created: nowSec,
-      owned_by: 'deeproute',
-    })),
-  };
-}
-
 export function registerOpenAIRoutes(
   app: FastifyInstance,
   deps: { store: RouterDatabase; proxy: ProxyExecutor; router: RoutingEngine }
@@ -85,7 +65,7 @@ export function registerOpenAIRoutes(
   const handle = async (
     req: FastifyRequest,
     reply: FastifyReply,
-    endpointPath: '/chat/completions' | '/completions' | '/embeddings' | '/messages' | '/responses',
+    endpointPath: '/models' | '/chat/completions' | '/completions' | '/embeddings' | '/messages' | '/responses',
     slug?: string
   ) => {
     const resolved = resolveVirtualApi(store, req, slug);
@@ -102,15 +82,7 @@ export function registerOpenAIRoutes(
 
   // Standard OpenAI, Anthropic (/v1/messages), and Codex Responses (/v1/responses) paths
   // Virtual API selection is controlled by the caller's API key (Authorization: Bearer or x-api-key).
-  app.get('/v1/models', async (req, reply) => {
-    const resolved = resolveVirtualApi(store, req);
-    if (!resolved.vapi) {
-      return reply.status(resolved.errorStatus ?? 401).send({
-        error: { message: resolved.errorMessage, type: 'authentication_error' },
-      });
-    }
-    return buildModelsList(deps.router, resolved.vapi);
-  });
+  app.get('/v1/models', async (req, reply) => handle(req, reply, '/models'));
   app.post('/v1/chat/completions', async (req, reply) => handle(req, reply, '/chat/completions'));
   app.post('/v1/completions', async (req, reply) => handle(req, reply, '/completions'));
   app.post('/v1/embeddings', async (req, reply) => handle(req, reply, '/embeddings'));
@@ -120,13 +92,7 @@ export function registerOpenAIRoutes(
   // Legacy named Virtual API slug paths (/r/:slug/v1/*) kept for backwards compatibility
   app.get('/r/:slug/v1/models', async (req, reply) => {
     const { slug } = req.params as { slug: string };
-    const resolved = resolveVirtualApi(store, req, slug);
-    if (!resolved.vapi) {
-      return reply.status(resolved.errorStatus ?? 401).send({
-        error: { message: resolved.errorMessage, type: 'authentication_error' },
-      });
-    }
-    return buildModelsList(deps.router, resolved.vapi);
+    return handle(req, reply, '/models', slug);
   });
 
   app.post('/r/:slug/v1/chat/completions', async (req, reply) => {

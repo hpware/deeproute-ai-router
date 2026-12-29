@@ -22,8 +22,7 @@ export interface RouteSkip {
 }
 
 function hasCatalog(provider: Provider): boolean {
-  return provider.discoveredModels.length > 0 ||
-    (provider.lastHealthCheckAt !== null && provider.lastHealthStatus === 'healthy');
+  return Boolean(provider.modelsSyncedAt) || provider.discoveredModels.length > 0;
 }
 
 function freeOnly(provider: Provider): boolean {
@@ -176,19 +175,29 @@ export class RoutingEngine {
     this.readVersion = store.db.prepare(
       'SELECT total_changes() AS writes, data_version AS version FROM pragma_data_version'
     );
-    this.counterFlushTimer = setInterval(() => this.flushCounters(), 1000);
+    this.counterFlushTimer = setInterval(() => {
+      try {
+        this.flushCounters();
+      } catch (error) {
+        console.error('Unexpected routing counter flush failure', error);
+      }
+    }, 1000);
     this.counterFlushTimer.unref();
   }
 
   private routingSnapshot() {
     const { writes, version } = this.readVersion.get() as { writes: number; version: number };
     if (this.snapshot?.writes === writes && this.snapshot.version === version) return this.snapshot;
+    // Apply managed connection state to the snapshot only. Both candidate
+    // selection and the final attempt check use this same view of enabled exits.
+    const unavailable = this.store.getUnavailableManagedEgressIds();
     const snapshot = {
       writes,
       version,
       providers: new Map(this.store.listProviders().map(p => [p.id, p])),
       accounts: new Map(this.store.listAccounts().map(a => [a.id, a])),
-      egressMap: new Map(this.store.listEgressProfiles().map(e => [e.id, e])),
+      egressMap: new Map(this.store.listEgressProfiles().map(e =>
+        [e.id, unavailable.has(e.id) ? { ...e, enabled: false } : e] as const)),
       groups: new Map(this.store.listSubscriptionGroups().map(g => [g.id, g])),
     };
     // A rollback does not undo total_changes. Never cache uncommitted rows.
@@ -198,20 +207,29 @@ export class RoutingEngine {
 
   public flushCounters(): void {
     if (this.dirtyCounters.size === 0) return;
-    const ids = Array.from(this.dirtyCounters);
-    this.dirtyCounters.clear();
-    const stmt = this.store.db.prepare('UPDATE virtual_apis SET request_counter = ? WHERE id = ?');
-    this.store.db.exec('BEGIN IMMEDIATE');
+    let began = false;
     try {
-      for (const id of ids) {
+      const stmt = this.store.db.prepare('UPDATE virtual_apis SET request_counter = ? WHERE id = ?');
+      this.store.db.exec('BEGIN IMMEDIATE');
+      began = true;
+      for (const id of this.dirtyCounters) {
         const val = this.routeCounters.get(id);
         if (val !== undefined) {
           stmt.run(val, id);
         }
       }
       this.store.db.exec('COMMIT');
-    } catch {
-      this.store.db.exec('ROLLBACK');
+      this.dirtyCounters.clear();
+    } catch (error) {
+      if (began) {
+        try {
+          this.store.db.exec('ROLLBACK');
+        } catch (rollbackError) {
+          console.error('Routing counter rollback failed', rollbackError);
+        }
+      }
+      // Keep one dirty entry per route and retry the latest value on the next tick.
+      console.error('Routing counter flush failed', error);
     }
   }
 
@@ -445,7 +463,7 @@ export class RoutingEngine {
         if (hasSpecificPin) {
           const pinned = egressMap.get(account.egressProfileId!);
           if (!pinned || !pinned.enabled) {
-            return skip('egress_unavailable', 'pinned egress exit is disabled or missing.');
+            return skip('egress_unavailable', 'pinned egress exit is disabled, disconnected or missing.');
           }
           egressProfile = pinned;
         } else if (vapi.egressRotationIds.length > 0) {
@@ -456,7 +474,7 @@ export class RoutingEngine {
             return Boolean(ep && ep.enabled);
           });
           if (!hasEnabledPoolExit) {
-            return skip('egress_unavailable', 'no enabled exit in the egress pool.');
+            return skip('egress_unavailable', 'no enabled, connected exit in the egress pool.');
           }
           useEgressPool = true;
         } else if (directDisabled) {
@@ -466,7 +484,7 @@ export class RoutingEngine {
             (e) => e.id !== 'egress_direct' && e.enabled
           );
           if (!hasNonDirectExit) {
-            return skip('egress_unavailable', 'direct egress is disabled and no other exit is enabled.');
+            return skip('egress_unavailable', 'direct egress is disabled and no other exit is available.');
           }
           useEgressPool = true;
         } else if (account.egressProfileId) {

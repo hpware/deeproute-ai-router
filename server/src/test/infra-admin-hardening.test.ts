@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { it, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createRouterApp, type RouterAppContext } from '../app.js';
+import { RouterDatabase } from '../db/database.js';
 import type { TelemetryEvent } from '../db/telemetry.js';
 import { reservedAppPorts } from '../engine/ssh-tunnel.js';
 import type { CommandRunner } from '../engine/vpn.js';
@@ -52,21 +55,24 @@ function fakeNetwork() {
       }
       if (links.has(iface)) throw new Error(`${iface} already exists`);
       links.add(iface);
-      const up = /PostUp = ip rule add from (\S+)\/32 table (\d+) priority (\d+)/.exec(fs.readFileSync(conf, 'utf8'));
+      const up = /PostUp = ip (?:-6 )?rule add from (\S+)\/\d+ table (\d+) priority (\d+)/.exec(fs.readFileSync(conf, 'utf8'));
       if (up) rules.push({ from: up[1]!, table: up[2]!, priority: up[3]! });
       return { stdout: '' };
     }
+    const v6 = args[0] === '-6';
+    if (v6) args = args.slice(1);
     const command = args.slice(0, 2).join(' ');
     if (command === 'link show') {
       if (!links.has(args.at(-1)!)) throw new Error('does not exist');
     } else if (command === 'link delete') {
       links.delete(args.at(-1)!);
     } else if (command === 'rule del') {
-      const i = rules.findIndex((r) => `${r.from}/32` === args[3] && r.table === args[5]);
+      const i = rules.findIndex((r) => `${r.from}/${v6 ? 128 : 32}` === args[3] && r.table === args[5]);
       if (i < 0) throw new Error('No such file or directory');
       rules.splice(i, 1);
     } else if (command === 'rule show') {
-      return { stdout: rules.map((r) => `${r.priority}:\tfrom ${r.from} lookup ${r.table}`).join('\n') };
+      const family = rules.filter((r) => r.from.includes(':') === v6);
+      return { stdout: family.map((r) => `${r.priority}:\tfrom ${r.from} lookup ${r.table}`).join('\n') };
     }
     return { stdout: '' };
   };
@@ -462,4 +468,282 @@ it('keeps compose data and ports safe and runs the PBR script under POSIX sh wit
   const added = fs.readFileSync(path.join(dir, 'calls'), 'utf8').match(/^rule add .*$/gm)!;
   assert.equal(added.length, 5);
   assert.equal(added[4], 'rule add from 10.10.5.10/32 table 105 priority 105');
+});
+
+it('keeps the catalog sync date across offline checks and backfills it on upgrade', async (t) => {
+  const dbPath = path.join(tempDir(t), 'router.db');
+  let store = new RouterDatabase(dbPath, { seedDefaults: false });
+  const make = (slug: string) =>
+    store.createProvider({ name: slug, slug, category: 'cloud-api', preset: 'custom', baseUrl: 'http://127.0.0.1:1/v1', defaultModel: '' });
+  const healthy = make('healthy');
+  const offline = make('offline');
+  assert.equal(healthy.modelsSyncedAt, null);
+
+  const synced = '2026-01-02T03:04:05.000Z';
+  store.updateProvider(healthy.id, { lastHealthStatus: 'healthy', lastHealthCheckAt: synced });
+  store.updateProvider(offline.id, { lastHealthStatus: 'offline', lastHealthCheckAt: synced });
+  store.db.exec('ALTER TABLE providers DROP COLUMN models_synced_at'); // a database from before the column
+  store.close();
+
+  store = new RouterDatabase(dbPath, { seedDefaults: false });
+  t.after(() => store.close());
+  assert.equal(store.getProvider(healthy.id)!.modelsSyncedAt, synced);
+  assert.equal(store.getProvider(offline.id)!.modelsSyncedAt, null);
+
+  for (const patch of [{ lastHealthStatus: 'offline' as const }, { modelsSyncedAt: null }, { name: 'Renamed' }]) {
+    assert.equal(store.updateProvider(healthy.id, patch)!.modelsSyncedAt, synced);
+  }
+  const later = '2026-02-02T00:00:00.000Z';
+  assert.equal(store.updateProvider(healthy.id, { modelsSyncedAt: later })!.modelsSyncedAt, later);
+});
+
+it('closes per-request proxy sockets on abort, release and destroyAll', { timeout: 10_000 }, async (t) => {
+  const ctx = await setup(t);
+  const sockets: Array<Promise<unknown>> = [];
+  let connected = () => {};
+  const silent = net.createServer((socket) => {
+    sockets.push(once(socket, 'close'));
+    socket.on('error', () => {});
+    socket.resume();
+    connected();
+  });
+  silent.listen(0, '127.0.0.1');
+  await once(silent, 'listening');
+  t.after(() => new Promise((resolve) => silent.close(resolve)));
+  const { port } = silent.address() as net.AddressInfo;
+
+  for (const [kind, scheme, target] of [
+    ['http-proxy', 'http', 'https://upstream.test/'],
+    ['http-proxy', 'http', 'http://upstream.test/'],
+    ['socks5-proxy', 'socks5h', 'https://upstream.test/'],
+  ] as const) {
+    const profile = ctx.store.createEgressProfile({ name: kind, kind, proxyUrl: `${scheme}://127.0.0.1:${port}` });
+    for (const cancel of ['signal', 'release', 'destroyAll'] as const) {
+      const abort = new AbortController();
+      const url = new URL(target);
+      // A long timeout: only the cancellation can be what closes the socket.
+      const lease = ctx.egress.acquireRequestAgent(profile, url, { signal: abort.signal, timeoutMs: 60_000 });
+      const reached = new Promise<void>((resolve) => (connected = resolve));
+      const req = (url.protocol === 'https:' ? https : http).request(url, { agent: lease.agent });
+      req.on('error', () => {});
+      req.end();
+      await reached;
+      if (cancel === 'signal') abort.abort();
+      else if (cancel === 'release') lease.release();
+      else ctx.egress.destroyAll();
+      await sockets.at(-1);
+      req.destroy();
+      lease.release(); // idempotent
+    }
+  }
+  assert.equal(sockets.length, 9);
+});
+
+it('relays a request through a SOCKS5 proxy on a per-request agent', { timeout: 10_000 }, async (t) => {
+  const ctx = await setup(t);
+  const upstream = http.createServer((_req, res) => res.end('through socks'));
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const socks = net.createServer((client) => {
+    client.once('data', () => {
+      client.write(Buffer.from([5, 0])); // no authentication
+      client.once('data', () => {
+        const target = net.connect((upstream.address() as net.AddressInfo).port, '127.0.0.1', () => {
+          client.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+          client.pipe(target).pipe(client);
+        });
+      });
+    });
+  });
+  socks.listen(0, '127.0.0.1');
+  await once(socks, 'listening');
+  t.after(async () => {
+    upstream.closeAllConnections();
+    await Promise.all([upstream, socks].map((server) => new Promise((resolve) => server.close(resolve))));
+  });
+
+  const { port } = socks.address() as net.AddressInfo;
+  const profile = ctx.store.createEgressProfile({ name: 'S', kind: 'socks5-proxy', proxyUrl: `socks5h://127.0.0.1:${port}` });
+  const url = new URL('http://upstream.test/');
+  const lease = ctx.egress.acquireRequestAgent(profile, url);
+  t.after(lease.release);
+  const body = await new Promise<string>((resolve, reject) => {
+    http.get(url, { agent: lease.agent }, (res) => {
+      let text = '';
+      res.on('data', (chunk) => (text += chunk));
+      res.on('end', () => resolve(text));
+    }).on('error', reject);
+  });
+  assert.equal(body, 'through socks');
+});
+
+it('keeps exits of SSH and VPN tunnels that are not up out of routing', async (t) => {
+  const ctx = await setup(t);
+  const unavailable = () => ctx.store.getUnavailableManagedEgressIds();
+  const port = await freePort();
+  const squatter = net.createServer().listen(port, '127.0.0.1');
+  await once(squatter, 'listening');
+  t.after(() => new Promise((resolve) => squatter.close(resolve)));
+
+  const tunnel = (await call(ctx, 'POST', '/api/ssh-tunnels', sshBody({ localPort: port, connectNow: true }))).body;
+  assert.equal(tunnel.status, 'error');
+  assert.ok(unavailable().has(tunnel.egressProfileId));
+  for (const [status, excluded] of [['connecting', true], ['disconnected', true], ['connected', false]] as const) {
+    ctx.store.updateSshTunnelStatus(tunnel.id, status, null);
+    assert.equal(unavailable().has(tunnel.egressProfileId), excluded, status);
+  }
+  await call(ctx, 'POST', `/api/ssh-tunnels/${tunnel.id}/disconnect`);
+  assert.ok(unavailable().has(tunnel.egressProfileId));
+
+  const bound = (await createVpn(ctx, 'Bound', '10.4.0.2/32')).body;
+  assert.ok(unavailable().has(bound.egressProfileId));
+  ctx.store.updateVpnProfileStatus(bound.id, 'connected', null);
+  assert.ok(!unavailable().has(bound.egressProfileId));
+  // A Gluetun sidecar is never brought up by DeepRoute, so its status says nothing.
+  const sidecar = await call(ctx, 'POST', '/api/vpn-profiles', { name: 'G', protocol: 'gluetun-proxy', rawConfig: 'x' });
+  assert.ok(!unavailable().has(sidecar.body.egressProfileId));
+});
+
+it('does not trust a "connected" SSH row left behind by a crash', async (t) => {
+  const dbPath = path.join(tempDir(t), 'router.db');
+  const store = new RouterDatabase(dbPath, { seedDefaults: false });
+  const exit = store.createEgressProfile({ name: 'E', kind: 'socks5-proxy', proxyUrl: 'socks5h://127.0.0.1:10999' });
+  const rec = store.createSshTunnel({ name: 'T', host: 'h', username: 'u', autoConnect: false, egressProfileId: exit.id });
+  store.updateSshTunnelStatus(rec.id, 'connected', null);
+  store.close();
+
+  const ctx = await setup(t, { dbPath });
+  assert.equal(ctx.store.getSshTunnelRecord(rec.id)!.status, 'disconnected');
+  assert.ok(ctx.store.getUnavailableManagedEgressIds().has(exit.id));
+});
+
+it('classifies CLIProxyAPI files by exact declared type and can unpin on re-import', async (t) => {
+  const ctx = await setup(t);
+  const submit = (data: object, filename?: string, extra: object = {}) =>
+    call(ctx, 'POST', '/api/subscription-groups/import-cliproxy', {
+      items: [{ filename, content: JSON.stringify(data) }],
+      ...extra,
+    });
+  const familyOf = async (data: object, filename?: string) => (await submit(data, filename)).body.imported?.[0]?.family;
+
+  for (const [type, filename] of [['gemini', 'claude-export.json'], ['not-openai', 'openai.json'], ['constructor', undefined]] as const) {
+    const res = await submit({ type, access_token: 'sk-ant-foreign' }, filename);
+    assert.equal(res.status, 400, type);
+  }
+  assert.equal((await submit({ access_token: 't' }, 'gemini-me@openai.com.json')).status, 400);
+  assert.equal(ctx.store.listAccounts().length, 0);
+
+  assert.equal(await familyOf({ type: 'codex', access_token: 'a' }, 'claude-archive.json'), 'gpt');
+  assert.equal(await familyOf({ type: '  ', provider: 'Anthropic', access_token: 'b' }), 'claude');
+  assert.equal(await familyOf({ access_token: 'c' }, 'claude-export.json'), 'claude');
+  assert.equal(await familyOf({ access_token: 'd' }, 'vercel_token_pass-1.json'), 'vercel-token-pass');
+
+  const exit = ctx.store.createEgressProfile({ name: 'Exit', kind: 'bind-ip', bindIp: '127.0.0.1' });
+  const data = { type: 'codex', email: 'pin@example.test', access_token: 'p' };
+  const id = (await submit(data, undefined, { egressProfileId: exit.id })).body.imported[0].accountId;
+  await submit(data);
+  assert.equal(ctx.store.getAccount(id)!.egressProfileId, exit.id);
+  await submit(data, undefined, { egressProfileId: null });
+  assert.equal(ctx.store.getAccount(id)!.egressProfileId, null);
+});
+
+it('builds WireGuard source rules from the IPv4 address wherever it is listed', async (t) => {
+  const net_ = fakeNetwork();
+  const ctx = await setup(t, { dbPath: path.join(tempDir(t), 'router.db'), vpnRunner: net_.run });
+  const connect = async (name: string, address: string) => {
+    const { id, egressProfileId } = (await createVpn(ctx, name, address)).body;
+    assert.equal((await call(ctx, 'POST', `/api/vpn-profiles/${id}/connect`)).body.status, 'connected');
+    const exported = (await call(ctx, 'GET', `/api/vpn-profiles/${id}/export`)).body;
+    return { id, egressProfileId, ...exported };
+  };
+
+  for (const [name, address, ip] of [
+    ['inline', 'fd00::5/128, 10.5.0.2/32', '10.5.0.2'],
+    ['lines', 'fd00::6/128\nAddress = 10.6.0.2/32', '10.6.0.2'],
+  ] as const) {
+    const vpn = await connect(name, address);
+    assert.match(vpn.wgQuickConfig, new RegExp(`PostUp = ip rule add from ${ip.replaceAll('.', '\\.')}/32 `));
+    assert.match(vpn.gluetunComposeYaml, new RegExp(`WIREGUARD_ADDRESSES=fd00::\\d/128, ${ip}/32`));
+    assert.equal(ctx.store.getEgressProfile(vpn.egressProfileId)!.bindIp, ip);
+  }
+
+  const v6 = await connect('v6only', 'fd00:0:0::7/128');
+  assert.match(v6.wgQuickConfig, /PostUp = ip -6 rule add from fd00::7\/128 table \d+ priority \d+/);
+  assert.match(v6.wgQuickConfig, /PostUp = ip -6 route replace default dev wgdr2 /);
+  net_.calls.length = 0;
+  await ctx.vpn.reconcileOnStartup();
+  assert.ok(!net_.calls.some((c) => c.startsWith('wg-quick up')), 'healthy tunnels are left alone');
+  assert.equal(net_.rules.length, 3);
+  await call(ctx, 'POST', `/api/vpn-profiles/${v6.id}/disconnect`);
+  assert.equal(net_.rules.length, 2);
+});
+
+it('persists telemetry of requests cut off by a forced shutdown', { timeout: 20_000 }, async (t) => {
+  const dbPath = path.join(tempDir(t), 'router.db');
+  let reached = () => {};
+  const hit = new Promise<void>((resolve) => (reached = resolve));
+  const upstream = http.createServer(() => reached()); // never answers
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+
+  const ctx = await createRouterApp({ dbPath, seedDefaults: false });
+  const { port } = upstream.address() as net.AddressInfo;
+  const prov = ctx.store.createProvider({
+    name: 'P', slug: 'p', category: 'cloud-api', preset: 'custom', baseUrl: `http://127.0.0.1:${port}/v1`, defaultModel: 'm',
+  });
+  ctx.store.createAccount({ providerId: prov.id, label: 'a' });
+  ctx.store.createVirtualApi({ name: 'R', slug: 'r', requireAuth: false });
+  const base = await ctx.app.listen({ port: 0, host: '127.0.0.1' });
+  const client = fetch(`${base}/r/r/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'hi' }] }),
+  }).catch(() => {});
+  await hit;
+  await ctx.close();
+  await client;
+
+  const store = new RouterDatabase(dbPath, { seedDefaults: false });
+  t.after(() => store.close());
+  assert.deepEqual(store.listRequestLogs().map((log) => log.statusCode), [499]);
+  assert.equal(store.getAllTimeStats().totalRequests, 1);
+});
+
+it('saves the detected legacy Docker volume to .env', (t) => {
+  const stubs = tempDir(t);
+  fs.writeFileSync(
+    path.join(stubs, 'docker'),
+    `#!/bin/sh\nif [ "$1 $2" = "volume inspect" ]; then case " $VOLUMES " in *" $3 "*) exit 0;; *) exit 1;; esac; fi\nexit 0\n`,
+    { mode: 0o755 }
+  );
+  fs.writeFileSync(path.join(stubs, 'curl'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const bridge = 'deeproute_deeproute_data';
+  const nics = 'deeproute-multi-nic_deeproute_data';
+
+  for (const [mode, volumes, expected, warns] of [
+    ['standard', bridge, bridge, false],
+    ['standard', nics, nics, false],
+    ['standard', `${bridge} ${nics}`, bridge, true],
+    ['host-nics', `${bridge} ${nics}`, nics, true],
+    ['standard', `deeproute_data ${bridge}`, null, false],
+  ] as const) {
+    const repo = tempDir(t);
+    fs.mkdirSync(path.join(repo, 'scripts'));
+    fs.copyFileSync(repoFile('scripts/install.sh'), path.join(repo, 'scripts/install.sh'));
+    fs.writeFileSync(path.join(repo, '.env'), 'TZ=UTC'); // no trailing newline
+    const env: NodeJS.ProcessEnv = { ...process.env, VOLUMES: volumes, PATH: `${stubs}${path.delimiter}${process.env.PATH}` };
+    delete env.DEEPROUTE_DATA_VOLUME;
+    const install = () => spawnSync('sh', [path.join(repo, 'scripts/install.sh'), mode], { env, encoding: 'utf8' });
+
+    const first = install();
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(first.stdout.includes('two legacy data volumes'), warns);
+    install(); // a second run must not add the line again
+    const saved = expected ? `TZ=UTC\nDEEPROUTE_DATA_VOLUME=${expected}\n` : 'TZ=UTC';
+    assert.equal(fs.readFileSync(path.join(repo, '.env'), 'utf8'), saved, `${mode} ${volumes}`);
+  }
 });

@@ -136,6 +136,7 @@ export interface Provider {
   /** Optional off-peak routing window (e.g., DeepSeek 16:30-00:30 UTC) */
   offPeak: OffPeakSchedule;
   discoveredModels: string[];
+  modelsSyncedAt?: string | null;
   lastHealthCheckAt: string | null;
   lastHealthStatus: 'unknown' | 'healthy' | 'offline';
   lastLatencyMs: number | null;

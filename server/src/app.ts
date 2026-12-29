@@ -62,6 +62,33 @@ function createFastifyInstance(logger: boolean): FastifyInstance {
 /** How long in-flight requests (long SSE streams included) get to finish before being cut. */
 const SHUTDOWN_GRACE_MS = 5000;
 
+/** How long aborted requests get to record their telemetry before the database closes. */
+const SHUTDOWN_DRAIN_MS = 2000;
+
+/**
+ * Cutting a connection does not finish its request: the executor records the abort on a later
+ * tick. Track the calls so shutdown can wait for them.
+ */
+function trackProxyRequests(proxy: ProxyExecutor): Set<Promise<void>> {
+  const inFlight = new Set<Promise<void>>();
+  const handle = proxy.handleProxyRequest.bind(proxy);
+  proxy.handleProxyRequest = (...args) => {
+    const request: Promise<void> = handle(...args).finally(() => inFlight.delete(request));
+    inFlight.add(request);
+    return request;
+  };
+  return inFlight;
+}
+
+async function settleWithin(requests: Set<Promise<void>>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.allSettled(requests),
+    new Promise((resolve) => (timer = setTimeout(resolve, ms))),
+  ]);
+  clearTimeout(timer);
+}
+
 /**
  * Builds the shutdown routine. Repeated calls (e.g. SIGINT then SIGTERM) share one run.
  * Listeners close first so no new request can touch a torn-down tunnel or a closed database.
@@ -75,6 +102,7 @@ function createShutdown(
     egress: EgressManager;
     telemetry: TelemetryService;
     store: RouterDatabase;
+    inFlight: Set<Promise<void>>;
   }
 ): () => Promise<void> {
   let closing: Promise<void> | null = null;
@@ -89,8 +117,10 @@ function createShutdown(
     } finally {
       clearTimeout(force);
     }
+    await settleWithin(deps.inFlight, SHUTDOWN_DRAIN_MS);
     await deps.sshTunnels.stopAll();
     deps.egress.destroyAll();
+    await settleWithin(deps.inFlight, SHUTDOWN_DRAIN_MS); // anything only a dead socket could unblock
     deps.telemetry.stop(); // flushes what the drained requests recorded
     deps.store.close();
   };
@@ -141,6 +171,7 @@ export async function createRouterApp(options?: {
   const router = new RoutingEngine(store, limiter, quota);
   const telemetry = new TelemetryService(store, limiter, options?.telemetryFlushMs ?? 1000);
   const proxy = new ProxyExecutor(store, limiter, egress, router, telemetry, quota);
+  const inFlight = trackProxyRequests(proxy);
   const logger = options?.logger ?? false;
   await vpn.reconcileOnStartup();
   sshTunnels.startAutoConnect();
@@ -203,7 +234,7 @@ export async function createRouterApp(options?: {
       telemetry,
       proxy,
       quota,
-      close: createShutdown([publicApp, adminApp], { quota, router, sshTunnels, egress, telemetry, store }),
+      close: createShutdown([publicApp, adminApp], { quota, router, sshTunnels, egress, telemetry, store, inFlight }),
     };
   }
 
@@ -240,6 +271,6 @@ export async function createRouterApp(options?: {
     telemetry,
     proxy,
     quota,
-    close: createShutdown([app], { quota, router, sshTunnels, egress, telemetry, store }),
+    close: createShutdown([app], { quota, router, sshTunnels, egress, telemetry, store, inFlight }),
   };
 }

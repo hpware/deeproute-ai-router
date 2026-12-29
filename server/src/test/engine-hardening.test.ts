@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { it, type TestContext } from 'node:test';
 import { DEFAULT_RATE_LIMITS } from '@deeproute/shared';
 import { createRouterApp } from '../app.js';
@@ -105,9 +110,11 @@ it('rejects truncated discovery responses and applies one wall-clock deadline ac
   assert.ok(slow.latencyMs < 1000);
 });
 
-it('discards discoveries superseded by a newer refresh, a URL change or a provider type change', async t => {
-  const { store, provider, respond, baseUrl } = await fixture(t);
-  for (const change of ['refresh', 'url', 'preset']) {
+it('discards discoveries superseded by another refresh or provider, catalog or account edits', async t => {
+  const { store, provider, respond, baseUrl, first } = await fixture(t);
+  // Exercise the snapshots even when multiple writes share the same timestamp.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const change of ['refresh', 'url', 'preset', 'catalog', 'account', 'updatedAt']) {
     const current = store.updateProvider(provider.id, {
       baseUrl, preset: 'custom', discoveredModels: ['original'],
     })!;
@@ -117,13 +124,95 @@ it('discards discoveries superseded by a newer refresh, a URL change or a provid
     if (change === 'refresh') {
       respond(res => { res.end('{"data":["new"]}'); });
       assert.equal((await discoverLocalModels(store, current)).reachable, true);
+    } else if (change === 'catalog') {
+      store.updateProvider(provider.id, { discoveredModels: ['manual'] });
+    } else if (change === 'account') {
+      store.updateAccount(first.id, { apiKey: 'edited' });
+    } else if (change === 'updatedAt') {
+      t.mock.timers.tick(1);
+      store.updateProvider(provider.id, { name: 'Renamed' });
     } else {
       store.updateProvider(provider.id, change === 'url' ? { baseUrl: baseUrl + '/different' } : { preset: 'numes' });
     }
     delayed.end('{"data":["stale"]}');
     assert.match((await stale).error ?? '', /superseded/i);
-    assert.deepEqual(store.getProvider(provider.id)?.discoveredModels, [change === 'refresh' ? 'new' : 'original']);
+    const expected = change === 'refresh' ? 'new' : change === 'catalog' ? 'manual' : 'original';
+    assert.deepEqual(store.getProvider(provider.id)?.discoveredModels, [expected]);
   }
+});
+
+it('keeps a synced empty catalog authoritative after failed discovery', async t => {
+  const { store, provider, respond, router, route, hits, post } = await fixture(t);
+  respond(res => { res.end('{"data":[]}'); });
+  assert.equal((await discoverLocalModels(store, provider)).reachable, true);
+  const synced = store.getProvider(provider.id)!;
+  assert.ok(synced.modelsSyncedAt);
+  assert.equal(synced.modelsSyncedAt, synced.lastHealthCheckAt);
+  respond(res => { res.writeHead(503).end('offline'); });
+  assert.equal((await discoverLocalModels(store, synced)).reachable, false);
+  const offline = store.getProvider(provider.id)!;
+  assert.equal(offline.lastHealthStatus, 'offline');
+  assert.equal(offline.modelsSyncedAt, synced.modelsSyncedAt);
+  assert.deepEqual(router.availableModels(route), []);
+  assert.match((await post()).payload, /model_not_in_catalog/);
+  assert.equal(hits.length, 0);
+});
+
+it('rejects invalid HTTP 200 catalogs without erasing prior models or changing the sync date', async t => {
+  const { store, provider, respond } = await fixture(t);
+  respond(res => { res.end('{"models":[{"name":"kept"}]}'); });
+  assert.equal((await discoverLocalModels(store, provider)).reachable, true);
+  const synced = store.getProvider(provider.id)!;
+  for (const body of ['{}', 'null', '{"error":{"message":"no"},"data":[]}', '{"models":{}}', '{"data":[{}]}']) {
+    respond(res => { res.end(body); });
+    const result = await discoverLocalModels(store, store.getProvider(provider.id)!);
+    assert.equal(result.reachable, false, body);
+    const current = store.getProvider(provider.id)!;
+    assert.deepEqual(current.discoveredModels, ['kept']);
+    assert.equal(current.modelsSyncedAt, synced.modelsSyncedAt);
+  }
+  respond(res => { res.end('[]'); });
+  assert.equal((await discoverLocalModels(store, store.getProvider(provider.id)!)).reachable, true);
+  assert.deepEqual(store.getProvider(provider.id)?.discoveredModels, []);
+});
+
+it('retries dirty counters on a later timer tick after SQLite contention and failed writes', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const dir = mkdtempSync(join(tmpdir(), 'deeproute-counter-'));
+  const dbPath = join(dir, 'test.sqlite');
+  const { store, router, close } = await createRouterApp({ dbPath, seedDefaults: false, telemetryFlushMs: 0 });
+  const writer = new DatabaseSync(dbPath);
+  t.after(async () => {
+    writer.close();
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const provider = store.createProvider({
+    name: 'mock', slug: 'mock', preset: 'custom', category: 'cloud-api', baseUrl: 'http://127.0.0.1', defaultModel: 'chat',
+  });
+  store.createAccount({ providerId: provider.id, label: 'mock' });
+  const route = store.createVirtualApi({ name: 'Test', slug: 'test' });
+  const counter = () => store.getVirtualApi(route.id)!.requestCounter;
+  store.db.exec('PRAGMA busy_timeout = 0');
+  router.selectCandidates(route, 'chat');
+  writer.exec('BEGIN IMMEDIATE');
+  const errors = t.mock.method(console, 'error', () => {});
+  t.mock.timers.tick(1000);
+  assert.equal(counter(), 0);
+  writer.exec('ROLLBACK');
+  t.mock.timers.tick(1000);
+  assert.equal(counter(), 1);
+  store.db.exec(`CREATE TRIGGER fail_flush BEFORE UPDATE ON virtual_apis
+    BEGIN SELECT RAISE(ABORT, 'write failed'); END`);
+  router.selectCandidates(route, 'chat');
+  router.flushCounters();
+  assert.equal(store.db.isTransaction, false);
+  assert.equal(counter(), 1);
+  store.db.exec('DROP TRIGGER fail_flush');
+  router.selectCandidates(route, 'chat');
+  t.mock.timers.tick(1000);
+  assert.equal(counter(), 3);
+  assert.equal(errors.mock.callCount(), 2);
 });
 
 it('retains live quota exhaustion when a malformed window appears beside a valid one', async t => {
@@ -314,6 +403,7 @@ it('reports only relevant rejection reasons and logs refused calls once without 
   telemetry.flush();
   const logs = store.listRequestLogs();
   assert.equal(logs.length, refused);
+  assert.ok(logs.slice(0, 2).every(log => log.failoverReason === null));
   assert.equal(store.getAllTimeStats().totalRequests, refused);
   assert.ok(logs.every(log => !log.accountId && !log.providerId && log.stream && log.errorMessage));
   assert.equal(hits.length, 0);
@@ -321,6 +411,61 @@ it('reports only relevant rejection reasons and logs refused calls once without 
 
 const done = 'data: [DONE]\n\n';
 const delta = 'data: {"choices":[{"delta":{"content":"word"}}]}\n\n';
+
+it('accepts complete JSON for a stream request and retries HTTP 200 JSON errors', async t => {
+  const { respond, post, hits, store, telemetry, first, limiter } = await fixture(t, true);
+  const answer = '{"choices":[{"message":{"content":"answer"}}],"usage":{"total_tokens":9}}';
+  respond(res => {
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(hits.length === 2 ? '{"error":{"message":"no capacity"}}' : answer);
+  });
+  for (const attempts of [1, 2]) {
+    const result = await post({ stream: true });
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.headers['x-deeproute-attempts'], String(attempts));
+    assert.match(String(result.headers['content-type']), /application\/json/);
+    assert.equal(result.payload, answer);
+  }
+  telemetry.flush();
+  const logs = store.listRequestLogs();
+  assert.deepEqual(logs.map(log => log.attempts), [2, 1]);
+  assert.ok(logs.every(log => !log.stream && log.totalTokens === 9));
+  assert.match(limiter.getAccountRuntime(first.id).lastError ?? '', /no capacity/);
+});
+
+it('flushes complete terminal SSE events at EOF without a trailing blank line', async t => {
+  const { respond, post, hits, store, telemetry } = await fixture(t, true);
+  for (const [path, frame] of [
+    ['chat/completions', 'data: [DONE]'],
+    ['messages', 'event: message_stop\ndata: {"type":"message_stop"}\n'],
+    ['responses', 'data: {"type":"response.completed"}'],
+  ]) {
+    respond(res => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(delta + frame.slice(0, 7));
+      res.end(frame.slice(7));
+    });
+    const result = await post({ stream: true }, path);
+    assert.equal(result.payload, delta + frame.trimEnd() + '\n\n');
+  }
+  assert.equal(hits.length, 3);
+  telemetry.flush();
+  assert.deepEqual(store.listRequestLogs().map(log => log.statusCode), [200, 200, 200]);
+});
+
+it('requires distinct finished choices or an explicit DONE for multi-choice chat SSE', async t => {
+  const { respond, post, telemetry, store } = await fixture(t);
+  const finished = (index: number) => 'data: ' + JSON.stringify({ choices: [{ index, finish_reason: 'stop' }] }) + '\n\n';
+  const partial = finished(0) + finished(0) + finished(2);
+  for (const tail of ['', finished(1), done]) {
+    respond(res => { res.end(partial + tail); });
+    const result = await post({ n: 2, stream: true });
+    if (tail) assert.equal(result.payload, partial + tail);
+    else assert.match(result.payload, /event: error/);
+    telemetry.flush();
+    assert.equal(store.listRequestLogs()[0].statusCode, tail ? 200 : 502);
+  }
+});
 
 for (const [name, content] of Object.entries({
   'error event': 'event: error\ndata: {"message":"oops"}\n\n',
@@ -351,15 +496,16 @@ for (const [name, content] of Object.entries({
   });
 }
 
-it('keeps TTFT running through SSE comments and preserves a successful prelude', async t => {
+it('keeps TTFT running through SSE comments and Anthropic pings and preserves a successful prelude', async t => {
   const { respond, first, provider, store, post, limiter, hits } = await fixture(t, true);
   store.updateProvider(provider.id, { limits: { ttftTimeoutMs: 75, timeoutMs: 1000 } });
+  const prelude = ': keep-alive\n\nevent: ping\ndata: {}\n\ndata: {"type":"ping"}\n\n';
   respond(res => {
-    res.write(': keep-alive\n\n');
+    res.write(prelude);
     if (hits.length === 2) res.end(delta + done);
   });
-  const result = await post({ stream: true });
-  assert.equal(result.payload, ': keep-alive\n\n' + delta + done);
+  const result = await post({ stream: true }, 'messages');
+  assert.equal(result.payload, prelude + delta + done);
   assert.match(limiter.getAccountRuntime(first.id).lastError ?? '', /TTFT/);
 });
 
@@ -372,13 +518,14 @@ for (const failure of ['error', 'early EOF', 'abort']) {
     });
     store.updateVirtualApi(route.id, { targets: [], groupIds: [group.id] });
     const bind = t.mock.method(router, 'bindSession');
+    const message = 'overloaded "now"\nretry later ' + 'x'.repeat(900);
     let finish!: () => void;
     respond(res => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(delta);
       finish = () => {
         if (failure === 'abort') res.destroy();
-        else res.end(failure === 'error' ? 'event: error\ndata: {"error":true}\n\n' : '');
+        else res.end(failure === 'error' ? 'event: error\ndata: ' + JSON.stringify({ error: { message } }) + '\n\n' : '');
       };
     });
     const url = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -396,6 +543,11 @@ for (const failure of ['error', 'early EOF', 'abort']) {
     assert.equal(limiter.getAccountRuntime(first.id).consecutiveFailures, 1);
     telemetry.flush();
     assert.deepEqual(store.listRequestLogs().map(log => log.statusCode), [502]);
+    if (failure === 'error') {
+      const payload = JSON.parse(text.split('event: error\ndata: ')[1]) as { error: { message: string } };
+      assert.ok(payload.error.message.endsWith(message.slice(0, 500)));
+      assert.equal(store.listRequestLogs()[0].errorMessage, payload.error.message);
+    }
   });
 }
 
@@ -485,4 +637,149 @@ it('records a terminal pre-commit SSE failure against the attempted account exac
   assert.match(logs[0].errorMessage ?? '', /response.failed/);
   assert.equal(limiter.getAccountRuntime(first.id).consecutiveFailures, 1);
   assert.equal(limiter.getGlobalRuntime().activeConcurrency, 0);
+});
+
+it('excludes disconnected managed pins and pool exits, including changes after selection', async t => {
+  const { store, router, route, first, post, hits } = await fixture(t);
+  const ssh = store.createEgressProfile({ name: 'ssh', kind: 'bind-ip', bindIp: '127.0.0.1' });
+  const vpn = store.createEgressProfile({ name: 'vpn', kind: 'bind-ip', bindIp: '127.0.0.1' });
+  const tunnel = store.createSshTunnel({
+    name: 'tunnel', host: 'localhost', username: 'test', autoConnect: false, egressProfileId: ssh.id,
+  });
+  const profile = store.createVpnProfile({
+    name: 'vpn', protocol: 'wireguard', rawConfig: '', configPreview: '', egressProfileId: vpn.id,
+  });
+  const blocked = async () => {
+    const result = await post();
+    assert.equal(result.statusCode, 503);
+    assert.match(result.payload, /egress_unavailable/);
+    assert.equal(hits.length, 0);
+  };
+  store.updateAccount(first.id, { egressProfileId: ssh.id });
+  await blocked();
+  store.updateSshTunnelStatus(tunnel.id, 'connected', null);
+  const [pinned] = router.selectCandidates(route, 'chat');
+  assert.equal(router.resolveAttemptEgress(route, pinned)?.id, ssh.id);
+  store.updateSshTunnelStatus(tunnel.id, 'error', 'down');
+  assert.equal(router.resolveAttemptEgress(route, pinned), undefined);
+  await blocked();
+  store.updateAccount(first.id, { egressProfileId: null });
+  const pool = store.updateVirtualApi(route.id, { egressRotationIds: [ssh.id, vpn.id] })!;
+  await blocked();
+  store.updateVpnProfileStatus(profile.id, 'connected', null);
+  const [rotating] = router.selectCandidates(pool, 'chat');
+  for (let i = 0; i < 3; i++) assert.equal(router.resolveAttemptEgress(pool, rotating)?.id, vpn.id);
+  store.updateVpnProfileStatus(profile.id, 'disconnected', null);
+  assert.equal(router.resolveAttemptEgress(pool, rotating), undefined);
+  await blocked();
+  store.updateVirtualApi(route.id, { egressRotationIds: [] });
+  store.createEgressProfile({ id: 'egress_direct', name: 'Direct', kind: 'direct', enabled: false });
+  await blocked();
+});
+
+for (const kind of ['http-proxy', 'socks5-proxy'] as const) {
+  it('closes stalled ' + kind + ' handshakes for discovery, inference timeouts and client cancellation', async t => {
+    const { store, egress, provider, first, post, app, limiter } = await fixture(t);
+    const sockets = new Set<net.Socket>();
+    const proxy = net.createServer(socket => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.resume();
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    t.after(() => {
+      for (const socket of sockets) socket.destroy();
+      proxy.close();
+    });
+    const addr = proxy.address();
+    assert(addr && typeof addr === 'object');
+    const scheme = kind === 'http-proxy' ? 'http' : 'socks5h';
+    const exit = store.createEgressProfile({
+      name: 'silent', kind, proxyUrl: scheme + '://127.0.0.1:' + addr.port,
+    });
+    const baseUrl = 'https://127.0.0.1:8443/v1';
+    store.updateProvider(provider.id, { baseUrl, limits: { ttftTimeoutMs: 100, timeoutMs: 5000 } });
+    store.updateAccount(first.id, { egressProfileId: exit.id });
+    const expectClosed = async () => {
+      await Promise.all([...sockets].map(socket => once(socket, 'close', { signal: AbortSignal.timeout(1000) })));
+      assert.equal(sockets.size, 0);
+    };
+    const handshakes = t.mock.fn();
+    proxy.on('connection', handshakes);
+    const result = await probeModelsAtUrl({ baseUrl, timeoutMs: 120, egress, egressProfile: exit });
+    assert.equal(result.reachable, false);
+    assert.ok(handshakes.mock.callCount() > 0);
+    await expectClosed();
+    const before = handshakes.mock.callCount();
+    assert.equal((await post()).statusCode, 502);
+    assert.ok(handshakes.mock.callCount() > before);
+    await expectClosed();
+    store.updateProvider(provider.id, { limits: { ttftTimeoutMs: 5000 } });
+    const url = await app.listen({ host: '127.0.0.1', port: 0 });
+    const pending = once(proxy, 'connection', { signal: AbortSignal.timeout(2000) });
+    const client = http.request(url + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+    });
+    client.on('error', () => {});
+    client.end('{"model":"chat"}');
+    await pending;
+    client.destroy();
+    await expectClosed();
+    assert.equal(limiter.getGlobalRuntime().activeConcurrency, 0);
+  });
+}
+
+it('records disabled routes as service refusals by slug and API key for inference and models', async t => {
+  const { app, store, route, hits, telemetry } = await fixture(t);
+  store.updateVirtualApi(route.id, { enabled: false });
+  for (const prefix of ['', '/r/api']) {
+    for (const models of [true, false]) {
+      const result = await app.inject({
+        method: models ? 'GET' : 'POST',
+        url: prefix + '/v1/' + (models ? 'models' : 'chat/completions'),
+        headers: prefix ? {} : { authorization: 'Bearer ' + route.apiKey },
+        payload: models ? undefined : { model: 'chat', stream: true },
+      });
+      assert.equal(result.statusCode, 503);
+      assert.equal(result.json().error.type, 'service_unavailable');
+      assert.equal(result.json().error.code, 'disabled_route');
+    }
+  }
+  telemetry.flush();
+  const logs = store.listRequestLogs();
+  assert.equal(logs.length, 4);
+  assert.ok(logs.every(log => log.virtualApiId === route.id && log.statusCode === 503 && log.attempts === 0 &&
+    !log.accountId && !log.providerId && !log.failoverReason && log.errorMessage?.includes('disabled')));
+  assert.equal(hits.length, 0);
+});
+
+it('leads a missing model refusal with the catalog mismatch before other account skips', async t => {
+  const { store, first, other, hits, post } = await fixture(t, true);
+  store.updateAccount(first.id, { tokenExpiresAt: expired });
+  store.updateProvider(other.id, { discoveredModels: ['chat'] });
+  const result = await post({ model: 'typo' });
+  assert.equal(result.statusCode, 503);
+  assert.match(result.json().error.message, /^Model "typo".*synced provider catalog.*token expired/);
+  assert.equal(hits.length, 0);
+});
+
+it('does not reuse an earlier 404 or its account when a retry is blocked locally', async t => {
+  const { store, second, other, hits, post, respond, telemetry } = await fixture(t, true);
+  respond(res => { res.writeHead(404).end('not found'); });
+  for (const scope of ['account', 'provider']) {
+    store.updateAccount(second.id, { limits: { tpm: scope === 'account' ? 1 : 0 } });
+    if (scope === 'provider') store.updateProvider(other.id, { limits: { tpm: 1 } });
+    const result = await post({ max_tokens: 100 });
+    assert.equal(result.statusCode, 429);
+    assert.match(result.json().error.message, new RegExp(scope + '_tpm_'));
+    telemetry.flush();
+    const [log] = store.listRequestLogs();
+    assert.equal(log.statusCode, 429);
+    assert.equal(log.accountId, null);
+    assert.equal(log.providerId, null);
+    assert.equal(log.errorMessage, result.json().error.message);
+    assert.equal(log.attempts, 1);
+  }
+  assert.deepEqual(hits, ['Bearer one', 'Bearer one']);
 });

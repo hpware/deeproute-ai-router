@@ -13,7 +13,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { ApiError, sendChat, type ChatUsage, type ServedBy } from '@/lib/api';
 import { formatInt, formatMs, humanizeUpstreamError, plural } from '@/lib/format';
 import { buildRouteModels, defaultRouteModel, serverLabel, type RouteModels } from '@/lib/models';
-import { attachedGroups, enabledEgressIds, isAccountRoutable, laneColor, resolveLanes, usesAccountPool } from '@/lib/routing';
+import { attachedGroups, isAccountRoutable, laneColor, resolveLanes, usesAccountPool } from '@/lib/routing';
 
 const BURST = 4;
 const MAX_RUNS = 24;
@@ -188,17 +188,16 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   const groups = subscriptionGroups.data ?? [];
   const members = attachedGroups(route, groups).flatMap((g) => (g.enabled ? g.accountIds : []));
   const providerById = new Map((providers.data ?? []).map((p) => [p.id, p]));
-  const liveEgress = enabledEgressIds(egress.data);
   const labels = [
     ...new Set([
       ...members.flatMap((id) => {
         const account = accounts.data?.find((a) => a.id === id);
-        return account && isAccountRoutable(account, providerById.get(account.providerId), liveEgress)
+        return account && isAccountRoutable(account, providerById.get(account.providerId), route, egress.data)
           ? [account.label]
           : [];
       }),
       ...(usesAccountPool(route, groups)
-        ? resolveLanes(route.targets, accounts.data ?? [], providers.data ?? [], egress.data).map(
+        ? resolveLanes(route, accounts.data ?? [], providers.data ?? [], egress.data).map(
             (l) => l.account.label
           )
         : []),

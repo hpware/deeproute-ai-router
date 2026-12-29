@@ -357,6 +357,12 @@ export class RouterDatabase {
     this.ensureColumn('virtual_apis', 'privacy_mode', "TEXT NOT NULL DEFAULT 'any'");
     this.ensureColumn('virtual_apis', 'group_ids_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('ssh_tunnels', 'public_key', 'TEXT');
+    if (this.ensureColumn('providers', 'models_synced_at', 'TEXT')) {
+      // Before this column existed, a healthy check was the only record of a successful sync.
+      this.db.exec(
+        "UPDATE providers SET models_synced_at = last_health_check_at WHERE last_health_status = 'healthy'"
+      );
+    }
     this.migrateLegacyZdrDefaults();
   }
 
@@ -429,11 +435,12 @@ export class RouterDatabase {
     }
   }
 
-  private ensureColumn(table: string, column: string, definition: string): void {
+  /** Returns true when the column was missing and has just been added. */
+  private ensureColumn(table: string, column: string, definition: string): boolean {
     const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === column)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-    }
+    if (cols.some((c) => c.name === column)) return false;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    return true;
   }
 
   private seedDefaultsIfEmpty(): void {
@@ -877,6 +884,25 @@ export class RouterDatabase {
     return Number(res.changes) > 0;
   }
 
+  /**
+   * Exits whose DeepRoute-managed tunnel is not up, so routing must not use them. A VPN profile
+   * only counts when its exit binds to the tunnel: proxy sidecars (Gluetun) run outside
+   * DeepRoute and never become "connected" here.
+   */
+  public getUnavailableManagedEgressIds(): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT egress_profile_id AS id FROM ssh_tunnels
+          WHERE egress_profile_id IS NOT NULL AND status != 'connected'
+         UNION
+         SELECT v.egress_profile_id FROM vpn_profiles v
+           JOIN egress_profiles e ON e.id = v.egress_profile_id
+          WHERE v.status != 'connected' AND e.kind = 'bind-ip'`
+      )
+      .all() as Array<{ id: string }>;
+    return new Set(rows.map((r) => r.id));
+  }
+
   // -------------------- Providers --------------------
 
   private mapProviderRow(row: Record<string, unknown>): Provider {
@@ -905,6 +931,7 @@ export class RouterDatabase {
       dataPolicy: { ...defaultPolicy, ...parsedPolicy },
       offPeak: { ...DEFAULT_OFF_PEAK_SCHEDULE, ...parsedOffPeak },
       discoveredModels: safeJsonParse<string[]>(row.discovered_models_json, []),
+      modelsSyncedAt: row.models_synced_at ? String(row.models_synced_at) : null,
       lastHealthCheckAt: row.last_health_check_at ? String(row.last_health_check_at) : null,
       lastHealthStatus: (row.last_health_status ? String(row.last_health_status) : 'unknown') as
         | 'unknown'
@@ -1019,6 +1046,8 @@ export class RouterDatabase {
       dataPolicy: Partial<ProviderDataPolicy>;
       offPeak: Partial<OffPeakSchedule>;
       discoveredModels: string[];
+      /** Last successful catalog sync; null or omitted keeps the stored value. */
+      modelsSyncedAt: string | null;
       lastHealthCheckAt: string | null;
       lastHealthStatus: 'unknown' | 'healthy' | 'offline';
       lastLatencyMs: number | null;
@@ -1041,6 +1070,7 @@ export class RouterDatabase {
       limits: nextLimits,
       dataPolicy: nextPolicy,
       offPeak: nextOffPeak,
+      modelsSyncedAt: patch.modelsSyncedAt ?? existing.modelsSyncedAt ?? null,
       baseUrl: (patch.baseUrl ?? existing.baseUrl).replace(/\/+$/, ''),
       updatedAt: new Date().toISOString(),
     };
@@ -1050,7 +1080,7 @@ export class RouterDatabase {
           name = ?, slug = ?, category = ?, preset = ?, api_format = ?, base_url = ?, default_model = ?,
           model_map_json = ?, default_headers_json = ?, supports_streaming = ?, is_local = ?,
           enabled = ?, limits_json = ?, data_policy_json = ?, off_peak_json = ?, discovered_models_json = ?,
-          last_health_check_at = ?, last_health_status = ?, last_latency_ms = ?, updated_at = ?
+          models_synced_at = ?, last_health_check_at = ?, last_health_status = ?, last_latency_ms = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -1070,6 +1100,7 @@ export class RouterDatabase {
         JSON.stringify(next.dataPolicy),
         JSON.stringify(next.offPeak),
         JSON.stringify(next.discoveredModels),
+        next.modelsSyncedAt,
         next.lastHealthCheckAt,
         next.lastHealthStatus,
         next.lastLatencyMs,

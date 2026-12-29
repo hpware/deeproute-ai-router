@@ -5,7 +5,6 @@ import { Badge } from '@/components/ui/badge';
 import { plural } from '@/lib/format';
 import {
   attachedGroups,
-  enabledEgressIds,
   GROUP_STRATEGIES,
   isAccountRoutable,
   predictSequence,
@@ -19,7 +18,10 @@ export function RouteMap({
   route,
   counter,
 }: {
-  route: Pick<VirtualApi, 'strategy' | 'alternateEvery' | 'targets' | 'groupIds' | 'fallbackToLocal'>;
+  route: Pick<
+    VirtualApi,
+    'strategy' | 'alternateEvery' | 'targets' | 'groupIds' | 'fallbackToLocal' | 'egressRotationIds'
+  >;
   counter: number;
 }) {
   const { accounts, providers, subscriptionGroups, egress } = useRouterData();
@@ -30,13 +32,12 @@ export function RouteMap({
   const allGroups = subscriptionGroups.data ?? [];
   const groups = attachedGroups(route, allGroups);
   const providerById = new Map(providers.data.map((p) => [p.id, p]));
-  const liveEgress = enabledEgressIds(egress.data);
   const usable = accounts.data.filter((a) =>
-    isAccountRoutable(a, providerById.get(a.providerId), liveEgress)
+    isAccountRoutable(a, providerById.get(a.providerId), route, egress.data)
   );
 
   const hasPool = usesAccountPool(route, allGroups);
-  const lanes = hasPool ? resolveLanes(route.targets, accounts.data, providers.data, egress.data) : [];
+  const lanes = hasPool ? resolveLanes(route, accounts.data, providers.data, egress.data) : [];
   const sequence = predictSequence(route, lanes, counter, 14);
   const localSpill =
     route.fallbackToLocal && usable.some((a) => a.isLocal && !lanes.some((l) => l.account.id === a.id));
@@ -64,7 +65,7 @@ export function RouteMap({
         <p className="text-[13px] text-warning">
           {groups.some((g) => g.enabled)
             ? 'No account in this route’s own pool can take traffic, so only the groups above can.'
-            : 'No account can take traffic here. Requests get a 503 until you add or turn one on.'}
+            : 'No account can take traffic here. Requests get a 503 until an account is on and has an exit that’s on.'}
         </p>
       ) : (
         <>

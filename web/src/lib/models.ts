@@ -6,7 +6,7 @@ import type {
   SubscriptionGroup,
   VirtualApi,
 } from '@deeproute/shared';
-import { attachedGroups, enabledEgressIds, isAccountRoutable, usesAccountPool } from '@/lib/routing';
+import { attachedGroups, isAccountRoutable, usesAccountPool } from '@/lib/routing';
 
 /** One group/provider pairing that a request for a model would reach. */
 export interface ModelServer {
@@ -83,15 +83,20 @@ const isStrictNamespace = (id: string) =>
 const canStandIn = ({ preset }: Provider) =>
   preset !== 'openai' && preset !== 'anthropic' && preset !== 'cloudflare' && preset !== 'deepseek';
 
+/** Whether the model list was ever fetched. A fetched list can be empty, and then it rules out every model. */
+const hasCatalog = (provider: Provider) =>
+  Boolean(provider.modelsSyncedAt) || provider.discoveredModels.length > 0;
+
 interface ProviderCatalog {
   provider: Provider;
   discovered: Set<string>;
+  hasCatalog: boolean;
 }
 
 /** Whether the provider knows this ID as an alias or a fetched model, or its default if never fetched. */
-function listsModel({ provider, discovered }: ProviderCatalog, id: string): boolean {
+function listsModel({ provider, discovered, hasCatalog }: ProviderCatalog, id: string): boolean {
   if (provider.modelMap[id] || discovered.has(id)) return true;
-  return discovered.size === 0 && provider.defaultModel === id;
+  return !hasCatalog && provider.defaultModel === id;
 }
 
 function upstreamFor(catalog: ProviderCatalog, id: string, override: string | null): string {
@@ -121,10 +126,10 @@ interface Candidate {
 }
 
 /** Every ID a client can ask this provider for: alias names, plus fetched models or else its default. */
-function requestableIds({ discoveredModels, defaultModel, modelMap }: Provider): string[] {
+function requestableIds({ provider, hasCatalog }: ProviderCatalog): string[] {
   return [
-    ...(discoveredModels.length > 0 ? discoveredModels : [defaultModel]),
-    ...Object.keys(modelMap),
+    ...(hasCatalog ? provider.discoveredModels : [provider.defaultModel]),
+    ...Object.keys(provider.modelMap),
   ];
 }
 
@@ -157,27 +162,23 @@ export function buildRouteModels(
   const catalogs = new Map<string, ProviderCatalog>(
     providers
       .filter((p) => p.enabled)
-      .map((provider) => [provider.id, { provider, discovered: new Set(provider.discoveredModels) }])
+      .map((provider) => [
+        provider.id,
+        {
+          provider,
+          discovered: new Set(provider.discoveredModels),
+          hasCatalog: hasCatalog(provider),
+        },
+      ])
   );
   const accountById = new Map(accounts.map((a) => [a.id, a]));
-  const liveEgress = enabledEgressIds(egress);
-  const directDisabled = Boolean(egress?.some((e) => e.id === 'egress_direct' && !e.enabled));
-  const hasNonDirectExit = Boolean(egress?.some((e) => e.id !== 'egress_direct' && e.enabled));
-  const rotationPoolEmpty =
-    Boolean(liveEgress) &&
-    (route.egressRotationIds.length > 0
-      ? !route.egressRotationIds.some((id) => liveEgress!.has(id))
-      : directDisabled && !hasNonDirectExit);
 
   const toCandidate = (
     account: Account | undefined,
     rest: Partial<Pick<Candidate, 'override' | 'group' | 'fallbackOnly'>> = {}
   ): Candidate[] => {
     const catalog = account && catalogs.get(account.providerId);
-    if (!account || !catalog || !isAccountRoutable(account, catalog.provider, liveEgress, now)) return [];
-    // Accounts without a pin of their own leave through the route's rotation pool.
-    const pinned = account.egressProfileId && account.egressProfileId !== 'egress_direct';
-    if (!catalog.provider.isLocal && !pinned && rotationPoolEmpty) return [];
+    if (!account || !catalog || !isAccountRoutable(account, catalog.provider, route, egress, now)) return [];
     return [
       {
         account,
@@ -248,7 +249,7 @@ export function buildRouteModels(
     const knows = (c: Candidate) => c.override !== null || lists(c);
     // A fetched list without the model rules the provider out, even as a stand-in.
     const allowed = (c: Candidate) =>
-      allowedByPrivacy(c.catalog.provider, mode) && (knows(c) || c.catalog.discovered.size === 0);
+      allowedByPrivacy(c.catalog.provider, mode) && (knows(c) || !c.catalog.hasCatalog);
     const strict = isStrictNamespace(id);
 
     // Whoever knows the exact ID beats a vendor prefix guess, across the groups and the pool alike.
@@ -271,12 +272,12 @@ export function buildRouteModels(
     const add = (c: Candidate, fallbackOnly: boolean) => {
       if (seen.has(c.account.id)) return;
       seen.add(c.account.id);
-      const { provider, discovered } = c.catalog;
+      const { provider, hasCatalog } = c.catalog;
       const upstreamId = upstreamFor(c.catalog, id, c.override);
       const passesThrough = upstreamId === id || upstreamId === stripped;
       // With no fetched list to check against, trust the vendor prefix or the group's own globs.
       const trusted =
-        discovered.size === 0 &&
+        !hasCatalog &&
         passesThrough &&
         (matchesNamespace(id, provider) ||
           Boolean(c.group?.modelPatterns.some((p) => p.trim() && p.trim() !== '*')));
@@ -312,7 +313,7 @@ export function buildRouteModels(
 
   const catalogList = [...catalogs.values()];
   const ids = new Set([
-    ...catalogList.flatMap((c) => requestableIds(c.provider)),
+    ...catalogList.flatMap((c) => requestableIds(c)),
     ...[...inRotation, ...spill].flatMap((c) => c.override ?? []),
   ]);
   const enabledCount = new Map<string, number>();

@@ -32,10 +32,9 @@ export function parseWireGuardConf(raw: string): ParsedVpnConfig {
   const sanitizedLines: string[] = [];
   const previewLines: string[] = [];
 
-  let tunnelIp: string | null = null;
   let endpoint: string | null = null;
   let wgPrivateKey: string | undefined;
-  let wgAddresses: string | undefined;
+  const addresses: string[] = [];
   let wgPublicKey: string | undefined;
   let wgEndpointIp: string | undefined;
   let wgEndpointPort: string | undefined;
@@ -63,12 +62,7 @@ export function parseWireGuardConf(raw: string): ParsedVpnConfig {
     }
 
     if (keyLower === 'address') {
-      wgAddresses = val;
-      const firstCidr = val.split(',')[0]?.trim() || '';
-      const ipOnly = firstCidr.split('/')[0]?.trim() || '';
-      if (net.isIP(ipOnly) !== 0) {
-        tunnelIp = ipOnly;
-      }
+      addresses.push(val.split('#')[0]!.trim());
     } else if (keyLower === 'endpoint') {
       endpoint = val;
       const lastColon = val.lastIndexOf(':');
@@ -91,12 +85,12 @@ export function parseWireGuardConf(raw: string): ParsedVpnConfig {
   }
 
   return {
-    tunnelIp,
+    tunnelIp: primaryTunnelIp(raw),
     endpoint,
     sanitizedConfig: sanitizedLines.join('\n'),
     redactedPreview: previewLines.join('\n'),
     wgPrivateKey,
-    wgAddresses,
+    wgAddresses: addresses.join(', ') || undefined,
     wgPublicKey,
     wgEndpointIp,
     wgEndpointPort,
@@ -166,6 +160,17 @@ export function wireGuardTunnelIps(raw: string): string[] {
   return ips;
 }
 
+/** The address source rules are built on: IPv4 if the config has one (wherever it is), else IPv6. */
+export function primaryTunnelIp(raw: string): string | null {
+  const ips = wireGuardTunnelIps(raw);
+  return ips.find((ip) => net.isIP(ip) === 4) ?? ips[0] ?? null;
+}
+
+/** `ip` flags and host prefix length for one address. */
+function ipRuleFamily(ip: string): { flags: string[]; bits: number } {
+  return net.isIP(ip) === 6 ? { flags: ['-6'], bits: 128 } : { flags: [], bits: 32 };
+}
+
 export class VpnTunnelIpConflictError extends Error {}
 
 /**
@@ -200,7 +205,7 @@ export function buildPolicyRoutedWgQuickConfig(record: VpnProfileRecord): string
   const parsed = parseWireGuardConf(record.rawConfig);
   const tableId = record.routingTable;
   const iface = record.interfaceName;
-  const tunnelIp = record.tunnelIp || parsed.tunnelIp;
+  const tunnelIp = parsed.tunnelIp ?? record.tunnelIp;
   const priority = vpnRulePriority(tableId);
 
   const lines = parsed.sanitizedConfig.split('\n');
@@ -212,10 +217,12 @@ export function buildPolicyRoutedWgQuickConfig(record: VpnProfileRecord): string
     if (!insertedTable && line.trim().toLowerCase() === '[interface]') {
       insertedTable = true;
       out.push(`Table = ${tableId}`);
-      if (tunnelIp && net.isIP(tunnelIp) === 4) {
-        out.push(`PostUp = ip rule add from ${tunnelIp}/32 table ${tableId} priority ${priority}`);
-        out.push(`PostUp = ip route replace default dev ${iface} table ${tableId}`);
-        out.push(`PreDown = ip rule del from ${tunnelIp}/32 table ${tableId} priority ${priority} || true`);
+      if (tunnelIp) {
+        const { flags, bits } = ipRuleFamily(tunnelIp);
+        const ip = ['ip', ...flags].join(' ');
+        out.push(`PostUp = ${ip} rule add from ${tunnelIp}/${bits} table ${tableId} priority ${priority}`);
+        out.push(`PostUp = ${ip} route replace default dev ${iface} table ${tableId}`);
+        out.push(`PreDown = ${ip} rule del from ${tunnelIp}/${bits} table ${tableId} priority ${priority} || true`);
       }
     }
   }
@@ -294,11 +301,6 @@ export class VpnManager {
     }
   }
 
-  private ipv4TunnelIp(record: VpnProfileRecord): string | null {
-    const ip = record.tunnelIp || parseWireGuardConf(record.rawConfig).tunnelIp;
-    return ip && net.isIP(ip) === 4 ? ip : null;
-  }
-
   /** Removes the interface and its source rules, including leftovers from a crash or restart. */
   private async tearDown(record: VpnProfileRecord): Promise<void> {
     const iface = record.interfaceName;
@@ -309,26 +311,28 @@ export class VpnManager {
     if (await this.linkExists(iface)) {
       await this.run('ip', ['link', 'delete', 'dev', iface]).catch(() => {});
     }
-    const ip = this.ipv4TunnelIp(record);
-    if (!ip) return;
-    // No priority given, so rules added with any earlier priority scheme are removed too.
-    for (let i = 0; i < 8; i++) {
-      try {
-        await this.run('ip', ['rule', 'del', 'from', `${ip}/32`, 'table', String(record.routingTable)]);
-      } catch {
-        break; // no matching rule left
+    for (const ip of wireGuardTunnelIps(record.rawConfig)) {
+      const { flags, bits } = ipRuleFamily(ip);
+      // No priority given, so rules added with any earlier priority scheme are removed too.
+      for (let i = 0; i < 8; i++) {
+        try {
+          await this.run('ip', [...flags, 'rule', 'del', 'from', `${ip}/${bits}`, 'table', String(record.routingTable)]);
+        } catch {
+          break; // no matching rule left
+        }
       }
     }
   }
 
   private async isTunnelHealthy(record: VpnProfileRecord): Promise<boolean> {
     if (!(await this.linkExists(record.interfaceName))) return false;
-    const ip = this.ipv4TunnelIp(record);
+    const ip = primaryTunnelIp(record.rawConfig);
     if (!ip) return true;
     try {
-      const { stdout } = await this.run('ip', ['rule', 'show']);
+      const { flags, bits } = ipRuleFamily(ip);
+      const { stdout } = await this.run('ip', [...flags, 'rule', 'show']);
       const source = ip.replace(/\./g, '\\.');
-      const rule = `^${vpnRulePriority(record.routingTable)}:\\s+from ${source}(/32)? lookup ${record.routingTable}\\b`;
+      const rule = `^${vpnRulePriority(record.routingTable)}:\\s+from ${source}(/${bits})? lookup ${record.routingTable}\\b`;
       return new RegExp(rule, 'm').test(stdout);
     } catch {
       return false;
@@ -376,6 +380,7 @@ export class VpnManager {
       // Host-network restarts keep the old interface around; `up` would fail with "already exists".
       await this.tearDown(record);
       await this.run('wg-quick', ['up', confPath]);
+      this.repinEgress(record);
       return this.store.updateVpnProfileStatus(id, 'connected', null)!;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -383,6 +388,15 @@ export class VpnManager {
         ? 'wg-quick is not installed on this host (available automatically inside the Proxmox Docker image with NET_ADMIN).'
         : msg;
       return this.store.updateVpnProfileStatus(id, 'error', friendly)!;
+    }
+  }
+
+  /** Older versions could bind the exit to a dual-stack config's IPv6 address, which has no rule. */
+  private repinEgress(record: VpnProfileRecord): void {
+    const ip = primaryTunnelIp(record.rawConfig);
+    const exit = record.egressProfileId ? this.store.getEgressProfile(record.egressProfileId) : null;
+    if (ip && net.isIP(ip) === 4 && exit?.kind === 'bind-ip' && net.isIP(exit.bindIp ?? '') === 6) {
+      this.store.updateEgressProfile(exit.id, { bindIp: ip });
     }
   }
 

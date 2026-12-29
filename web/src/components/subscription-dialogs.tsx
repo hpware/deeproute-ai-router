@@ -40,6 +40,40 @@ import { FAMILY_META, detectAuthType } from '@/lib/provider-kinds';
 import { GROUP_STRATEGIES } from '@/lib/routing';
 import { cn } from '@/lib/utils';
 
+function toGroupInput(form: SubscriptionGroupInput, patternsText: string): SubscriptionGroupInput {
+  const patterns = patternsText
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return {
+    ...form,
+    name: form.name.trim(),
+    slug: form.slug.trim(),
+    description: form.description?.trim() || null,
+    modelPatterns: patterns.length > 0 ? patterns : ['*'],
+  };
+}
+
+/** Only the fields that differ, so saving leaves everything else as the router has it now. */
+function changedFields(
+  before: SubscriptionGroupInput,
+  after: SubscriptionGroupInput
+): Partial<SubscriptionGroupInput> {
+  const keys = Object.keys(after) as Array<keyof SubscriptionGroupInput>;
+  return Object.fromEntries(
+    keys
+      .filter((key) => JSON.stringify(after[key]) !== JSON.stringify(before[key]))
+      .map((key) => [key, after[key]])
+  );
+}
+
+/** Keeps the edited order and removals, plus whatever was added or removed elsewhere since `before`. */
+function mergeMembers(before: string[], edited: string[], latest: string[]): string[] {
+  const kept = edited.filter((id) => latest.includes(id) || !before.includes(id));
+  const addedElsewhere = latest.filter((id) => !before.includes(id) && !edited.includes(id));
+  return [...kept, ...addedElsewhere];
+}
+
 /** The router refuses larger imports. */
 const MAX_IMPORT = 50;
 
@@ -92,6 +126,8 @@ export function SubscriptionGroupDialog({
   );
 
   const [patternsText, setPatternsText] = useState(() => form.modelPatterns.join(', '));
+  /** What the dialog opened with, to tell what was edited. */
+  const [initial] = useState(() => toGroupInput(form, patternsText));
   const [slugEdited, setSlugEdited] = useState(Boolean(group));
 
   const set = (patch: Partial<SubscriptionGroupInput>) => setForm((f) => ({ ...f, ...patch }));
@@ -133,27 +169,19 @@ export function SubscriptionGroupDialog({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    const patterns = patternsText
-      .split(/[\n,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const payload: SubscriptionGroupInput = {
-      ...form,
-      name: form.name.trim(),
-      slug: form.slug.trim(),
-      description: form.description?.trim() || null,
-      modelPatterns: patterns.length > 0 ? patterns : ['*'],
-    };
+    const payload = toGroupInput(form, patternsText);
 
     const ok = await run(
       async () => {
         if (group) {
-          // Leave untouched members out, or this would undo accounts added since the dialog opened.
-          const { accountIds, ...settings } = payload;
-          const membersChanged = accountIds !== group.accountIds;
-          await api.updateSubscriptionGroup(group.id, membersChanged ? payload : settings);
-        }
-        else await api.createSubscriptionGroup(payload);
+          const patch = changedFields(initial, payload);
+          if (patch.accountIds) {
+            const latest = (await api.subscriptionGroups()).find((g) => g.id === group.id);
+            if (!latest) throw new Error('This group was deleted while you were editing it.');
+            patch.accountIds = mergeMembers(initial.accountIds, patch.accountIds, latest.accountIds);
+          }
+          if (Object.keys(patch).length > 0) await api.updateSubscriptionGroup(group.id, patch);
+        } else await api.createSubscriptionGroup(payload);
         await subscriptionGroups.refresh();
       },
       group ? 'Subscription group saved' : 'Subscription group created'

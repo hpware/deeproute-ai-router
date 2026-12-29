@@ -207,6 +207,12 @@ export class SshTunnelManager {
         : path.join(path.dirname(store.dbPath), 'ssh-keys');
     this.keyDir = baseDir;
     this.knownHostsPath = path.join(baseDir, 'known_hosts');
+    // Tunnels die with the process, so a crash must not leave a row saying one is still up.
+    for (const rec of store.listSshTunnelRecords()) {
+      if (rec.status === 'connected' || rec.status === 'connecting') {
+        store.updateSshTunnelStatus(rec.id, 'disconnected', null);
+      }
+    }
   }
 
   private ensureKeyDir(): void {
@@ -290,7 +296,23 @@ export class SshTunnelManager {
   }
 
   public connect(id: string): Promise<SshTunnelProfile> {
-    return this.runSerialized(id, () => this.connectInternal(id));
+    return this.runSerialized(id, async () => {
+      try {
+        return await this.connectInternal(id);
+      } catch (err) {
+        // E.g. an unwritable key directory: never leave the tunnel stuck in "connecting".
+        if (this.store.getSshTunnelRecord(id)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const state = this.tunnels.get(id);
+          if (state) {
+            state.status = 'error';
+            state.lastError = msg;
+          }
+          this.store.updateSshTunnelStatus(id, 'error', msg);
+        }
+        throw err;
+      }
+    });
   }
 
   private async connectInternal(id: string): Promise<SshTunnelProfile> {
@@ -501,6 +523,8 @@ export class SshTunnelManager {
   }
 
   private async disconnectInternal(id: string, removeKey = false): Promise<SshTunnelProfile | null> {
+    // Recorded before ssh is killed, so routing drops this exit straight away.
+    this.store.updateSshTunnelStatus(id, 'disconnected', null);
     const active = this.tunnels.get(id);
     if (active) {
       active.manuallyStopped = true;
@@ -548,9 +572,7 @@ export class SshTunnelManager {
     }
 
     const rec = this.store.getSshTunnelRecord(id);
-    if (!rec) return null;
-    this.store.updateSshTunnelStatus(id, 'disconnected', null);
-    return this.toPublicProfile(this.store.getSshTunnelRecord(id)!);
+    return rec ? this.toPublicProfile(rec) : null;
   }
 
   public async stopAll(): Promise<void> {

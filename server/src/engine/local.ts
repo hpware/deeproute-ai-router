@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { isDeepStrictEqual } from 'node:util';
 import type { LocalDiscoveryResult, Provider } from '@deeproute/shared';
 import type { RouterDatabase } from '../db/database.js';
 import type { EgressManager } from './egress.js';
@@ -85,7 +86,7 @@ function fetchJson(
   });
 }
 
-function extractModelIds(payload: unknown): string[] {
+function extractModelIds(payload: unknown, cloudflareSearch: boolean): string[] {
   const models: string[] = [];
   const pushEntry = (entry: unknown, preferName = false) => {
     if (typeof entry === 'string' && entry.trim()) {
@@ -103,8 +104,12 @@ function extractModelIds(payload: unknown): string[] {
           (typeof obj.name === 'string' && obj.name.trim()) ||
           (typeof obj.model === 'string' && obj.model.trim()) ||
           '';
-      if (id) models.push(id);
+      if (id) {
+        models.push(id);
+        return;
+      }
     }
+    throw new Error('Invalid model catalog entry');
   };
 
   if (Array.isArray(payload)) {
@@ -113,7 +118,11 @@ function extractModelIds(payload: unknown): string[] {
   }
 
   if (payload && typeof payload === 'object') {
-    const obj = payload as { models?: unknown; data?: unknown; result?: unknown };
+    const obj = payload as { models?: unknown; data?: unknown; result?: unknown; error?: unknown; success?: unknown };
+    if (obj.error != null || obj.success === false) throw new Error('Model catalog returned an error');
+    if (!Array.isArray(obj.data) && !Array.isArray(obj.models) && !(cloudflareSearch && Array.isArray(obj.result))) {
+      throw new Error('Missing model catalog array');
+    }
     if (Array.isArray(obj.data)) {
       for (const item of obj.data) pushEntry(item, false);
     }
@@ -121,7 +130,7 @@ function extractModelIds(payload: unknown): string[] {
       for (const item of obj.models) pushEntry(item, true);
     }
     // Cloudflare Workers AI (/ai/models/search) returns { result: [{ id: "<uuid>", name: "@cf/...", task: { name } }] }
-    if (Array.isArray(obj.result)) {
+    if (cloudflareSearch && Array.isArray(obj.result)) {
       const chatOrEmbedTasks = new Set(['text generation', 'text embeddings']);
       for (const item of obj.result) {
         if (item && typeof item === 'object') {
@@ -133,7 +142,7 @@ function extractModelIds(payload: unknown): string[] {
         pushEntry(item, true);
       }
     }
-  }
+  } else throw new Error('Invalid model catalog response');
 
   return Array.from(new Set(models));
 }
@@ -244,23 +253,27 @@ export async function probeModelsAtUrl(options: {
 
   for (let i = 0; i < urlsToTry.length; i++) {
     const url = urlsToTry[i]!;
-    const targetUrl = new URL(url);
-    const agent =
-      options.egress && options.egressProfile && options.egressProfile.enabled
-        ? options.egress.getAgentForUrl(options.egressProfile, targetUrl)
-        : undefined;
-
     const tryFetch = async (hdrs?: Record<string, string>) => {
-      const fetchPage = (href: string) => {
+      const fetchPage = async (href: string) => {
         const timeoutMs = deadline - Date.now();
         if (timeoutMs <= 0) throw new Error('Model discovery timed out');
-        return fetchJson(href, { headers: hdrs, agent, timeoutMs });
+        const abort = new AbortController();
+        const lease = options.egress?.acquireRequestAgent(options.egressProfile ?? null, new URL(href), {
+          signal: abort.signal, timeoutMs,
+        });
+        try {
+          return await fetchJson(href, { headers: hdrs, agent: lease?.agent, timeoutMs });
+        } finally {
+          abort.abort();
+          lease?.release();
+        }
       };
       const payload = await fetchPage(url);
-      const uniqueModels = new Set<string>(extractModelIds(payload));
+      const cloudflareSearch = url.includes('/models/search');
+      const uniqueModels = new Set<string>(extractModelIds(payload, cloudflareSearch));
 
       // Handle Cloudflare /ai/models/search pagination (up to 5 pages max)
-      if (url.includes('/models/search') && payload && typeof payload === 'object') {
+      if (cloudflareSearch && payload && typeof payload === 'object') {
         const info = (
           payload as { result_info?: { total_pages?: number; total_count?: number; per_page?: number } }
         ).result_info;
@@ -273,7 +286,7 @@ export async function probeModelsAtUrl(options: {
         for (let page = 2; page <= maxPages; page++) {
           const pageUrl = `${url}&page=${page}`;
           const nextPayload = await fetchPage(pageUrl);
-          for (const id of extractModelIds(nextPayload)) uniqueModels.add(id);
+          for (const id of extractModelIds(nextPayload, true)) uniqueModels.add(id);
         }
       }
 
@@ -336,9 +349,19 @@ export async function discoverLocalModels(
     previousCount: provider.discoveredModels.length,
   };
 
+  const selectAccount = () => {
+    const accounts = store.listAccounts().filter(a => a.providerId === provider.id && a.enabled);
+    const selected = accounts.find(a => a.apiKey) ?? accounts[0];
+    if (!selected) return null;
+    const { id, updatedAt, apiKey, externalAccountId, customHeaders, egressProfileId } = selected;
+    return { id, updatedAt, apiKey, externalAccountId, customHeaders, egressProfileId };
+  };
   const matchesConfig = () => {
     const current = store.getProvider(provider.id);
-    return current && current.baseUrl === provider.baseUrl && current.preset === provider.preset &&
+    return current && current.updatedAt === provider.updatedAt &&
+      isDeepStrictEqual(current.discoveredModels, provider.discoveredModels) &&
+      isDeepStrictEqual(current.defaultHeaders, provider.defaultHeaders) &&
+      current.baseUrl === provider.baseUrl && current.preset === provider.preset &&
       current.category === provider.category && current.apiFormat === provider.apiFormat &&
       current.isLocal === provider.isLocal;
   };
@@ -352,10 +375,7 @@ export async function discoverLocalModels(
   generations.set(provider.id, generation);
 
   // Use an enabled account's API key, headers, and pinned egress profile when available
-  const accounts = store
-    .listAccounts()
-    .filter((a) => a.providerId === provider.id && a.enabled);
-  const authAccount = accounts.find((a) => a.apiKey) ?? accounts[0] ?? null;
+  const authAccount = selectAccount();
 
   const headers: Record<string, string> = {
     ...provider.defaultHeaders,
@@ -368,8 +388,8 @@ export async function discoverLocalModels(
   let egressProfile: ReturnType<RouterDatabase['getEgressProfile']> = null;
   if (!provider.isLocal && authAccount?.egressProfileId && authAccount.egressProfileId !== 'egress_direct') {
     const pinned = store.getEgressProfile(authAccount.egressProfileId);
-    if (!pinned || !pinned.enabled) {
-      const msg = 'Pinned egress profile is disabled or missing — discovery blocked (fail-closed).';
+    if (!pinned?.enabled || !egress || store.getUnavailableManagedEgressIds().has(pinned.id)) {
+      const msg = 'Pinned egress profile is disabled, disconnected or missing — discovery blocked (fail-closed).';
       store.updateProvider(provider.id, {
         lastHealthCheckAt: new Date().toISOString(),
         lastHealthStatus: 'offline',
@@ -396,11 +416,14 @@ export async function discoverLocalModels(
     egressProfile,
   });
 
-  if (generations.get(provider.id) !== generation || !matchesConfig()) return superseded();
+  if (generations.get(provider.id) !== generation || !matchesConfig() ||
+      !isDeepStrictEqual(authAccount, selectAccount())) return superseded();
   if (probed.reachable) {
+    const now = new Date().toISOString();
     store.updateProvider(provider.id, {
       discoveredModels: probed.models,
-      lastHealthCheckAt: new Date().toISOString(),
+      modelsSyncedAt: now,
+      lastHealthCheckAt: now,
       lastHealthStatus: 'healthy',
       lastLatencyMs: probed.latencyMs,
     });

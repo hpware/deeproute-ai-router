@@ -7,7 +7,6 @@ import type {
   RoutingStrategy,
   SubscriptionGroup,
   VirtualApi,
-  VirtualApiTarget,
 } from '@deeproute/shared';
 
 export const STRATEGIES: Record<RoutingStrategy, { label: string; summary: string }> = {
@@ -123,6 +122,20 @@ export function enabledEgressIds(egress: EgressProfile[] | null | undefined): Se
   return egress ? new Set(egress.filter((e) => e.enabled).map((e) => e.id)) : null;
 }
 
+/**
+ * True when accounts without an exit of their own have no way out on this route: every exit in its
+ * rotation is off, or it has no rotation and Direct is off along with everything else.
+ */
+export function rotationPoolEmpty(
+  { egressRotationIds }: Pick<VirtualApi, 'egressRotationIds'>,
+  egress: EgressProfile[] | null | undefined
+): boolean {
+  if (!egress) return false;
+  const on = egress.filter((e) => e.enabled);
+  if (egressRotationIds.length > 0) return !on.some((e) => egressRotationIds.includes(e.id));
+  return on.length === 0 && egress.some((e) => e.id === 'egress_direct');
+}
+
 export type RoutingBlock = 'expired' | 'provider-off' | 'exit-off' | 'off-peak';
 
 /** Why the router skips an account that is itself on, whatever the route. Null when it doesn't. */
@@ -143,31 +156,35 @@ export function routingBlock(
   return isLockedByOffPeak(provider.offPeak, now) ? 'off-peak' : null;
 }
 
+/** Whether this route can send the account traffic, given the exits it rotates through. */
 export function isAccountRoutable(
   account: Account,
   provider: Provider | undefined,
-  liveEgress: Set<string> | null,
+  route: Pick<VirtualApi, 'egressRotationIds'>,
+  egress: EgressProfile[] | null | undefined,
   now = new Date()
 ): boolean {
   if (!account.enabled || !provider) return false;
-  return routingBlock(account, provider, liveEgress, now) === null;
+  if (routingBlock(account, provider, enabledEgressIds(egress), now) !== null) return false;
+  // Accounts without a pin of their own leave through the route's rotation pool.
+  const pinned = account.egressProfileId && account.egressProfileId !== 'egress_direct';
+  return provider.isLocal || Boolean(pinned) || !rotationPoolEmpty(route, egress);
 }
 
 /** Accounts in a route's own pool, in order. Mirrors RoutingEngine.selectCandidates. */
 export function resolveLanes(
-  targets: VirtualApiTarget[],
+  route: Pick<VirtualApi, 'targets' | 'egressRotationIds'>,
   accounts: Account[],
   providers: Provider[],
   egress?: EgressProfile[] | null,
   now = new Date()
 ): RouteLane[] {
   const providerById = new Map(providers.map((p) => [p.id, p]));
-  const liveEgress = enabledEgressIds(egress);
   const usable = accounts.filter((a) =>
-    isAccountRoutable(a, providerById.get(a.providerId), liveEgress, now)
+    isAccountRoutable(a, providerById.get(a.providerId), route, egress, now)
   );
 
-  if (targets.length === 0) {
+  if (route.targets.length === 0) {
     // No explicit pool: the router uses every enabled cloud account, or local ones if that's all there is.
     const cloud = usable.filter((a) => !a.isLocal);
     return (cloud.length > 0 ? cloud : usable).map((account) => ({
@@ -178,7 +195,7 @@ export function resolveLanes(
   }
 
   const byId = new Map(usable.map((a) => [a.id, a]));
-  return [...targets]
+  return [...route.targets]
     .sort((a, b) => a.order - b.order)
     .flatMap((t) => {
       const account = byId.get(t.accountId);

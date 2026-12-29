@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import type { SshAuthMethod, SshTunnelProfile } from '@deeproute/shared';
 import {
   CircleAlertIcon,
@@ -39,7 +39,7 @@ import {
 import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/use-action';
 import { useResource } from '@/hooks/use-resource';
-import { api, type GeneratedSshKeypair, type SshTunnelInput } from '@/lib/api';
+import { api, onAdminUnlocked, type GeneratedSshKeypair, type SshTunnelInput } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 const STATUS = {
@@ -56,6 +56,8 @@ const STATUS = {
 export function SshTunnelsSection() {
   const { egress } = useRouterData();
   const tunnels = useResource(api.sshTunnels, 5000);
+  const reloadTunnels = tunnels.refresh;
+  useEffect(() => onAdminUnlocked(() => void reloadTunnels()), [reloadTunnels]);
   const [editing, setEditing] = useState<SshTunnelProfile | 'new' | null>(null);
 
   const refresh = async () => {

@@ -1,7 +1,11 @@
+import dns from 'node:dns/promises';
+import { once } from 'node:events';
 import http from 'node:http';
 import https from 'node:https';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
+import tls from 'node:tls';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
@@ -23,8 +27,67 @@ interface AgentPair {
 
 const MAX_SOCKETS_PER_EGRESS = 256;
 
+// `socks` is a dependency of socks-proxy-agent, so it has to be resolved from there.
+const { SocksClient } = createRequire(
+  createRequire(import.meta.url).resolve('socks-proxy-agent')
+)('socks') as {
+  SocksClient: {
+    createConnection(options: {
+      proxy: SocksProxyAgent['proxy'];
+      destination: { host: string; port: number };
+      command: 'connect';
+      timeout?: number;
+      existing_socket: net.Socket;
+    }): Promise<unknown>;
+  };
+};
+
+/**
+ * SocksProxyAgent hides its socket until the handshake is done, so a silent proxy could not be
+ * aborted. This one opens the socket itself, tied to `signal`.
+ */
+class CancellableSocksAgent extends SocksProxyAgent {
+  constructor(
+    proxyUrl: string,
+    private readonly signal: AbortSignal,
+    handshakeTimeoutMs?: number
+  ) {
+    super(proxyUrl, { timeout: handshakeTimeoutMs, keepAlive: true, maxSockets: MAX_SOCKETS_PER_EGRESS });
+  }
+
+  public override async connect(
+    _req: http.ClientRequest,
+    opts: Parameters<SocksProxyAgent['connect']>[1]
+  ): Promise<net.Socket> {
+    const target = opts as tls.ConnectionOptions & { secureEndpoint: boolean; host: string; port: number | string };
+    // socks4:// and socks5:// resolve the destination locally; the "a"/"h" schemes leave it to the proxy.
+    const host = this.shouldLookup ? (await dns.lookup(target.host)).address : target.host;
+    const socket = net.connect({ host: this.proxy.host!, port: this.proxy.port, signal: this.signal });
+    socket.on('error', () => {}); // Also covers an abort after the handshake listeners are gone.
+    try {
+      await once(socket, 'connect');
+      await SocksClient.createConnection({
+        proxy: this.proxy,
+        destination: { host, port: Number(target.port) },
+        command: 'connect',
+        timeout: this.timeout ?? undefined,
+        existing_socket: socket,
+      });
+    } catch (err) {
+      socket.destroy();
+      throw err;
+    }
+    if (!target.secureEndpoint) return socket;
+    const { host: hostname, port: _port, path: _path, ...tlsOptions } = target as typeof target & { path?: string };
+    const servername = tlsOptions.servername ?? (net.isIP(hostname) ? undefined : hostname);
+    return tls.connect({ ...tlsOptions, servername, socket });
+  }
+}
+
 export class EgressManager {
   private readonly cache = new Map<string, AgentPair>();
+  /** Per-request proxy agents still in use, mapped to their release function. */
+  private readonly requestAgents = new Map<AgentPair, () => void>();
   private readonly defaultHttpAgent = new http.Agent({
     keepAlive: true,
     maxSockets: MAX_SOCKETS_PER_EGRESS,
@@ -73,8 +136,8 @@ export class EgressManager {
 
   private createAgents(
     profile: EgressProfile,
-    /** Probe-only: lets a hung proxy handshake be torn down. */
-    probe: { signal?: AbortSignal; timeout?: number } = {}
+    /** Private agents only: lets a hung proxy handshake be torn down. */
+    cancel: { signal?: AbortSignal; timeout?: number } = {}
   ): AgentPair {
     const sig = this.buildSignature(profile);
 
@@ -115,12 +178,12 @@ export class EgressManager {
       }
       return {
         http: new HttpProxyAgent(profile.proxyUrl, {
-          ...probe,
+          ...cancel,
           keepAlive: true,
           maxSockets: MAX_SOCKETS_PER_EGRESS,
         }),
         https: new HttpsProxyAgent(profile.proxyUrl, {
-          ...probe,
+          ...cancel,
           keepAlive: true,
           maxSockets: MAX_SOCKETS_PER_EGRESS,
         }),
@@ -132,11 +195,9 @@ export class EgressManager {
       if (!profile.proxyUrl) {
         throw new Error(`Egress profile "${profile.name}" requires proxyUrl`);
       }
-      const socksAgent = new SocksProxyAgent(profile.proxyUrl, {
-        ...probe,
-        keepAlive: true,
-        maxSockets: MAX_SOCKETS_PER_EGRESS,
-      });
+      const socksAgent = cancel.signal
+        ? new CancellableSocksAgent(profile.proxyUrl, cancel.signal, cancel.timeout)
+        : new SocksProxyAgent(profile.proxyUrl, { keepAlive: true, maxSockets: MAX_SOCKETS_PER_EGRESS });
       return {
         http: socksAgent,
         https: socksAgent,
@@ -169,6 +230,35 @@ export class EgressManager {
     return isHttps ? pair.https : pair.http;
   }
 
+  /**
+   * Agent for a single upstream request. Proxy egresses get a private agent so that aborting
+   * `signal` or calling `release` closes even a socket still stuck in the proxy handshake.
+   * Always call `release` once the response is finished with.
+   */
+  public acquireRequestAgent(
+    profile: EgressProfile | null,
+    targetUrl: URL,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {}
+  ): { agent: http.Agent; release: () => void } {
+    if (profile?.kind !== 'http-proxy' && profile?.kind !== 'socks5-proxy') {
+      return { agent: this.getAgentForUrl(profile, targetUrl), release: () => {} };
+    }
+    if (!profile.enabled) throw new Error('Egress profile disabled or missing');
+
+    const abort = new AbortController();
+    const pair = this.createAgents(profile, { signal: abort.signal, timeout: opts.timeoutMs });
+    const release = () => {
+      if (!this.requestAgents.delete(pair)) return;
+      opts.signal?.removeEventListener('abort', release);
+      this.destroyPair(pair);
+      abort.abort();
+    };
+    this.requestAgents.set(pair, release);
+    opts.signal?.addEventListener('abort', release, { once: true });
+    if (opts.signal?.aborted) release();
+    return { agent: targetUrl.protocol === 'https:' ? pair.https : pair.http, release };
+  }
+
   public invalidate(profileId: string): void {
     const existing = this.cache.get(profileId);
     if (existing) {
@@ -187,6 +277,7 @@ export class EgressManager {
   }
 
   public destroyAll(): void {
+    for (const release of [...this.requestAgents.values()]) release();
     for (const pair of this.cache.values()) {
       this.destroyPair(pair);
     }
@@ -221,16 +312,14 @@ export class EgressManager {
     const probeUrlStr = probeUrlOverride || store.getGlobalConfig().ipProbeUrl;
     const started = Date.now();
     const abort = new AbortController();
-    let probeAgents: AgentPair | null = null;
+    let release: (() => void) | undefined;
     let wallClock: NodeJS.Timeout | undefined;
     try {
       const targetUrl = new URL(probeUrlStr);
-      let agent = this.getAgentForUrl(profile, targetUrl); // also rejects disabled profiles
-      if (profile.kind === 'http-proxy' || profile.kind === 'socks5-proxy') {
-        // A private agent, so tearing down a stuck probe never touches live traffic.
-        probeAgents = this.createAgents(profile, { signal: abort.signal, timeout: timeoutMs });
-        agent = targetUrl.protocol === 'https:' ? probeAgents.https : probeAgents.http;
-      }
+      // Proxy probes get a private agent, so tearing down a stuck one never touches live traffic.
+      const lease = this.acquireRequestAgent(profile, targetUrl, { signal: abort.signal, timeoutMs });
+      release = lease.release;
+      const agent = lease.agent;
       const transport = targetUrl.protocol === 'https:' ? https : http;
 
       const body = await new Promise<string>((resolve, reject) => {
@@ -312,7 +401,7 @@ export class EgressManager {
       };
     } finally {
       clearTimeout(wallClock);
-      if (probeAgents) this.destroyPair(probeAgents);
+      release?.();
     }
   }
 }
