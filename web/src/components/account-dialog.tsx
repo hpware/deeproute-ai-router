@@ -18,8 +18,10 @@ import {
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useAction } from '@/hooks/use-action';
+import { useActiveTier } from '@/hooks/use-active-tier';
 import { api } from '@/lib/api';
 import { upstreamModelIds } from '@/lib/models';
+import { formatLimits } from '@/lib/tiers';
 
 const NO_PIN = 'none';
 
@@ -27,12 +29,14 @@ export function AccountDialog({
   provider,
   account,
   onClose,
+  onSaved,
 }: {
   provider: Provider;
   account?: Account;
   onClose: () => void;
+  onSaved?: () => void;
 }) {
-  const { accounts, egress, providers } = useRouterData();
+  const { accounts, egress, presets, providers } = useRouterData();
   const refreshModels = useRefreshModels();
   // The prop is a snapshot from when the dialog opened; a refresh lands in the shared list.
   const liveProvider = providers.data?.find((p) => p.id === provider.id) ?? provider;
@@ -53,6 +57,9 @@ export function AccountDialog({
   const [limits, setLimits] = useState(
     account?.limits ?? { ...DEFAULT_RATE_LIMITS, maxConcurrency: provider.isLocal ? 1 : 0 }
   );
+  const tierPresets = presets.data?.find((p) => p.preset === provider.preset)?.tierPresets ?? [];
+  const [activeTier, setActiveTier] = useActiveTier(tierPresets, limits, liveProvider.category);
+  const providerCaps = formatLimits(liveProvider.limits);
   const [busy, run] = useAction();
 
   const submit = async (e: FormEvent) => {
@@ -78,7 +85,9 @@ export function AccountDialog({
       },
       account ? 'Account saved' : 'Account added'
     );
-    if (ok) onClose();
+    if (!ok) return;
+    onClose();
+    onSaved?.();
   };
 
   return (
@@ -241,7 +250,20 @@ export function AccountDialog({
                   : 'Set these just under the provider’s own limits. The router moves to the next account instead of hitting a 429.'
               }
             >
-              <LimitsFields value={limits} onChange={setLimits} />
+              <LimitsFields
+                value={limits}
+                onChange={setLimits}
+                tierPresets={tierPresets}
+                activeTier={activeTier}
+                onSelectTier={setActiveTier}
+              />
+              {providerCaps && !provider.isLocal && (
+                <p className="text-xs text-pretty text-muted-foreground">
+                  {provider.name} also has a provider-wide lock of{' '}
+                  <span className="font-medium text-foreground tabular-nums">{providerCaps}</span>, shared by all of
+                  its accounts. Raise it by editing the provider if this account’s plan allows more.
+                </p>
+              )}
             </Section>
 
             <Section title="Extra headers" description="Added on top of the provider’s headers for this account only.">

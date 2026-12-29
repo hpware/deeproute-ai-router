@@ -1,5 +1,33 @@
 import type { ProviderPresetDefinition } from '@deeproute/shared';
 
+const openRouterFreePolicy = {
+  storesData: true,
+  trainsOnData: true,
+  zeroDataRetention: false,
+  notes: 'Free endpoints may retain or train on prompts depending on the provider and OpenRouter privacy settings.',
+};
+
+const googleFreePolicy = {
+  storesData: true,
+  trainsOnData: true,
+  zeroDataRetention: false,
+  notes: 'Unpaid API requests may be reviewed and used to improve Google models.',
+};
+
+const mistralFreePolicy = {
+  storesData: true,
+  trainsOnData: true,
+  zeroDataRetention: false,
+  notes: 'Free API requests may be used for model training. Check the organization’s data settings.',
+};
+
+const cohereTrialPolicy = {
+  storesData: true,
+  trainsOnData: true,
+  zeroDataRetention: false,
+  notes: 'Trial requests may be stored and used for training. For non-commercial use only.',
+};
+
 export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
   {
     preset: 'openrouter',
@@ -13,13 +41,40 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
       'X-Title': 'DeepRoute AI Router',
     },
     isLocal: false,
-    limits: { rpm: 20, rpd: 200 },
-    dataPolicy: {
-      storesData: true,
-      trainsOnData: true,
-      zeroDataRetention: false,
-      notes: 'Free (:free) routes may log prompts and train models unless ZDR/paid tier is selected.',
-    },
+    limits: { rpm: 20, rpd: 50 },
+    // https://openrouter.ai/docs/api_reference/limits
+    tierPresets: [
+      {
+        id: 'free-under-10',
+        label: 'Free (< $10 credits)',
+        summary: '20 RPM · 50 RPD on :free models only. Resets at 00:00 UTC.',
+        category: 'deepseek-free',
+        limits: { rpm: 20, rpd: 50 },
+        dataPolicy: openRouterFreePolicy,
+      },
+      {
+        id: 'free-10-plus',
+        label: 'Free ($10+ lifetime credits)',
+        summary: 'Buying $10 in total credits unlocks 20 RPM · 1,000 RPD on :free models only. Resets at 00:00 UTC.',
+        category: 'deepseek-free',
+        limits: { rpm: 20, rpd: 1_000 },
+        dataPolicy: openRouterFreePolicy,
+      },
+      {
+        id: 'paid',
+        label: 'Paid / BYOK',
+        summary: 'Pay as you go or use your own keys across the full catalog. Enable ZDR routing in OpenRouter to restrict eligible endpoints.',
+        category: 'cloud-api',
+        limits: {},
+        dataPolicy: {
+          storesData: false,
+          trainsOnData: false,
+          zeroDataRetention: false,
+          notes: 'Requires ZDR enforcement in OpenRouter, including for BYOK. Payment alone does not enable ZDR.',
+        },
+      },
+    ],
+    dataPolicy: openRouterFreePolicy,
     notes: 'OpenRouter API. Click "Fetch live models" to pull current free/paid model IDs.',
   },
   {
@@ -31,7 +86,23 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 30 },
+    limits: { rpm: 40 },
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free developer tier',
+        summary: '40 RPM target on NVIDIA Build. Daily capacity and model limits can change.',
+        category: 'deepseek-free',
+        limits: { rpm: 40 },
+      },
+      {
+        id: 'enterprise',
+        label: 'Dedicated / Self-hosted NIM',
+        summary: 'Set limits to match your deployment capacity or enterprise contract.',
+        category: 'cloud-api',
+        limits: {},
+      },
+    ],
     dataPolicy: {
       storesData: false,
       trainsOnData: false,
@@ -43,18 +114,35 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
   {
     preset: 'chutes',
     name: 'Chutes.ai',
-    category: 'deepseek-free',
+    category: 'cloud-api',
     baseUrl: 'https://llm.chutes.ai/v1',
     defaultModel: '',
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 30 },
+    // https://chutes.ai/pricing/
+    tierPresets: [
+      {
+        id: 'subscription',
+        label: 'Subscription',
+        summary: 'Local cap of 30 RPM. Check Chutes for your remaining plan allowance and model limits.',
+        category: 'cloud-api',
+        limits: { rpm: 30 },
+      },
+      {
+        id: 'payg',
+        label: 'Pay as you go',
+        summary: 'Prepaid balance billed at the selected model rate. Capacity varies by endpoint.',
+        category: 'cloud-api',
+        limits: {},
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
       zeroDataRetention: false,
-      notes: 'Decentralized community miners; treat non-TEE free endpoints as non-ZDR.',
+      notes: 'Treat non-TEE endpoints as non-ZDR.',
     },
     notes: 'Community inference endpoint. Click "Fetch live models" to pull available models.',
   },
@@ -67,7 +155,31 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 60 },
+    limits: { rpm: 20, rpd: 650, tpd: 200_000 },
+    // https://developers.cloudflare.com/workers-ai/platform/pricing/
+    tierPresets: [
+      {
+        id: 'free-light',
+        label: 'Free (10k Neurons/day — Flash / Gemma)',
+        summary: '10,000 Neurons/day shared per account. The 650 RPD budget estimates short requests on smaller models.',
+        category: 'deepseek-free',
+        limits: { rpm: 20, rpd: 650, tpd: 200_000 },
+      },
+      {
+        id: 'free-heavy',
+        label: 'Free (10k Neurons/day — Large models)',
+        summary: 'Same 10,000 Neurons/day pool. The 100 RPD budget estimates larger models. Actual cost depends on token use.',
+        category: 'deepseek-free',
+        limits: { rpm: 10, rpd: 100, tpm: 8_000, tpd: 200_000 },
+      },
+      {
+        id: 'paid',
+        label: 'Workers Paid',
+        summary: 'Usage above 10,000 Neurons/day is billed. 60 RPM is a local cap. Model limits vary.',
+        category: 'cloud-api',
+        limits: { rpm: 60 },
+      },
+    ],
     dataPolicy: {
       storesData: false,
       trainsOnData: false,
@@ -87,14 +199,32 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 15, rpd: 1000 },
-    dataPolicy: {
-      storesData: true,
-      trainsOnData: true,
-      zeroDataRetention: false,
-      notes:
-        'Free AI Studio tier may review/train on prompts; linking paid Cloud billing switches to non-training terms.',
-    },
+    limits: { rpm: 15, rpd: 1_000, tpm: 250_000 },
+    // https://ai.google.dev/gemini-api/docs/rate-limits
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free tier (Flash / Gemma)',
+        summary: 'Example project limits for Flash or Gemma. Check AI Studio for model quotas. Daily limits reset at midnight Pacific.',
+        category: 'deepseek-free',
+        limits: { rpm: 15, rpd: 1_000, tpm: 250_000 },
+        dataPolicy: googleFreePolicy,
+      },
+      {
+        id: 'paid-tier-1',
+        label: 'Paid Tier 1 (Billing linked)',
+        summary: 'Example Tier 1 limits. Use the active per-model project limits in AI Studio.',
+        category: 'cloud-api',
+        limits: { rpm: 150, tpm: 1_000_000 },
+        dataPolicy: {
+          storesData: false,
+          trainsOnData: false,
+          zeroDataRetention: false,
+          notes: 'Paid API data is excluded from model improvement. Temporary safety logging may apply.',
+        },
+      },
+    ],
+    dataPolicy: googleFreePolicy,
     notes:
       'Google AI Studio OpenAI-compatible free tier (Gemini Flash & Gemma models, 1M+ context, no credit card). Click "Fetch live models".',
   },
@@ -107,13 +237,32 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 2, tpm: 500_000 },
-    dataPolicy: {
-      storesData: true,
-      trainsOnData: true,
-      zeroDataRetention: false,
-      notes: 'Mistral Experiment/free tier opts into data training; paid Scale tier disables training.',
-    },
+    limits: { rpm: 60, tpm: 500_000 },
+    // https://docs.mistral.ai/inference/rate-limits
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Experiment (Free)',
+        summary: '60 RPM approximates 1 request/second. Space out requests and check model limits in La Plateforme.',
+        category: 'deepseek-free',
+        limits: { rpm: 60, tpm: 500_000 },
+        dataPolicy: mistralFreePolicy,
+      },
+      {
+        id: 'paid',
+        label: 'Scale / Paid',
+        summary: 'Use your organization’s model limits. Enable ZDR on eligible stateless calls before selecting this privacy profile.',
+        category: 'cloud-api',
+        limits: {},
+        dataPolicy: {
+          storesData: false,
+          trainsOnData: false,
+          zeroDataRetention: true,
+          notes: 'Requires activated ZDR for stateless API requests and training opt-out.',
+        },
+      },
+    ],
+    dataPolicy: mistralFreePolicy,
     notes:
       'Mistral La Plateforme OpenAI-compatible API (Experiment / trial tier for Mistral, Ministral, Codestral). Click "Fetch live models".',
   },
@@ -127,12 +276,31 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 20, rpd: 33 },
-    dataPolicy: {
-      storesData: true,
-      trainsOnData: true,
-      zeroDataRetention: false,
-      notes: 'Free Trial keys (1,000 calls/month, non-commercial) may log prompts; production keys opt out.',
-    },
+    // https://docs.cohere.com/docs/rate-limits
+    tierPresets: [
+      {
+        id: 'trial',
+        label: 'Trial key (Free)',
+        summary: 'Non-commercial use. 20 RPM for Chat, 1,000 calls/month. The 33 RPD budget only approximates the monthly cap.',
+        category: 'deepseek-free',
+        limits: { rpm: 20, rpd: 33 },
+        dataPolicy: cohereTrialPolicy,
+      },
+      {
+        id: 'production',
+        label: 'Production key (Paid)',
+        summary: '500 RPM on supported Chat models. Some newer models retain trial limits until approved.',
+        category: 'cloud-api',
+        limits: { rpm: 500 },
+        dataPolicy: {
+          storesData: false,
+          trainsOnData: false,
+          zeroDataRetention: false,
+          notes: 'Assumes a training opt-out and disabled prompt storage. Standard production keys can retain logs for 30 days.',
+        },
+      },
+    ],
+    dataPolicy: cohereTrialPolicy,
     notes:
       'Cohere OpenAI-compatible Trial tier (1,000 free calls/month, 20 RPM, no credit card). Click "Fetch live models".',
   },
@@ -146,6 +314,23 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 20 },
+    // https://docs.bigmodel.cn/cn/guide/platform/equity-explain
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free GLM Flash',
+        summary: 'For eligible Flash models. The local 20 RPM budget is an estimate. Concurrency depends on account level.',
+        category: 'deepseek-free',
+        limits: { rpm: 20 },
+      },
+      {
+        id: 'paid',
+        label: 'Pay as you go',
+        summary: 'Model concurrency depends on your BigModel account level.',
+        category: 'cloud-api',
+        limits: {},
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
@@ -165,6 +350,23 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 30 },
+    // https://www.scaleway.com/en/generative-apis/
+    tierPresets: [
+      {
+        id: 'starter',
+        label: 'Starter (1M tokens)',
+        summary: '1M starter tokens per new customer. This one-time allowance does not reset daily. Local cap of 30 RPM.',
+        category: 'deepseek-free',
+        limits: { rpm: 30 },
+      },
+      {
+        id: 'paid',
+        label: 'Pay as you go',
+        summary: 'Usage is billed after the starter allowance. Check your project and model limits.',
+        category: 'cloud-api',
+        limits: {},
+      },
+    ],
     dataPolicy: {
       storesData: false,
       trainsOnData: false,
@@ -232,6 +434,155 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
       'Hyperbolic OpenAI-compatible GPU inference (DeepSeek, Llama, Qwen) with free starter trial credits. Click "Fetch live models".',
   },
   {
+    preset: 'vultr',
+    name: 'Vultr Serverless Inference',
+    category: 'deepseek-free',
+    baseUrl: 'https://api.vultrinference.com/v1',
+    defaultModel: 'deepseek-v4.1-flash-1214:free',
+    modelMap: {
+      'deepseek-v4.1-flash': 'deepseek-v4.1-flash-1214:free',
+    },
+    defaultHeaders: {},
+    isLocal: false,
+    limits: { rpm: 30, maxConcurrency: 4 },
+    // https://api.vultrinference.com/docs/models/deepseek-v4.1-flash-1214:free
+    tierPresets: [
+      {
+        id: 'free-flash',
+        label: 'Free (:free Flash tier)',
+        summary: '30 RPM · 4 concurrent on deepseek-v4.1-flash-1214:free (up to 1M context).',
+        category: 'deepseek-free',
+        limits: { rpm: 30, maxConcurrency: 4 },
+      },
+      {
+        id: 'standard',
+        label: 'Standard / Paid',
+        summary: '120 RPM · 16 concurrent default across Vultr Serverless Inference chat & reasoning models.',
+        category: 'cloud-api',
+        limits: { rpm: 120, maxConcurrency: 16 },
+      },
+    ],
+    dataPolicy: {
+      storesData: false,
+      trainsOnData: false,
+      zeroDataRetention: true,
+      notes: 'Vultr Serverless Inference (OpenAI-compatible); verify current retention terms for free promotional models.',
+    },
+    notes:
+      'Vultr Serverless Inference free tier (30 RPM, 4 concurrent). Serves deepseek-v4.1-flash-1214:free and standard paid models.',
+  },
+  {
+    preset: 'numes',
+    name: 'Numes AI',
+    category: 'deepseek-free',
+    baseUrl: 'https://api.numes.ai/api/v1',
+    defaultModel: 'deepseek/deepseek-v4.1-flash:free',
+    modelMap: {
+      'deepseek-v4.1-flash': 'deepseek/deepseek-v4.1-flash:free',
+    },
+    defaultHeaders: {},
+    isLocal: false,
+    limits: { rpm: 20 },
+    // https://numes.ai/models/deepseek/deepseek-v4.1-flash:free
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free (:free models)',
+        summary: 'Targets :free endpoints exclusively (verified email required; dynamic upstream provider limits, conservative 20 RPM local lock).',
+        category: 'deepseek-free',
+        limits: { rpm: 20 },
+      },
+      {
+        id: 'paid',
+        label: 'Pay as you go (USD / BTC)',
+        summary: 'Full catalog billed from your USD or BTC balance with provider-specific limits.',
+        category: 'cloud-api',
+        limits: {},
+      },
+    ],
+    dataPolicy: {
+      storesData: true,
+      trainsOnData: false,
+      zeroDataRetention: false,
+      notes: 'OpenRouter-compatible gateway routing across independent providers; treat :free endpoints as non-ZDR.',
+    },
+    notes:
+      'Numes AI OpenRouter-compatible gateway. Serves deepseek/deepseek-v4.1-flash:free (verified email required; Free tier filters to :free).',
+  },
+  {
+    preset: 'freepi',
+    name: 'Freepi',
+    category: 'deepseek-free',
+    baseUrl: 'https://inference.freepi.ai/v1',
+    defaultModel: 'deepseek-v4.1-flash',
+    modelMap: {
+      'deepseek-v4.1-flash': 'deepseek-v4.1-flash',
+    },
+    defaultHeaders: {},
+    isLocal: false,
+    limits: { rpm: 15 },
+    tierPresets: [
+      {
+        id: 'free-ad',
+        label: 'Free (ad & training supported)',
+        summary: 'Free coding-agent inference (OpenAI & Anthropic /v1/messages). Dynamic fair-use cap; conservative 15 RPM local lock.',
+        category: 'deepseek-free',
+        limits: { rpm: 15 },
+        dataPolicy: {
+          storesData: true,
+          trainsOnData: true,
+          zeroDataRetention: false,
+          notes: 'Ad-supported free tier: prompts, code, and tool outputs may be stored for advertising and model training.',
+        },
+      },
+    ],
+    dataPolicy: {
+      storesData: true,
+      trainsOnData: true,
+      zeroDataRetention: false,
+      notes: 'Ad-supported free tier: prompts, code, and tool outputs may be stored for advertising and model training.',
+    },
+    notes:
+      'Freepi free coding-agent inference (OpenAI & /v1/messages; ad/training-supported — blocked automatically on No-Training & ZDR routes).',
+  },
+  {
+    preset: 'runcomputer',
+    name: 'RunComputer',
+    category: 'deepseek-free',
+    baseUrl: 'https://api.runcomputer.id/v1',
+    defaultModel: 'deepseek-v4.1-flash-1214-free',
+    modelMap: {
+      'deepseek-v4.1-flash': 'deepseek-v4.1-flash-1214-free',
+    },
+    defaultHeaders: {},
+    isLocal: false,
+    limits: { rpm: 15 },
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free ($0/0 tier)',
+        summary: 'No credit card required on -free models. Dynamic fair-use limits (conservative 15 RPM local lock).',
+        category: 'deepseek-free',
+        limits: { rpm: 15 },
+      },
+      {
+        id: 'plan',
+        label: 'Token bucket / Paid plan',
+        summary: 'Structured token plans (e.g. 10M–20M buckets). Set local limits to match your plan.',
+        category: 'cloud-api',
+        limits: {},
+      },
+    ],
+    dataPolicy: {
+      storesData: true,
+      trainsOnData: false,
+      zeroDataRetention: false,
+      notes: 'Community free-tier inference gateway; treat free routes as non-ZDR.',
+    },
+    notes:
+      'RunComputer $0/0 free tier (no card required). Maps deepseek-v4.1-flash -> deepseek-v4.1-flash-1214-free.',
+  },
+  {
     preset: 'inferaft',
     name: 'Inferaft',
     category: 'deepseek-free',
@@ -243,14 +594,31 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { tpd: 5_000_000, maxConcurrency: 2 },
+    // https://inferaft.com/pricing
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free tier',
+        summary: '5M tokens/day local budget, 2 concurrent requests. Check the console for promotions and rolling 5-hour limits.',
+        category: 'deepseek-free',
+        limits: { tpd: 5_000_000, maxConcurrency: 2 },
+      },
+      {
+        id: 'flash-pass',
+        label: 'DeepSeek Flash pass',
+        summary: '14 days of Flash access with up to 2 concurrent requests. Requests may queue.',
+        category: 'cloud-api',
+        limits: { maxConcurrency: 2 },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
       zeroDataRetention: false,
-      notes: 'Free DeepSeek V4.1 Flash tier (5M tokens/day, 2 concurrent; Google sign-in).',
+      notes: 'Check retention terms for your Inferaft account.',
     },
     notes:
-      'Inferaft free DeepSeek V4.1 Flash tier (5M tokens/day, 2 concurrent). Google sign-in required.',
+      'Inferaft DeepSeek V4.1 Flash. Google sign-in is required for free access.',
   },
   {
     preset: 'aethercomputee',
@@ -264,14 +632,45 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 5, tpd: 5_000_000, maxConcurrency: 5 },
+    // https://aethercomputee.com/docs
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free tier',
+        summary: 'Claim 5M tokens daily up to 50M/month. 5 RPM and 5 concurrent requests.',
+        category: 'deepseek-free',
+        limits: { rpm: 5, tpd: 5_000_000, maxConcurrency: 5 },
+      },
+      {
+        id: 'builder',
+        label: 'Builder',
+        summary: '15M tokens/day up to 100M/month. 20 RPM and 20 concurrent requests.',
+        category: 'cloud-api',
+        limits: { rpm: 20, tpd: 15_000_000, maxConcurrency: 20 },
+      },
+      {
+        id: 'pro',
+        label: 'Pro',
+        summary: '30M tokens/day up to 200M/month. 40 RPM and 40 concurrent requests.',
+        category: 'cloud-api',
+        limits: { rpm: 40, tpd: 30_000_000, maxConcurrency: 40 },
+      },
+      {
+        id: 'power',
+        label: 'Power',
+        summary: '50M tokens/day up to 750M/month. 60 RPM and 60 concurrent requests.',
+        category: 'cloud-api',
+        limits: { rpm: 60, tpd: 50_000_000, maxConcurrency: 60 },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
       zeroDataRetention: false,
-      notes: 'Free DeepSeek V4.1 Flash tier (5M tokens/day, 5 RPM, 5 concurrent; daily manual claim).',
+      notes: 'Check retention terms for your AetherComputee account.',
     },
     notes:
-      'AetherComputee free DeepSeek V4.1 Flash tier (5M tokens/day, 5 RPM, 5 concurrent; daily manual claim).',
+      'AetherComputee DeepSeek V4.1 Flash. Claim the free allowance in the console each day.',
   },
   {
     preset: 'ovh-ai',
@@ -285,6 +684,23 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 2 },
+    // https://docs.ovhcloud.com/en/guides/public-cloud/ai-machine-learning/ai-endpoints-capabilities
+    tierPresets: [
+      {
+        id: 'anonymous',
+        label: 'Anonymous Free (no key)',
+        summary: '2 RPM per IP address and model. No API key required.',
+        category: 'deepseek-free',
+        limits: { rpm: 2 },
+      },
+      {
+        id: 'authenticated',
+        label: 'Authenticated (API token)',
+        summary: '400 RPM per Public Cloud project and model. Requires an API access token.',
+        category: 'cloud-api',
+        limits: { rpm: 400 },
+      },
+    ],
     dataPolicy: {
       storesData: false,
       trainsOnData: false,
@@ -305,7 +721,17 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     },
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 20 },
+    limits: { rpd: 2_000, maxConcurrency: 1 },
+    // https://www.modelscope.ai/posts/434362
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free inference',
+        summary: 'Up to 2,000 requests/day across models. Individual models allow at most 200/day and may have lower dynamic limits.',
+        category: 'deepseek-free',
+        limits: { rpd: 2_000, maxConcurrency: 1 },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
@@ -327,6 +753,15 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 20 },
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free developer tier',
+        summary: 'Typically 20 RPM per account. Check response headers for current limits and the console for daily points.',
+        category: 'deepseek-free',
+        limits: { rpm: 20 },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
@@ -347,7 +782,24 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     },
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 10 },
+    limits: { rpm: 20, rpd: 2_000 },
+    // https://enter.pollinations.ai/help
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free models (Quest / Paid balance)',
+        summary: '20 RPM and 2,000 requests per rolling 24 hours across keys. Requires an eligible positive balance.',
+        category: 'deepseek-free',
+        limits: { rpm: 20, rpd: 2_000 },
+      },
+      {
+        id: 'paid',
+        label: 'Paid models',
+        summary: 'Usage draws from your balance at model-specific rates.',
+        category: 'cloud-api',
+        limits: {},
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
@@ -369,15 +821,38 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 10, rpd: 50 },
+    // https://www.orcarouter.ai/blog/how-to-use-deepseek-v4-1-flash-1214-free
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free (conservative)',
+        summary: '10 RPM · 50 RPD local budget. Check the current free model limits before increasing it.',
+        category: 'deepseek-free',
+        limits: { rpm: 10, rpd: 50 },
+      },
+      {
+        id: 'flash-free',
+        label: 'Flash 1214 Free (< $20)',
+        summary: '10 RPM · 500 RPD for DeepSeek Flash 1214 Free. Model limits can change.',
+        category: 'deepseek-free',
+        limits: { rpm: 10, rpd: 500 },
+      },
+      {
+        id: 'flash-20-plus',
+        label: 'Flash 1214 Free ($20+ lifetime)',
+        summary: '100 RPM · 4,000 RPD for DeepSeek Flash 1214 Free after $20 in lifetime top-ups.',
+        category: 'deepseek-free',
+        limits: { rpm: 100, rpd: 4_000 },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: true,
       zeroDataRetention: false,
-      notes:
-        'Free aggregator tier (10 RPM, 50 RPD; may require established GitHub linked for free quota); treat as non-ZDR.',
+      notes: 'Free routes may log requests. Check the upstream model’s data policy.',
     },
     notes:
-      'OrcaRouter free tier (10 RPM, 50 req/day; may need linked GitHub). Maps deepseek-v4.1-flash -> deepseek/deepseek-v4.1-flash-1214-free.',
+      'OrcaRouter maps deepseek-v4.1-flash to deepseek/deepseek-v4.1-flash-1214-free. Free models rotate.',
   },
   {
     preset: 'cheapllm',
@@ -388,15 +863,38 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
-    limits: { maxConcurrency: 1 },
+    // https://cheapllm.shop/docs
+    tierPresets: [
+      {
+        id: 'prepaid',
+        label: 'Paid-only models',
+        summary: 'Prepaid models including DeepSeek have no published concurrency cap.',
+        category: 'cloud-api',
+        limits: {},
+      },
+      {
+        id: 'free',
+        label: 'Free models',
+        summary: '1 concurrent request for personal use on eligible models. DeepSeek requires credits.',
+        category: 'deepseek-free',
+        limits: { maxConcurrency: 1 },
+      },
+      {
+        id: 'priority',
+        label: 'Priority credits',
+        summary: 'Up to 16 concurrent requests on models with priority access.',
+        category: 'cloud-api',
+        limits: { maxConcurrency: 16 },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
       zeroDataRetention: false,
-      notes: 'Prepaid credit gateway (DeepSeek ~$0.06/1M in, $0.50/1M out; 1 concurrent); non-ZDR.',
+      notes: 'Treat the gateway as non-ZDR.',
     },
     notes:
-      'CheapLLM prepaid credit API (DeepSeek is paid ~$0.06/$0.50 per 1M, not free; 1 concurrent). Click "Fetch live models".',
+      'CheapLLM requires prepaid credits for DeepSeek. Click "Fetch live models" to see available models.',
   },
   {
     preset: 'supertoken',
@@ -410,6 +908,16 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 10 },
+    // https://std.ai.id/en/free/
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free shared quota',
+        summary: 'Shared daily pool resets at 00:00 UTC. The local 10 RPM cap cannot reserve capacity.',
+        category: 'deepseek-free',
+        limits: { rpm: 10 },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
@@ -429,14 +937,31 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     defaultHeaders: {},
     isLocal: false,
     limits: { rpm: 1 },
+    // https://beatapi.io/docs/free-models
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free (before top-up)',
+        summary: '1 successful request/minute per account on free models.',
+        category: 'deepseek-free',
+        limits: { rpm: 1 },
+      },
+      {
+        id: 'free-top-up',
+        label: 'Free (after first top-up)',
+        summary: 'Up to 10 successful requests/minute on free models after a top-up.',
+        category: 'deepseek-free',
+        limits: { rpm: 10 },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
       zeroDataRetention: false,
-      notes: 'Free spillover tier (1 RPM); treat as non-ZDR.',
+      notes: 'Treat free models as non-ZDR.',
     },
     notes:
-      'BeatAPI free spillover tier (1 req/min). Click "Fetch live models" to populate active model IDs.',
+      'BeatAPI free models. Click "Fetch live models" to populate active model IDs.',
   },
   {
     preset: 'synthetic',
@@ -449,14 +974,45 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     },
     defaultHeaders: {},
     isLocal: false,
+    // https://synthetic.new/rate-limits
+    tierPresets: [
+      {
+        id: 'go',
+        label: 'Go ($9/mo)',
+        summary: 'Weekly credits refill gradually. Usage depends on model pricing.',
+        category: 'cloud-api',
+        limits: {},
+      },
+      {
+        id: 'standard',
+        label: 'Standard ($30/mo)',
+        summary: 'More weekly credits than Go. The allowance refills gradually.',
+        category: 'cloud-api',
+        limits: {},
+      },
+      {
+        id: 'big',
+        label: 'Big ($90/mo)',
+        summary: 'Higher weekly credit allowance and priority access. Usage depends on the model.',
+        category: 'cloud-api',
+        limits: {},
+      },
+      {
+        id: 'bigger',
+        label: 'Bigger ($300/mo)',
+        summary: 'Largest weekly allowance. Credits refill gradually throughout the week.',
+        category: 'cloud-api',
+        limits: {},
+      },
+    ],
     dataPolicy: {
       storesData: false,
       trainsOnData: false,
       zeroDataRetention: true,
-      notes: 'Synthetic Go ($9/mo, ~811M tok/mo) / Big ($90/mo, ~8.11B tok/mo) API key upstream.',
+      notes: 'Check Synthetic’s retention policy for the selected model.',
     },
     notes:
-      'Synthetic Go/Big subsidized DeepSeek V4.1 Flash upstream. Maps deepseek-v4.1-flash -> hf:deepseek-ai/DeepSeek-V4.1-Flash-1214.',
+      'Synthetic subscriptions use weekly credits. Maps deepseek-v4.1-flash to hf:deepseek-ai/DeepSeek-V4.1-Flash-1214.',
   },
   {
     preset: 'cliproxyapi',
@@ -560,6 +1116,37 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
+    limits: { rpm: 30 },
+    // https://vercel.com/changelog/token-pass-now-starts-at-5-for-up-to-100-in-tokens
+    tierPresets: [
+      {
+        id: 'token-pass',
+        label: 'Token Pass ($5/mo)',
+        summary: 'Up to $100/month at list prices with ZDR. Each 5-hour window starts on first use and allows 20% of the monthly budget. Local cap of 30 RPM.',
+        category: 'cloud-api',
+        limits: { rpm: 30 },
+      },
+      {
+        id: 'token-pass-plus',
+        label: 'Token Pass Plus ($20/mo)',
+        summary: 'Up to $200/month at list prices with ZDR and no 5-hour cap. Local cap of 60 RPM.',
+        category: 'cloud-api',
+        limits: { rpm: 60 },
+      },
+      {
+        id: 'payg',
+        label: 'AI Gateway Pay-as-you-go / BYOK',
+        summary: 'Gateway credits or your own provider keys. Upstream limits and retention policies apply.',
+        category: 'cloud-api',
+        limits: {},
+        dataPolicy: {
+          storesData: true,
+          trainsOnData: false,
+          zeroDataRetention: false,
+          notes: 'Check provider logging and ZDR settings for routes outside Token Pass.',
+        },
+      },
+    ],
     dataPolicy: {
       storesData: false,
       trainsOnData: false,
@@ -582,6 +1169,31 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     },
     defaultHeaders: {},
     isLocal: false,
+    // https://api-docs.deepseek.com/quick_start/pricing/
+    tierPresets: [
+      {
+        id: 'standard',
+        label: 'Standard API (24/7)',
+        summary: 'Route at all hours. Peak and off-peak prices apply automatically.',
+        category: 'cloud-api',
+        limits: {},
+        offPeak: { enabled: false },
+      },
+      {
+        id: 'off-peak',
+        label: 'Off-Peak Discount Only (16:30–00:30 UTC)',
+        summary: 'Only route during this daily UTC window, a subset of DeepSeek’s discounted hours.',
+        category: 'cloud-api',
+        limits: {},
+        offPeak: {
+          enabled: true,
+          startUtc: '16:30',
+          endUtc: '00:30',
+          mode: 'off-peak-only',
+          offPeakLimitMultiplier: 1,
+        },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: true,
@@ -599,7 +1211,24 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 30 },
+    limits: { rpm: 30, rpd: 1_000, tpm: 8_000, tpd: 200_000 },
+    // https://console.groq.com/docs/rate-limits
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free tier',
+        summary: 'Example free limits per organization. Check the Groq console for each model’s daily and per-minute quotas.',
+        category: 'deepseek-free',
+        limits: { rpm: 30, rpd: 1_000, tpm: 8_000, tpd: 200_000 },
+      },
+      {
+        id: 'developer',
+        label: 'Developer / Paid',
+        summary: 'Example developer limits per organization. Actual RPM and TPM vary by model.',
+        category: 'cloud-api',
+        limits: { rpm: 1_000, tpm: 250_000 },
+      },
+    ],
     dataPolicy: {
       storesData: false,
       trainsOnData: false,
@@ -617,12 +1246,29 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 30 },
+    limits: { rpm: 20, rpd: 20, tpd: 200_000 },
+    // https://docs.sambanova.ai/docs/en/models/rate-limits
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free tier',
+        summary: 'Legacy limits only. SambaCloud now requires a linked payment method and purchased credits.',
+        category: 'deepseek-free',
+        limits: { rpm: 20, rpd: 20, tpd: 200_000 },
+      },
+      {
+        id: 'developer',
+        label: 'Developer tier (card linked)',
+        summary: '60 RPM per model and 20M tokens/day across models. Requires a card and credits. Daily request limits also apply.',
+        category: 'cloud-api',
+        limits: { rpm: 60, tpd: 20_000_000 },
+      },
+    ],
     dataPolicy: {
       storesData: true,
       trainsOnData: false,
       zeroDataRetention: false,
-      notes: 'Check current SambaNova free developer tier retention policy.',
+      notes: 'Check current SambaCloud retention terms.',
     },
     notes: 'SambaNova Cloud RDU inference. Click "Fetch live models" to see active models.',
   },
@@ -635,7 +1281,24 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 30 },
+    limits: { rpm: 30, rpd: 14_400, tpm: 60_000, tpd: 1_000_000 },
+    // https://inference-docs.cerebras.ai/support/rate-limits
+    tierPresets: [
+      {
+        id: 'free',
+        label: 'Free tier',
+        summary: 'Example 1M tokens/day budget. Trial credits expire, and individual models can have lower RPM and TPM limits.',
+        category: 'deepseek-free',
+        limits: { rpm: 30, rpd: 14_400, tpm: 60_000, tpd: 1_000_000 },
+      },
+      {
+        id: 'developer',
+        label: 'Paid / Developer',
+        summary: 'Pay as you go. Set per-minute limits for your model and organization.',
+        category: 'cloud-api',
+        limits: {},
+      },
+    ],
     dataPolicy: {
       storesData: false,
       trainsOnData: false,

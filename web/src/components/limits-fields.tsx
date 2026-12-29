@@ -1,7 +1,10 @@
-import { DEFAULT_RATE_LIMITS, type RateLimitConfig } from '@deeproute/shared';
+import { useRef } from 'react';
+import { DEFAULT_RATE_LIMITS, type ProviderTierPreset, type RateLimitConfig } from '@deeproute/shared';
 import { Field, NumberInput } from '@/components/shared';
+import { TierPicker } from '@/components/tier-picker';
 import { Button } from '@/components/ui/button';
 import { formatCompact } from '@/lib/format';
+import { tierLimits } from '@/lib/tiers';
 
 const FIELDS: Array<{ key: keyof RateLimitConfig; label: string; inherit?: boolean; scale?: number }> = [
   { key: 'rpm', label: 'Requests / minute' },
@@ -26,12 +29,34 @@ const QUICK_LOCKS: Array<{ label: string; patch: Partial<RateLimitConfig> }> = [
 export function LimitsFields({
   value,
   onChange,
+  tierPresets = [],
+  activeTier = null,
+  onSelectTier,
 }: {
   value: RateLimitConfig;
   onChange: (value: RateLimitConfig) => void;
+  /** Published plans to offer above the inputs. Pair with useActiveTier. */
+  tierPresets?: ProviderTierPreset[];
+  /** Null highlights "Other / Custom". */
+  activeTier?: ProviderTierPreset | null;
+  onSelectTier?: (tier: ProviderTierPreset | null) => void;
 }) {
+  const inputsRef = useRef<HTMLDivElement>(null);
+
+  const selectTier = (tier: ProviderTierPreset | null) => {
+    if (tier) onChange(tierLimits(tier));
+    else inputsRef.current?.querySelector('input')?.focus();
+    onSelectTier?.(tier);
+  };
+
   return (
     <div className="grid gap-3">
+      {tierPresets.length > 0 && (
+        <div className="mb-1 grid gap-2">
+          <p className="text-[13px] font-medium">Plan / usage tier</p>
+          <TierPicker tiers={tierPresets} active={activeTier} onSelect={selectTier} />
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="mr-1 text-xs text-muted-foreground">Quick locks:</span>
         {QUICK_LOCKS.map((preset) => (
@@ -56,7 +81,7 @@ export function LimitsFields({
           Clear
         </Button>
       </div>
-      <div className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-4">
+      <div ref={inputsRef} className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-4">
         {FIELDS.map(({ key, label, inherit, scale }) => (
           <Field
             key={key}

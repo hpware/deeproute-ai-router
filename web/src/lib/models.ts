@@ -65,7 +65,10 @@ function allowedByPrivacy(provider: Provider, mode: PrivacyMode): boolean {
 function matchesNamespace(id: string, { preset }: Provider): boolean {
   const lower = id.toLowerCase();
   if (lower.startsWith('@cf/')) return preset === 'cloudflare';
-  if (lower.endsWith(':free') || lower.startsWith('openrouter/')) return preset === 'openrouter';
+  if (lower.startsWith('openrouter/')) return preset === 'openrouter';
+  if (lower.endsWith(':free')) {
+    return preset === 'openrouter' || preset === 'vultr' || preset === 'numes';
+  }
   if (lower.startsWith('claude-')) return preset === 'anthropic' || preset === 'cliproxyapi';
   if (/^(gpt-|o1|o3|o4)/.test(lower) || lower.includes('codex')) {
     return preset === 'openai' || preset === 'cliproxyapi' || preset === 'opendesign-go';

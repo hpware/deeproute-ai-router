@@ -65,7 +65,7 @@ export function LoadState({ error, what }: { error: string | null; what: string 
   );
 }
 
-async function copyText(text: string): Promise<void> {
+export async function copyText(text: string): Promise<void> {
   if (navigator.clipboard) {
     await navigator.clipboard.writeText(text);
     return;

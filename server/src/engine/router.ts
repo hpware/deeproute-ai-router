@@ -55,7 +55,14 @@ function isProviderModelMatch(
   }
   const lower = req.toLowerCase();
   if (lower.startsWith('@cf/')) return provider.preset === 'cloudflare';
-  if (lower.endsWith(':free') || lower.startsWith('openrouter/')) return provider.preset === 'openrouter';
+  if (lower.startsWith('openrouter/')) return provider.preset === 'openrouter';
+  if (lower.endsWith(':free')) {
+    return (
+      provider.preset === 'openrouter' ||
+      provider.preset === 'vultr' ||
+      provider.preset === 'numes'
+    );
+  }
   if (lower.startsWith('claude-')) {
     return provider.preset === 'anthropic' || provider.preset === 'cliproxyapi';
   }

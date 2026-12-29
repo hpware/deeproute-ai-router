@@ -531,13 +531,14 @@ export class ProxyExecutor {
         headers['x-api-key'] = candidate.account.apiKey;
       } else {
         headers.Authorization = `Bearer ${candidate.account.apiKey}`;
-        // Multi-protocol gateways (OpenCode Go, OpenDesign Go, Vercel AI Gateway) accept Anthropic
-        // /v1/messages calls using x-api-key as well as Authorization: Bearer.
+        // Multi-protocol gateways (OpenCode Go, OpenDesign Go, Vercel AI Gateway, Freepi) accept
+        // Anthropic /v1/messages calls using x-api-key as well as Authorization: Bearer.
         if (
           endpointPath === '/messages' &&
           (candidate.provider.preset === 'opencode-go' ||
             candidate.provider.preset === 'opendesign-go' ||
-            candidate.provider.preset === 'vercel-token-pass') &&
+            candidate.provider.preset === 'vercel-token-pass' ||
+            candidate.provider.preset === 'freepi') &&
           !headers['x-api-key']
         ) {
           headers['x-api-key'] = candidate.account.apiKey;

@@ -245,11 +245,15 @@ export async function probeModelsAtUrl(options: {
       }
 
       let models = Array.from(uniqueModels);
-      const isOpenRouter =
+      const hostLower = targetUrl.hostname.toLowerCase();
+      const isFreeSuffixGateway =
         options.preset === 'openrouter' ||
-        targetUrl.hostname.toLowerCase() === 'openrouter.ai' ||
-        targetUrl.hostname.toLowerCase().endsWith('.openrouter.ai');
-      if (isOpenRouter && options.freeOnly) {
+        options.preset === 'numes' ||
+        hostLower === 'openrouter.ai' ||
+        hostLower.endsWith('.openrouter.ai') ||
+        hostLower === 'numes.ai' ||
+        hostLower.endsWith('.numes.ai');
+      if (isFreeSuffixGateway && options.freeOnly) {
         models = models.filter((id) => id.endsWith(':free') || id === 'openrouter/free');
       }
 
@@ -297,6 +301,12 @@ export async function discoverLocalModels(
   provider: Provider,
   egress?: EgressManager
 ): Promise<LocalDiscoveryResult> {
+  const catalog = {
+    providerId: provider.id,
+    providerName: provider.name,
+    previousCount: provider.discoveredModels.length,
+  };
+
   // Use an enabled account's API key, headers, and pinned egress profile when available
   const accounts = store
     .listAccounts()
@@ -322,7 +332,7 @@ export async function discoverLocalModels(
         lastLatencyMs: 0,
       });
       return {
-        providerId: provider.id,
+        ...catalog,
         reachable: false,
         latencyMs: 0,
         models: [],
@@ -350,7 +360,7 @@ export async function discoverLocalModels(
       lastLatencyMs: probed.latencyMs,
     });
     return {
-      providerId: provider.id,
+      ...catalog,
       reachable: true,
       latencyMs: probed.latencyMs,
       models: probed.models,
@@ -364,7 +374,7 @@ export async function discoverLocalModels(
   });
 
   return {
-    providerId: provider.id,
+    ...catalog,
     reachable: false,
     latencyMs: probed.latencyMs,
     models: [],

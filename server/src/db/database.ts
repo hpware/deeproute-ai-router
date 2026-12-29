@@ -396,7 +396,7 @@ export class RouterDatabase {
           'HTTP-Referer': 'https://deeproute.local',
           'X-Title': 'DeepRoute AI Router',
         },
-        limits: { rpm: 20, rpd: 200 },
+        limits: { rpm: 20, rpd: 50 },
         dataPolicy: {
           storesData: true,
           trainsOnData: true,
@@ -418,7 +418,7 @@ export class RouterDatabase {
         defaultModel: '',
         modelMap: {},
         defaultHeaders: {},
-        limits: { rpm: 30 },
+        limits: { rpm: 40 },
         dataPolicy: {
           storesData: false,
           trainsOnData: false,

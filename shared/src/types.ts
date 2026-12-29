@@ -55,6 +55,10 @@ export type ProviderPreset =
   | 'dashscope'
   | 'moonshot'
   | 'hyperbolic'
+  | 'vultr'
+  | 'numes'
+  | 'freepi'
+  | 'runcomputer'
   | 'groq'
   | 'cerebras'
   | 'sambanova'
@@ -387,9 +391,11 @@ export interface RequestLogEntry {
 
 export interface LocalDiscoveryResult {
   providerId: string;
+  providerName?: string;
   reachable: boolean;
   latencyMs: number;
   models: string[];
+  previousCount?: number;
   error?: string;
 }
 
@@ -455,6 +461,23 @@ export interface SshTunnelProfile {
   updatedAt: string;
 }
 
+export interface ProviderTierPreset {
+  /** Stable tier ID within this preset, e.g. 'free-under-10', 'free-10-plus', 'paid' */
+  id: string;
+  /** Short selectable label, e.g. 'Free (< $10 credits)' */
+  label: string;
+  /** Concise summary of published limits & caveats */
+  summary: string;
+  /** Optional category override when chosen in ProviderDialog */
+  category?: ProviderCategory;
+  /** Published rate/token limits for this tier (omitted fields reset to 0 / unlimited) */
+  limits: Partial<RateLimitConfig>;
+  /** Optional privacy policy override when chosen in ProviderDialog */
+  dataPolicy?: Partial<ProviderDataPolicy>;
+  /** Optional off-peak schedule override */
+  offPeak?: Partial<OffPeakSchedule>;
+}
+
 export interface ProviderPresetDefinition {
   preset: ProviderPreset;
   name: string;
@@ -466,6 +489,8 @@ export interface ProviderPresetDefinition {
   defaultHeaders: Record<string, string>;
   isLocal: boolean;
   limits?: Partial<RateLimitConfig>;
+  /** Published usage-limit plan/tier modes (e.g. OpenRouter < $10 vs $10+ vs Paid) */
+  tierPresets?: ProviderTierPreset[];
   dataPolicy: ProviderDataPolicy;
   offPeak?: Partial<OffPeakSchedule>;
   notes: string;

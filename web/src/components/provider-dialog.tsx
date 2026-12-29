@@ -9,12 +9,14 @@ import {
   type ProviderCategory,
   type ProviderDataPolicy,
   type ProviderPresetDefinition,
+  type ProviderTierPreset,
   type RateLimitConfig,
 } from '@deeproute/shared';
 import { ClockIcon, PlusIcon, RefreshCwIcon, SearchIcon, Trash2Icon } from 'lucide-react';
 import { LimitsFields } from '@/components/limits-fields';
 import { MODEL_WINDOW, ModelId, SimpleModelPicker } from '@/components/model-picker';
 import { useRouterData } from '@/components/router-data';
+import { TierPicker } from '@/components/tier-picker';
 import { Field, fromPairs, NumberInput, PairEditor, Section, SwitchField, toPairs } from '@/components/shared';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -30,9 +32,11 @@ import {
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useAction } from '@/hooks/use-action';
+import { useActiveTier } from '@/hooks/use-active-tier';
 import { api, type ProviderInput } from '@/lib/api';
 import { formatInt, slugify } from '@/lib/format';
 import { rankModelItems, toPickerModels } from '@/lib/models';
+import { tierLimits } from '@/lib/tiers';
 
 export const CATEGORY_LABELS: Record<ProviderCategory, string> = {
   'deepseek-free': 'Free tier',
@@ -52,9 +56,12 @@ export function ProviderDialog({
   onClose: () => void;
   onCreated?: (provider: Provider) => void;
 }) {
-  const { providers } = useRouterData();
+  const { providers, presets } = useRouterData();
   const existing = 'provider' in source ? source.provider : null;
   const initial = 'provider' in source ? source.provider : source.preset;
+  const preset =
+    'preset' in source ? source.preset : presets.data?.find((p) => p.preset === source.provider.preset);
+  const tierPresets = preset?.tierPresets ?? [];
 
   const [form, setForm] = useState<ProviderInput>(() => ({
     name: initial.name,
@@ -148,6 +155,35 @@ export function ProviderDialog({
   const setOffPeak = (patch: Partial<OffPeakSchedule>) =>
     set({ offPeak: { ...offPeak, ...patch } });
 
+  const [activeTier, setActiveTier] = useActiveTier(tierPresets, limits, form.category);
+  const limitsRef = useRef<HTMLDivElement>(null);
+
+  /**
+   * A setting any tier overrides falls back to the preset's own value on tiers that don't,
+   * so a paid tier's zero retention never sticks to the free one.
+   */
+  const applyTier = (tier: ProviderTierPreset | null) => {
+    setActiveTier(tier);
+    if (!tier || !preset) return;
+    const overridden = (key: 'category' | 'dataPolicy' | 'offPeak') => tierPresets.some((t) => t[key]);
+    const category = overridden('category') ? (tier.category ?? preset.category) : form.category;
+    if (category !== form.category && modelsFetched) {
+      // Free tiers list fewer models, so what was fetched no longer fits.
+      setLiveModels(existing?.discoveredModels ?? []);
+      setModelsFetched(false);
+    }
+    set({
+      limits: tierLimits(tier),
+      category,
+      ...(overridden('dataPolicy') && {
+        dataPolicy: { ...DEFAULT_PROVIDER_DATA_POLICY, ...(tier.dataPolicy ?? preset.dataPolicy) },
+      }),
+      ...(overridden('offPeak') && {
+        offPeak: { ...DEFAULT_OFF_PEAK_SCHEDULE, ...(tier.offPeak ?? preset.offPeak) },
+      }),
+    });
+  };
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const input: ProviderInput = {
@@ -187,6 +223,23 @@ export function ProviderDialog({
         </DialogHeader>
         <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
           <DialogBody className="grid gap-6">
+            {!existing && tierPresets.length > 1 && (
+              <Section
+                title="Which plan are you on?"
+                description="Sets the limits, type and privacy below. You can change any of them after."
+              >
+                <TierPicker
+                  compact
+                  tiers={tierPresets}
+                  active={activeTier}
+                  onSelect={(tier) => {
+                    applyTier(tier);
+                    if (!tier) limitsRef.current?.querySelector('input')?.focus();
+                  }}
+                />
+              </Section>
+            )}
+
             <Section title="Endpoint">
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field label="Name">
@@ -288,7 +341,7 @@ export function ProviderDialog({
               </div>
               {!existing && form.baseUrl.includes('{accountId}') && (
                 <p className="text-xs text-muted-foreground">
-                  Save this provider and add an account with its Account ID first, then click Fetch models.
+                  Save this provider and add an account with its Account ID first, then click Sync on its card.
                 </p>
               )}
 
@@ -413,7 +466,15 @@ export function ProviderDialog({
               title="Provider rate & token locks"
               description="Hard caps across every account on this provider (e.g. 30 RPM or 200k tokens/day). When locked, requests fail over to the next provider."
             >
-              <LimitsFields value={limits} onChange={(next) => set({ limits: next })} />
+              <div ref={limitsRef}>
+                <LimitsFields
+                  value={limits}
+                  onChange={(next) => set({ limits: next })}
+                  tierPresets={tierPresets}
+                  activeTier={activeTier}
+                  onSelectTier={applyTier}
+                />
+              </div>
             </Section>
 
             <Section

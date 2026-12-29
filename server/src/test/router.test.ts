@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { after, before, describe, it } from 'node:test';
+import type { LocalDiscoveryResult, ProviderPreset, ProviderPresetDefinition } from '@deeproute/shared';
 import { createRouterApp, type RouterAppContext } from '../app.js';
 import { isOffPeakActive } from '../engine/limiter.js';
 
@@ -119,6 +120,53 @@ describe('DeepRoute AI Router End-to-End', () => {
     await upstreamA.close();
     await upstreamB.close();
     await localOllama.close();
+  });
+
+  it('returns provider names and pre-sync catalog sizes for individual and bulk discovery', async (t) => {
+    // Isolate bulk refresh from the providers created by the routing tests.
+    const { app, store, close } = await createRouterApp({ dbPath: ':memory:', seedDefaults: false });
+    t.after(close);
+    const local = store.createProvider({
+      name: 'Office GPU',
+      slug: 'office-gpu',
+      category: 'local',
+      preset: 'ollama',
+      baseUrl: `${localOllama.url}/v1`,
+      defaultModel: '',
+      isLocal: true,
+    });
+    store.updateProvider(local.id, { discoveredModels: ['old-model'] });
+    const offline = store.createProvider({
+      name: 'Missing account ID',
+      slug: 'missing-account',
+      category: 'cloud-api',
+      preset: 'cloudflare',
+      baseUrl: `${localOllama.url}/accounts/{accountId}/ai/v1`,
+      defaultModel: '',
+    });
+    store.updateProvider(offline.id, { discoveredModels: ['cached'] });
+
+    const single = await app.inject({ method: 'POST', url: `/api/providers/${local.id}/discover` });
+    assert.equal(single.statusCode, 200);
+    const discovered = single.json<LocalDiscoveryResult>();
+    assert.equal(discovered.providerName, local.name);
+    assert.equal(discovered.previousCount, 1);
+    assert.deepEqual(discovered.models, ['deepseek-r1:32b', 'deepseek-r1:70b']);
+
+    const bulk = await app.inject({ method: 'POST', url: '/api/models/refresh' });
+    assert.equal(bulk.statusCode, 200);
+    const { results } = bulk.json<{ results: LocalDiscoveryResult[] }>();
+    assert.equal(results.length, 2);
+    const healthy = results.find((r) => r.providerId === local.id);
+    assert.equal(healthy?.reachable, true);
+    assert.equal(healthy.providerName, local.name);
+    assert.equal(healthy.previousCount, 2);
+    const failed = results.find((r) => r.providerId === offline.id);
+    assert.equal(failed?.reachable, false);
+    assert.equal(failed.providerName, offline.name);
+    assert.equal(failed.previousCount, 1);
+    assert.deepEqual(failed.models, []);
+    assert.deepEqual(store.getProvider(offline.id)?.discoveredModels, ['cached']);
   });
 
   it('routes every other request (alternating) across providers/accounts with model mapping', async () => {
@@ -2435,8 +2483,10 @@ describe('DeepRoute AI Router End-to-End', () => {
     // 2. Discovering models on a provider whose account pins a disabled egress fails closed (never leaks direct IP)
     const discRes = await fetch(`${routerUrl}/api/providers/${prov.id}/discover`, { method: 'POST' });
     assert.equal(discRes.status, 200);
-    const discBody = (await discRes.json()) as { reachable: boolean; error?: string };
+    const discBody = (await discRes.json()) as LocalDiscoveryResult;
     assert.equal(discBody.reachable, false);
+    assert.equal(discBody.providerName, prov.name);
+    assert.equal(discBody.previousCount, 0);
     assert.match(discBody.error ?? '', /disabled|missing/i);
 
     // 3. A Virtual API whose egressRotationIds are ALL disabled fails closed with 503
@@ -2829,6 +2879,94 @@ describe('DeepRoute AI Router End-to-End', () => {
       body: JSON.stringify({ model: 'openrouter/free', messages: [{ role: 'user', content: 'hi' }] }),
     });
     assert.equal(resStrict.status, 503);
+  });
+
+  it('exposes selectable provider limits, privacy settings and schedules through /api/presets', async () => {
+    const res = await fetch(`${routerUrl}/api/presets`);
+    assert.equal(res.status, 200);
+    const presets = (await res.json()) as ProviderPresetDefinition[];
+    const byId = new Map(presets.map((p) => [p.preset, p]));
+    const tier = (provider: ProviderPreset, id: string) => {
+      const entry = byId.get(provider)?.tierPresets?.find((t) => t.id === id);
+      assert.ok(entry, `Missing tier ${provider}/${id}`);
+      return entry;
+    };
+    for (const { preset, category, limits, tierPresets } of presets) {
+      if (!tierPresets) continue;
+      // The picker infers the initial selection from these two fields.
+      assert.equal(tierPresets[0]?.category, category, preset);
+      assert.deepEqual(tierPresets[0]?.limits, limits ?? {}, preset);
+      assert.equal(new Set(tierPresets.map((t) => t.id)).size, tierPresets.length, preset);
+      for (const t of tierPresets) {
+        assert.ok(t.label.trim() && t.summary.trim(), `Missing description for ${preset}/${t.id}`);
+      }
+    }
+
+    assert.deepEqual(byId.get('openrouter')?.limits, { rpm: 20, rpd: 50 });
+    assert.deepEqual(byId.get('openrouter')?.tierPresets?.map((t) => t.id), ['free-under-10', 'free-10-plus', 'paid']);
+    assert.deepEqual(tier('openrouter', 'free-under-10').limits, { rpm: 20, rpd: 50 });
+    assert.deepEqual(tier('openrouter', 'free-10-plus').limits, { rpm: 20, rpd: 1_000 });
+    assert.deepEqual(tier('openrouter', 'paid').limits, {});
+    for (const [provider, free, paid, zdr] of [
+      ['openrouter', 'free-under-10', 'paid', false],
+      ['openrouter', 'free-10-plus', 'paid', false],
+      ['google-ai-studio', 'free', 'paid-tier-1', false],
+      ['mistral', 'free', 'paid', true],
+      ['cohere', 'trial', 'production', false],
+    ] as const) {
+      const trial = tier(provider, free);
+      assert.equal(trial.category, 'deepseek-free');
+      assert.equal(trial.dataPolicy?.storesData, true);
+      assert.equal(trial.dataPolicy?.trainsOnData, true);
+      assert.equal(trial.dataPolicy?.zeroDataRetention, false);
+      const production = tier(provider, paid);
+      assert.equal(production.category, 'cloud-api');
+      assert.equal(production.dataPolicy?.storesData, false);
+      assert.equal(production.dataPolicy?.trainsOnData, false);
+      assert.equal(production.dataPolicy?.zeroDataRetention, zdr);
+    }
+
+    assert.deepEqual(tier('groq', 'free').limits, { rpm: 30, rpd: 1_000, tpm: 8_000, tpd: 200_000 });
+    assert.deepEqual(tier('groq', 'developer').limits, { rpm: 1_000, tpm: 250_000 });
+    assert.deepEqual(tier('cerebras', 'free').limits, { rpm: 30, rpd: 14_400, tpm: 60_000, tpd: 1_000_000 });
+    assert.deepEqual(tier('cerebras', 'developer').limits, {});
+    assert.deepEqual(tier('sambanova', 'free').limits, { rpm: 20, rpd: 20, tpd: 200_000 });
+    assert.deepEqual(tier('sambanova', 'developer').limits, { rpm: 60, tpd: 20_000_000 });
+    assert.deepEqual(tier('nvidia-nim', 'free').limits, { rpm: 40 });
+    assert.deepEqual(tier('nvidia-nim', 'enterprise').limits, {});
+    assert.deepEqual(tier('google-ai-studio', 'free').limits, { rpm: 15, rpd: 1_000, tpm: 250_000 });
+    assert.deepEqual(tier('google-ai-studio', 'paid-tier-1').limits, { rpm: 150, tpm: 1_000_000 });
+    assert.deepEqual(tier('mistral', 'free').limits, { rpm: 60, tpm: 500_000 });
+    assert.deepEqual(tier('mistral', 'paid').limits, {});
+    assert.deepEqual(tier('cohere', 'trial').limits, { rpm: 20, rpd: 33 });
+    assert.deepEqual(tier('cohere', 'production').limits, { rpm: 500 });
+    assert.deepEqual(tier('cloudflare', 'free-light').limits, { rpm: 20, rpd: 650, tpd: 200_000 });
+    assert.deepEqual(tier('cloudflare', 'free-heavy').limits, { rpm: 10, rpd: 100, tpm: 8_000, tpd: 200_000 });
+    assert.deepEqual(tier('cloudflare', 'paid').limits, { rpm: 60 });
+    assert.deepEqual(tier('vercel-token-pass', 'token-pass').limits, { rpm: 30 });
+    assert.deepEqual(tier('vercel-token-pass', 'token-pass-plus').limits, { rpm: 60 });
+    assert.deepEqual(tier('vercel-token-pass', 'payg').limits, {});
+    assert.equal(tier('vercel-token-pass', 'payg').dataPolicy?.zeroDataRetention, false);
+    assert.deepEqual(tier('ovh-ai', 'anonymous').limits, { rpm: 2 });
+    assert.deepEqual(tier('ovh-ai', 'authenticated').limits, { rpm: 400 });
+    assert.deepEqual(tier('deepseek', 'standard').offPeak, { enabled: false });
+    assert.deepEqual(tier('deepseek', 'off-peak').offPeak, {
+      enabled: true,
+      startUtc: '16:30',
+      endUtc: '00:30',
+      mode: 'off-peak-only',
+      offPeakLimitMultiplier: 1,
+    });
+    assert.deepEqual(tier('inferaft', 'free').limits, { tpd: 5_000_000, maxConcurrency: 2 });
+    assert.deepEqual(tier('aethercomputee', 'free').limits, { rpm: 5, tpd: 5_000_000, maxConcurrency: 5 });
+    assert.deepEqual(tier('orcarouter', 'free').limits, { rpm: 10, rpd: 50 });
+    assert.deepEqual(tier('beatapi', 'free').limits, { rpm: 1 });
+    for (const provider of [
+      'supertoken', 'amd-radeon', 'modelscope', 'pollinations', 'scaleway',
+      'zhipu', 'chutes', 'synthetic', 'cheapllm',
+    ] as const) {
+      assert.ok(byId.get(provider)?.tierPresets?.length, `Missing tiers for ${provider}`);
+    }
   });
 
   it('exposes and validates all DeepSeek V4.1 Flash free/subsidized provider presets', async () => {
@@ -3236,6 +3374,91 @@ describe('DeepRoute AI Router End-to-End', () => {
       assert.equal(lastHit.xApiKey, 'vck_pass_key_2');
     } finally {
       await new Promise<void>((resolve) => vercelMock.close(() => resolve()));
+    }
+  });
+
+  it('exposes Vultr, Numes AI (:free filtered), Freepi, and RunComputer presets with tierPresets', async () => {
+    const presetsRes = await fetch(`${routerUrl}/api/presets`);
+    assert.equal(presetsRes.status, 200);
+    const presets = (await presetsRes.json()) as Array<{
+      preset: string;
+      name: string;
+      category: string;
+      baseUrl: string;
+      defaultModel: string;
+      tierPresets?: Array<{ id: string; limits: Record<string, number> }>;
+    }>;
+
+    for (const id of ['vultr', 'numes', 'freepi', 'runcomputer']) {
+      const def = presets.find((p) => p.preset === id);
+      assert.ok(def, `Missing preset ${id}`);
+      assert.ok((def.tierPresets?.length ?? 0) >= 1, `Expected tierPresets on ${id}`);
+      const res = await fetch(`${routerUrl}/api/providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: `${def.name} Check`,
+          slug: `community-free-${id}`,
+          category: def.category,
+          preset: def.preset,
+          baseUrl: def.baseUrl,
+          defaultModel: def.defaultModel,
+        }),
+      });
+      assert.equal(res.status, 201, `Failed creating ${id}`);
+    }
+
+    const vultrDef = presets.find((p) => p.preset === 'vultr')!;
+    assert.equal(vultrDef.defaultModel, 'deepseek-v4.1-flash-1214:free');
+    assert.equal(vultrDef.tierPresets?.find((t) => t.id === 'free-flash')?.limits.rpm, 30);
+    assert.equal(vultrDef.tierPresets?.find((t) => t.id === 'standard')?.limits.rpm, 120);
+
+    // Numes AI Free tier filters discovered models to :free only (just like OpenRouter Free)
+    const numesMock = http.createServer((req, res) => {
+      if (req.url === '/api/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: 'deepseek/deepseek-v4.1-flash' },
+              { id: 'deepseek/deepseek-v4.1-flash:free' },
+              { id: 'anthropic/claude-sonnet-5.6' },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => numesMock.listen(0, '127.0.0.1', resolve));
+    const nPort = (numesMock.address() as { port: number }).port;
+
+    try {
+      const numesProv = ctx.store.createProvider({
+        name: 'Numes Free Filter Mock',
+        slug: 'numes-free-filter-mock',
+        category: 'deepseek-free',
+        preset: 'numes',
+        baseUrl: `http://127.0.0.1:${nPort}/api/v1`,
+        defaultModel: 'deepseek/deepseek-v4.1-flash:free',
+      });
+      const disc = await fetch(`${routerUrl}/api/providers/${numesProv.id}/discover`, {
+        method: 'POST',
+      });
+      assert.equal(disc.status, 200);
+      const discBody = (await disc.json()) as {
+        reachable: boolean;
+        providerName?: string;
+        previousCount?: number;
+        models: string[];
+      };
+      assert.equal(discBody.reachable, true);
+      assert.equal(discBody.providerName, 'Numes Free Filter Mock');
+      assert.equal(discBody.previousCount, 0);
+      assert.deepEqual(discBody.models, ['deepseek/deepseek-v4.1-flash:free']);
+    } finally {
+      await new Promise<void>((resolve) => numesMock.close(() => resolve()));
     }
   });
 });
