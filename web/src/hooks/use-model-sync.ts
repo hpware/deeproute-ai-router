@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import type { Provider } from '@deeproute/shared';
 import { useRouterData } from '@/components/router-data';
 import { api } from '@/lib/api';
+import { humanizeUpstreamError } from '@/lib/format';
 
 export type SyncState =
   | { phase: 'queued' }
@@ -82,9 +83,18 @@ export function useModelSync(): ModelSync {
 
 const AUTH_ERRORS: Record<string, string> = { 401: '401 Unauthorized', 403: '403 Forbidden' };
 
-/** Auth failures come back as a raw upstream body; say what to fix instead. */
-export function describeFailure(error: string, hasKey: boolean): string {
-  const auth = AUTH_ERRORS[/^HTTP (\d{3})\b/.exec(error)?.[1] ?? ''];
-  if (!auth) return error;
-  return hasKey ? `${auth}: check this provider’s API key` : `No API key (${auth})`;
+const authError = (error: string): string | undefined =>
+  AUTH_ERRORS[/^HTTP (\d{3})\b/.exec(error)?.[1] ?? ''];
+
+export const isAuthFailure = (state?: SyncState) =>
+  state?.phase === 'failed' && authError(state.error) !== undefined;
+
+/** Failures come back with a raw upstream body; say what went wrong, or what to fix. */
+export function describeFailure(error: string, hasKey: boolean): { summary: string; detail?: string } {
+  const auth = authError(error);
+  if (!auth) return humanizeUpstreamError(error);
+  return {
+    summary: hasKey ? `${auth}: check this provider’s API key` : `No API key (${auth})`,
+    detail: error,
+  };
 }

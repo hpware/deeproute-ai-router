@@ -2,6 +2,7 @@ import type { Account, AccountUpstreamQuota, QuotaWindowStatus } from '@deeprout
 import { CircleAlertIcon, RefreshCwIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { useRouterData } from '@/components/router-data';
+import { UpstreamError } from '@/components/shared';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
@@ -9,7 +10,7 @@ import { Hint } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/use-action';
 import { useNow } from '@/hooks/use-now';
 import { api } from '@/lib/api';
-import { formatAgo, formatReset } from '@/lib/format';
+import { formatAgo, formatReset, humanizeUpstreamError } from '@/lib/format';
 import { cn } from '@/lib/utils';
 
 const WINDOWS = [
@@ -108,13 +109,13 @@ export function OpenCodeQuotaBars({ account }: { account: Account }) {
   return (
     <div className="grid gap-3">
       {quota.error && (
-        <p className="flex items-start gap-2 text-[13px] text-critical">
+        <div className="flex items-start gap-2 text-[13px] text-critical">
           <CircleAlertIcon className="mt-0.5 size-4 shrink-0" />
-          <span className="min-w-0 wrap-anywhere">
-            Couldn’t check usage: {quota.error}
-            {hasWindows && ' Showing the last known numbers.'}
-          </span>
-        </p>
+          <div className="min-w-0">
+            Couldn’t check usage{hasWindows && ', so these are the last known numbers'}:{' '}
+            <UpstreamError {...humanizeUpstreamError(quota.error)} />
+          </div>
+        </div>
       )}
       {(hasWindows || !quota.error) && (
         <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-3">
@@ -181,7 +182,7 @@ export function OpenCodeQuotaPill({ quota }: { quota: AccountUpstreamQuota }) {
     <Hint
       content={
         <div className="grid gap-1 tabular-nums">
-          {quota.error && <p className="wrap-anywhere text-critical">Couldn’t check usage: {quota.error}</p>}
+          {quota.error && <p className="wrap-anywhere text-critical">Couldn’t check usage: {humanizeUpstreamError(quota.error).summary}</p>}
           {reported.map(({ label, window }) => (
             <p key={label}>
               {label}: {percentText(window.percent)} used

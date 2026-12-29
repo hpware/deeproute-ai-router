@@ -6,6 +6,7 @@ import {
   CircleAlertIcon,
   ClockIcon,
   CopyIcon,
+  KeyRoundIcon,
   LockIcon,
   PencilIcon,
   PlusIcon,
@@ -17,18 +18,19 @@ import {
   WifiOffIcon,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { accountHealth } from '@/components/account-status';
 import { AccountTable } from '@/components/account-table';
 import { MODEL_WINDOW } from '@/components/model-picker';
 import { CATEGORY_LABELS } from '@/components/provider-dialog';
 import { useRouterData } from '@/components/router-data';
-import { ConfirmButton, CopyButton, copyText } from '@/components/shared';
+import { ConfirmButton, CopyButton, copyText, UpstreamError } from '@/components/shared';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Hint } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/use-action';
-import { describeFailure, describeSync, isSyncing, type SyncState } from '@/hooks/use-model-sync';
+import { describeFailure, describeSync, isAuthFailure, isSyncing, type SyncState } from '@/hooks/use-model-sync';
 import { useNow } from '@/hooks/use-now';
 import { api } from '@/lib/api';
 import { formatAgo, formatInt, plural } from '@/lib/format';
@@ -90,6 +92,7 @@ export function ProviderCard({
           <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
             <SyncStatus
               provider={provider}
+              accounts={all}
               state={syncState}
               open={showModels}
               onToggle={() => setShowModels((v) => !v)}
@@ -152,10 +155,10 @@ export function ProviderCard({
           className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t bg-critical/5 px-5 py-2.5 text-[13px]"
         >
           <CircleAlertIcon className="size-4 shrink-0 text-critical" />
-          <p className="line-clamp-3 min-w-0 flex-1 basis-48 wrap-anywhere" title={syncState.error}>
+          <div className="min-w-0 flex-1 basis-48">
             <span className="font-medium">Sync failed.</span>{' '}
-            {describeFailure(syncState.error, all.some((a) => a.enabled && a.hasApiKey))}
-          </p>
+            <UpstreamError {...describeFailure(syncState.error, hasUsableKey(all))} />
+          </div>
           <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={onSync}>
             <RefreshCwIcon /> Retry
           </Button>
@@ -223,14 +226,36 @@ function ProviderBadges({ provider }: { provider: Provider }) {
   );
 }
 
+const hasUsableKey = (accounts: Account[]) => accounts.some((a) => a.enabled && a.hasApiKey);
+
+/** Why the last sync failed, when it did. A key problem is not the provider being down. */
+function connectionProblem(
+  provider: Provider,
+  accounts: Account[],
+  state?: SyncState
+): 'needs-key' | 'key-rejected' | 'offline' | null {
+  if (provider.lastHealthStatus !== 'offline' && state?.phase !== 'failed') return null;
+  if (!hasUsableKey(accounts)) return 'needs-key';
+  if (isAuthFailure(state) || accounts.some((a) => accountHealth(a) === 'auth-error')) return 'key-rejected';
+  return 'offline';
+}
+
+const PROBLEM_BADGE = {
+  'needs-key': { icon: <KeyRoundIcon />, text: 'Needs key' },
+  'key-rejected': { icon: <KeyRoundIcon />, text: 'Key rejected' },
+  offline: { icon: <WifiOffIcon />, text: 'Offline' },
+} as const;
+
 function SyncStatus({
   provider,
+  accounts,
   state,
   open,
   onToggle,
   onSync,
 }: {
   provider: Provider;
+  accounts: Account[];
   state?: SyncState;
   open: boolean;
   onToggle: () => void;
@@ -238,14 +263,14 @@ function SyncStatus({
 }) {
   const count = provider.discoveredModels.length;
   const checked = provider.lastHealthCheckAt;
-  const offline = provider.lastHealthStatus === 'offline';
+  const problem = connectionProblem(provider, accounts, state);
   const link = 'rounded-sm text-foreground underline decoration-dotted underline-offset-2 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50';
 
   return (
     <>
-      {offline && (
+      {problem && (
         <Badge variant="warning">
-          <WifiOffIcon /> Offline
+          {PROBLEM_BADGE[problem].icon} {PROBLEM_BADGE[problem].text}
         </Badge>
       )}
       {count > 0 && (
@@ -262,7 +287,7 @@ function SyncStatus({
       {count > 0 && <span aria-hidden>·</span>}
       {checked ? (
         <span>
-          {offline ? 'last sync failed' : count > 0 ? 'synced' : 'no models found, synced'} <Ago iso={checked} />
+          {problem ? 'last sync failed' : count > 0 ? 'synced' : 'no models found, synced'} <Ago iso={checked} />
         </span>
       ) : (
         <span>

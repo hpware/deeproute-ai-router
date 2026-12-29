@@ -104,7 +104,13 @@ export function AppShell({
                 className="fixed inset-y-0 left-0 z-50 w-64 border-r bg-sidebar outline-none data-[state=open]:animate-slide-in"
               >
                 <DialogPrimitive.Title className="sr-only">Menu</DialogPrimitive.Title>
-                <Sidebar path={path} collapsed={false} theme={theme} onToggleTheme={onToggleTheme} />
+                <Sidebar
+                  path={path}
+                  collapsed={false}
+                  theme={theme}
+                  onToggleTheme={onToggleTheme}
+                  onNavigate={() => setMenuOpen(false)}
+                />
               </DialogPrimitive.Content>
             </DialogPrimitive.Portal>
           </DialogPrimitive.Root>
@@ -156,10 +162,11 @@ function Banner({
 }
 
 /** Two lanes and the line switching between them: the product in one mark. */
-function Brand({ collapsed }: { collapsed: boolean }) {
+function Brand({ collapsed, onClick }: { collapsed: boolean; onClick?: () => void }) {
   return (
     <a
       href="#/overview"
+      onClick={onClick}
       aria-label="DeepRoute overview"
       className="flex items-center gap-2.5 rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
     >
@@ -181,12 +188,15 @@ function Sidebar({
   theme,
   onToggleTheme,
   onToggleCollapsed,
+  onNavigate,
 }: {
   path: string;
   collapsed: boolean;
   theme: Theme;
   onToggleTheme: () => void;
   onToggleCollapsed?: () => void;
+  /** Fires on every link, the current page's included, since that one changes no route. */
+  onNavigate?: () => void;
 }) {
   const { health, overview } = useRouterData();
   const paused = overview.data?.globalKillSwitch ?? false;
@@ -204,7 +214,7 @@ function Sidebar({
   return (
     <div className="flex h-full flex-col overflow-y-auto">
       <div className={cn('grid gap-2 px-4 pt-4 pb-5', collapsed && 'justify-items-center px-0')}>
-        <Brand collapsed={collapsed} />
+        <Brand collapsed={collapsed} onClick={onNavigate} />
         <p
           className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums"
           title={collapsed ? status.text : undefined}
@@ -221,13 +231,14 @@ function Sidebar({
             <a
               key={target}
               href={`#/${target}`}
+              onClick={onNavigate}
               aria-current={active ? 'page' : undefined}
               aria-label={collapsed ? label : undefined}
               className={cn(
                 'flex h-9 items-center gap-2.5 rounded-md px-3 text-sm outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50',
                 collapsed && 'justify-center px-0',
                 active
-                  ? 'bg-accent font-medium text-accent-foreground'
+                  ? 'bg-card font-medium text-foreground shadow-sm ring-1 ring-input dark:bg-accent dark:ring-border'
                   : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
               )}
             >

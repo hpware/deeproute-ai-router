@@ -78,6 +78,54 @@ export function maskProxyUrl(url: string): string {
   return url.replace(/(\/\/[^/@]*?:)[^/]*@/, '$1••••@');
 }
 
+const MESSAGE_KEYS = ['message', 'detail', 'error', 'errors', 'msg'];
+
+/** Digs the human sentence out of an error payload, whichever provider's shape it has. */
+function messageFrom(payload: unknown): string | null {
+  if (typeof payload === 'string') return payload.trim() || null;
+  if (typeof payload !== 'object' || payload === null) return null;
+  const candidates: unknown[] = Array.isArray(payload)
+    ? payload
+    : MESSAGE_KEYS.map((key) => (payload as Record<string, unknown>)[key]);
+  for (const candidate of candidates) {
+    const message = messageFrom(candidate);
+    if (message) return message;
+  }
+  return null;
+}
+
+/** Works on bodies the router cut short, which no longer parse as JSON. */
+function messageFromText(body: string): string | null {
+  try {
+    return messageFrom(JSON.parse(body));
+  } catch {
+    const match = /"(?:message|detail|msg|error)"\s*:\s*"((?:[^"\\]|\\.)+)/.exec(body);
+    return match ? match[1]!.replace(/\\n/g, ' ').replace(/\\(.)/g, '$1') : null;
+  }
+}
+
+const MAX_SUMMARY = 240;
+
+/**
+ * 'HTTP 401: {"error":{"message":"Bad key"}}' -> "HTTP 401: Bad key".
+ * `detail` is the raw text, set only when the summary leaves something out.
+ */
+export function humanizeUpstreamError(raw: string): { summary: string; detail?: string } {
+  const text = raw.trim();
+  const start = text.search(/[{[]/);
+  const message = start === -1 ? null : messageFromText(text.slice(start));
+  let summary = text;
+  if (message) {
+    const prefix = text.slice(0, start).replace(/[:\s]+$/, '');
+    // Gateways sometimes wrap the upstream's own JSON in their message.
+    const inner = /^[{[]/.test(message) ? (messageFromText(message) ?? message) : message;
+    summary = prefix ? `${prefix}: ${inner}` : inner;
+  }
+  summary = summary.replace(/\s+/g, ' ');
+  if (summary.length > MAX_SUMMARY) summary = `${summary.slice(0, MAX_SUMMARY).trimEnd()}…`;
+  return summary === text ? { summary } : { summary, detail: text };
+}
+
 export function slugify(text: string): string {
   return text
     .toLowerCase()

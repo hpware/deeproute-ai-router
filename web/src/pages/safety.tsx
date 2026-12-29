@@ -1,5 +1,7 @@
-import { useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import type { GlobalSafetyConfig } from '@deeproute/shared';
+import { TriangleAlertIcon } from 'lucide-react';
+import { toast } from 'sonner';
 import { KillSwitchButton } from '@/components/kill-switch';
 import { useRouterData } from '@/components/router-data';
 import { Field, LoadState, NumberInput, PageHeader } from '@/components/shared';
@@ -9,23 +11,61 @@ import { Input } from '@/components/ui/input';
 import { Progress } from '@/components/ui/progress';
 import { useAction } from '@/hooks/use-action';
 import { api } from '@/lib/api';
-import { formatCompact, formatInt } from '@/lib/format';
+import { formatCompact, formatInt, plural } from '@/lib/format';
 import { cn } from '@/lib/utils';
 
 const TPD_PRESETS = [100_000_000, 500_000_000, 1_000_000_000, 5_000_000_000, 0];
 const MB = 1024 * 1024;
+const LEFT_UNSAVED = 'safety-unsaved';
+
+type Draft = Partial<GlobalSafetyConfig>;
+
+/** Outlives the page, so moving to another tab and back doesn't lose edits. */
+let keptDraft: Draft = {};
+
+const changedKeys = (draft: Draft, saved: GlobalSafetyConfig | null) =>
+  saved ? (Object.keys(draft) as Array<keyof GlobalSafetyConfig>).filter((k) => draft[k] !== saved[k]) : [];
 
 export default function SafetyPage() {
   const { safety, overview } = useRouterData();
   // Only what the user changed, so live updates never clobber it and saves stay minimal.
-  const [draft, setDraft] = useState<Partial<GlobalSafetyConfig>>({});
+  const [draft, setDraft] = useState<Draft>(() => keptDraft);
   const [busy, run] = useAction();
+  const changed = changedKeys(draft, safety.data);
+  const dirty = changed.length > 0;
+
+  useEffect(() => {
+    keptDraft = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    toast.dismiss(LEFT_UNSAVED);
+    if (!dirty) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+
+  // Leaving for another page doesn't unload anything, so say the limits aren't live yet.
+  useEffect(() => {
+    if (!dirty) return;
+    const onLeave = () => {
+      if (window.location.hash.startsWith('#/safety')) return;
+      toast.warning('Your safety limit changes aren’t saved yet.', {
+        id: LEFT_UNSAVED,
+        duration: 10_000,
+        action: { label: 'Review', onClick: () => (window.location.hash = '#/safety') },
+      });
+    };
+    // Capture, to run before the router's own listener unmounts this page.
+    window.addEventListener('hashchange', onLeave, true);
+    return () => window.removeEventListener('hashchange', onLeave, true);
+  }, [dirty]);
 
   if (!safety.data) return <LoadState error={safety.error} what="safety limits" />;
   const saved = safety.data;
   const form = { ...saved, ...draft };
-  const changed = (Object.keys(draft) as Array<keyof GlobalSafetyConfig>).filter((k) => draft[k] !== saved[k]);
-  const set = (patch: Partial<GlobalSafetyConfig>) => setDraft((d) => ({ ...d, ...patch }));
+  const set = (patch: Draft) => setDraft((d) => ({ ...d, ...patch }));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -227,11 +267,14 @@ export default function SafetyPage() {
 
         <div
           className={cn(
-            'sticky bottom-4 z-10 flex items-center justify-end gap-2 rounded-xl border bg-popover px-5 py-3 shadow-lg',
-            changed.length === 0 && 'hidden'
+            'sticky bottom-4 z-10 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-warning/50 bg-popover px-5 py-3 shadow-lg',
+            !dirty && 'hidden'
           )}
         >
-          <span className="mr-auto text-sm">Unsaved changes</span>
+          <p role="status" className="mr-auto flex items-center gap-2 text-sm">
+            <TriangleAlertIcon className="size-4 shrink-0 text-warning" />
+            {dirty && `${plural(changed.length, 'unsaved change')}. The old limits apply until you save.`}
+          </p>
           <Button variant="outline" onClick={() => setDraft({})}>
             Discard
           </Button>

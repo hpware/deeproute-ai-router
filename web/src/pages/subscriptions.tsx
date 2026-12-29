@@ -13,7 +13,7 @@ import { toast } from 'sonner';
 import { AccountDialog } from '@/components/account-dialog';
 import { AccountStatusBadge } from '@/components/account-status';
 import { OpenCodeQuotaPill } from '@/components/opencode-quota';
-import { ProviderDialog, uniqueSlug } from '@/components/provider-dialog';
+import { ProviderDialog } from '@/components/provider-dialog';
 import { useRouterData } from '@/components/router-data';
 import { ConfirmButton, EmptyState, LoadState, PageHeader } from '@/components/shared';
 import { PlanSection, type SubscriptionDialog } from '@/components/subscription-accounts';
@@ -30,8 +30,14 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAction } from '@/hooks/use-action';
 import { useHashRoute } from '@/hooks/use-hash-route';
 import { api, type SubImportFamily } from '@/lib/api';
-import { formatCompact, formatDuration, plural, slugify } from '@/lib/format';
-import { BUCKET_LABELS, FAMILY_META, subscriptionBucket, type SubscriptionBucket } from '@/lib/provider-kinds';
+import { formatCompact, formatDuration, plural } from '@/lib/format';
+import {
+  BUCKET_LABELS,
+  FAMILY_META,
+  PRESET_FAMILY,
+  subscriptionBucket,
+  type SubscriptionBucket,
+} from '@/lib/provider-kinds';
 import { GROUP_STRATEGIES } from '@/lib/routing';
 
 type Tab = SubscriptionBucket | 'groups';
@@ -48,7 +54,6 @@ export default function SubscriptionsPage() {
   const { subscriptionGroups, accounts, providers, presets } = useRouterData();
   const { params } = useHashRoute();
   const [dialog, setDialog] = useState<SubscriptionDialog | null>(null);
-  const [busy, run] = useAction();
   const [checking, runCheck] = useAction();
 
   if (!accounts.data || !providers.data) {
@@ -64,32 +69,13 @@ export default function SubscriptionsPage() {
   const providersOf = (preset: ProviderPreset) => allProviders.filter((p) => p.preset === preset);
   const close = () => setDialog(null);
 
-  /** Opens the account form, setting up the plan's provider first if this is its first account. */
-  const addAccount = (preset: ProviderPreset) =>
-    void run(async () => {
-      let provider = providersOf(preset)[0];
-      if (!provider) {
-        const template = presets.data?.find((p) => p.preset === preset);
-        if (!template) throw new Error('Provider presets are still loading. Try again in a moment.');
-        provider = await api.createProvider({
-          name: template.name,
-          slug: uniqueSlug(slugify(preset), allProviders),
-          category: template.category,
-          preset,
-          apiFormat: template.apiFormat,
-          baseUrl: template.baseUrl,
-          defaultModel: template.defaultModel,
-          modelMap: template.modelMap,
-          defaultHeaders: template.defaultHeaders,
-          supportsStreaming: true,
-          isLocal: false,
-          enabled: true,
-          dataPolicy: template.dataPolicy,
-        });
-        await providers.refresh();
-      }
-      setDialog({ kind: 'account', provider });
-    });
+  /** Opens the account form. A plan's first account brings its provider along when saved. */
+  const addAccount = (preset: ProviderPreset) => {
+    const provider = providersOf(preset)[0];
+    if (provider) return setDialog({ kind: 'account', provider });
+    const template = presets.data?.find((p) => p.preset === preset);
+    if (template) setDialog({ kind: 'first-account', preset: template });
+  };
 
   const refreshUsage = () =>
     void runCheck(async () => {
@@ -112,7 +98,7 @@ export default function SubscriptionsPage() {
     <Button
       size={primary ? 'default' : 'sm'}
       variant={primary ? 'default' : 'outline'}
-      disabled={busy}
+      disabled={!presets.data && providersOf(preset).length === 0}
       onClick={() => addAccount(preset)}
     >
       <PlusIcon /> {label}
@@ -347,7 +333,19 @@ export default function SubscriptionsPage() {
       </Tabs>
 
       {dialog?.kind === 'account' && (
-        <AccountDialog provider={dialog.provider} account={dialog.account} onClose={close} />
+        <AccountDialog
+          provider={dialog.provider}
+          account={dialog.account}
+          joinFamily={PRESET_FAMILY[dialog.provider.preset]}
+          onClose={close}
+        />
+      )}
+      {dialog?.kind === 'first-account' && (
+        <AccountDialog
+          pendingPreset={dialog.preset}
+          joinFamily={PRESET_FAMILY[dialog.preset.preset]}
+          onClose={close}
+        />
       )}
       {dialog?.kind === 'provider' && <ProviderDialog source={{ provider: dialog.provider }} onClose={close} />}
       {dialog?.kind === 'node' && <NodeDialog onOpen={setDialog} onClose={close} />}

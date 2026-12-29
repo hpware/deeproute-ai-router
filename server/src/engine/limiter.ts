@@ -1,10 +1,10 @@
 import type {
   AccountRuntimeState,
   CircuitState,
-  GlobalSafetyConfig,
   OffPeakSchedule,
   RateLimitConfig,
 } from '@deeproute/shared';
+import type { GlobalSafetyConfig } from '../db/database.js';
 
 function parseUtcMinutes(hhmm: string): number | null {
   const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
@@ -55,6 +55,8 @@ class SlidingWindowCounter {
   private dayRequests = 0;
   private dayTokens = 0;
   public activeConcurrency = 0;
+  // Reservations stay live even across a sliding-window or UTC day boundary.
+  public reservedTokens = 0;
 
   private ensureDay(nowMs: number): void {
     const key = Math.floor(nowMs / 86_400_000); // UTC day since the Unix epoch
@@ -111,15 +113,16 @@ class SlidingWindowCounter {
     }
     return {
       rpm,
-      tpm,
+      tpm: tpm + this.reservedTokens,
       rpd: this.dayRequests,
-      tpd: this.dayTokens,
+      tpd: this.dayTokens + this.reservedTokens,
       activeConcurrency: this.activeConcurrency,
     };
   }
 }
 
 interface AccountHealth {
+  failureGen: number;
   counter: SlidingWindowCounter;
   circuitState: CircuitState;
   consecutiveFailures: number;
@@ -166,6 +169,7 @@ export class SafetyLimiter {
     if (!h) {
       h = {
         counter: new SlidingWindowCounter(),
+        failureGen: 0,
         circuitState: 'closed',
         consecutiveFailures: 0,
         cooldownUntil: null,
@@ -180,7 +184,7 @@ export class SafetyLimiter {
     return h;
   }
 
-  public checkGlobal(config: GlobalSafetyConfig, nowMs = Date.now()): LimitCheckResult {
+  public checkGlobal(config: GlobalSafetyConfig, nowMs = Date.now(), tokens = 1, retry = false): LimitCheckResult {
     if (config.globalKillSwitch) {
       return { allowed: false, reason: 'global_kill_switch_enabled' };
     }
@@ -188,13 +192,16 @@ export class SafetyLimiter {
     if (config.globalMaxConcurrency > 0 && snap.activeConcurrency >= config.globalMaxConcurrency) {
       return { allowed: false, reason: 'global_max_concurrency', retryAfterMs: 1000 };
     }
-    if (config.globalRpm > 0 && snap.rpm >= config.globalRpm) {
+    if (!retry && config.globalRpm > 0 && snap.rpm >= config.globalRpm) {
       return { allowed: false, reason: 'global_rpm_exceeded', retryAfterMs: 5000 };
     }
-    if (config.globalTpm > 0 && snap.tpm >= config.globalTpm) {
+    if (!retry && config.globalRpd && config.globalRpd > 0 && snap.rpd >= config.globalRpd) {
+      return { allowed: false, reason: 'global_rpd_exceeded', retryAfterMs: 60_000 };
+    }
+    if (config.globalTpm > 0 && snap.tpm + tokens > config.globalTpm) {
       return { allowed: false, reason: 'global_tpm_exceeded', retryAfterMs: 10_000 };
     }
-    if (config.globalTpd > 0 && snap.tpd >= config.globalTpd) {
+    if (config.globalTpd > 0 && snap.tpd + tokens > config.globalTpd) {
       return { allowed: false, reason: 'global_tpd_exceeded', retryAfterMs: 60_000 };
     }
     return { allowed: true };
@@ -203,22 +210,24 @@ export class SafetyLimiter {
   public checkVirtualApi(
     vapiId: string,
     limits: RateLimitConfig,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    tokens = 1,
+    retry = false
   ): LimitCheckResult {
     const snap = this.getOrCreateVapiCounter(vapiId).snapshot(nowMs);
     if (limits.maxConcurrency > 0 && snap.activeConcurrency >= limits.maxConcurrency) {
       return { allowed: false, reason: 'route_max_concurrency', retryAfterMs: 1000 };
     }
-    if (limits.rpm > 0 && snap.rpm >= limits.rpm) {
+    if (!retry && limits.rpm > 0 && snap.rpm >= limits.rpm) {
       return { allowed: false, reason: 'route_rpm_exceeded', retryAfterMs: 5000 };
     }
-    if (limits.rpd > 0 && snap.rpd >= limits.rpd) {
+    if (!retry && limits.rpd > 0 && snap.rpd >= limits.rpd) {
       return { allowed: false, reason: 'route_rpd_exceeded', retryAfterMs: 60_000 };
     }
-    if (limits.tpm > 0 && snap.tpm >= limits.tpm) {
+    if (limits.tpm > 0 && snap.tpm + tokens > limits.tpm) {
       return { allowed: false, reason: 'route_tpm_exceeded', retryAfterMs: 10_000 };
     }
-    if (limits.tpd > 0 && snap.tpd >= limits.tpd) {
+    if (limits.tpd > 0 && snap.tpd + tokens > limits.tpd) {
       return { allowed: false, reason: 'route_tpd_exceeded', retryAfterMs: 60_000 };
     }
     return { allowed: true };
@@ -228,7 +237,8 @@ export class SafetyLimiter {
     providerId: string,
     limits: RateLimitConfig,
     offPeak?: OffPeakSchedule,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    tokens = 1
   ): LimitCheckResult {
     const snap = this.getOrCreateProviderCounter(providerId).snapshot(nowMs);
     const mult =
@@ -249,11 +259,11 @@ export class SafetyLimiter {
       return { allowed: false, reason: 'provider_rpd_locked', retryAfterMs: 60_000 };
     }
     const tpmCap = scale(limits.tpm);
-    if (tpmCap > 0 && snap.tpm >= tpmCap) {
+    if (tpmCap > 0 && snap.tpm + tokens > tpmCap) {
       return { allowed: false, reason: 'provider_tpm_locked', retryAfterMs: 10_000 };
     }
     const tpdCap = scale(limits.tpd);
-    if (tpdCap > 0 && snap.tpd >= tpdCap) {
+    if (tpdCap > 0 && snap.tpd + tokens > tpdCap) {
       return { allowed: false, reason: 'provider_tpd_locked', retryAfterMs: 60_000 };
     }
     return { allowed: true };
@@ -263,7 +273,8 @@ export class SafetyLimiter {
     accountId: string,
     limits: RateLimitConfig,
     config: GlobalSafetyConfig,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    tokens = 1
   ): LimitCheckResult {
     const h = this.getOrCreateAccountHealth(accountId);
 
@@ -299,10 +310,10 @@ export class SafetyLimiter {
     if (limits.rpd > 0 && snap.rpd >= limits.rpd) {
       return { allowed: false, reason: 'account_rpd_exceeded', retryAfterMs: 60_000 };
     }
-    if (limits.tpm > 0 && snap.tpm >= limits.tpm) {
+    if (limits.tpm > 0 && snap.tpm + tokens > limits.tpm) {
       return { allowed: false, reason: 'account_tpm_exceeded', retryAfterMs: 10_000 };
     }
-    if (limits.tpd > 0 && snap.tpd >= limits.tpd) {
+    if (limits.tpd > 0 && snap.tpd + tokens > limits.tpd) {
       return { allowed: false, reason: 'account_tpd_exceeded', retryAfterMs: 60_000 };
     }
 
@@ -312,49 +323,46 @@ export class SafetyLimiter {
   public acquireRequest(
     vapiId: string | null,
     accountId: string,
-    providerId?: string | null
+    providerId?: string | null,
+    tokens = 0,
+    retry = false
   ): () => void {
     const nowMs = Date.now();
-    this.globalCounter.activeConcurrency += 1;
-    this.globalCounter.recordRequest(nowMs);
-
-    const vapiCounter = vapiId ? this.getOrCreateVapiCounter(vapiId) : null;
-    if (vapiCounter) {
-      vapiCounter.activeConcurrency += 1;
-      vapiCounter.recordRequest(nowMs);
-    }
-
-    const provCounter = providerId ? this.getOrCreateProviderCounter(providerId) : null;
-    if (provCounter) {
-      provCounter.activeConcurrency += 1;
-      provCounter.recordRequest(nowMs);
-    }
-
     const acc = this.getOrCreateAccountHealth(accountId);
-    acc.counter.activeConcurrency += 1;
-    acc.counter.recordRequest(nowMs);
-    acc.sessionRequests += 1;
+    const client = [this.globalCounter];
+    if (vapiId) client.push(this.getOrCreateVapiCounter(vapiId));
+    const upstream = [acc.counter];
+    if (providerId) upstream.push(this.getOrCreateProviderCounter(providerId));
 
+    if (!retry) {
+      for (const counter of client) counter.recordRequest(nowMs);
+    }
+    for (const counter of upstream) counter.recordRequest(nowMs);
+    acc.sessionRequests += 1;
+    const counters = [...client, ...upstream];
+    for (const counter of counters) {
+      counter.activeConcurrency += 1;
+      counter.reservedTokens += tokens;
+    }
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      this.globalCounter.activeConcurrency = Math.max(0, this.globalCounter.activeConcurrency - 1);
-      if (vapiCounter) {
-        vapiCounter.activeConcurrency = Math.max(0, vapiCounter.activeConcurrency - 1);
+      for (const counter of counters) {
+        counter.activeConcurrency -= 1;
+        counter.reservedTokens -= tokens;
       }
-      if (provCounter) {
-        provCounter.activeConcurrency = Math.max(0, provCounter.activeConcurrency - 1);
-      }
-      acc.counter.activeConcurrency = Math.max(0, acc.counter.activeConcurrency - 1);
     };
   }
 
-  public recordSuccess(
+  public failureGeneration(accountId: string): number {
+    return this.getOrCreateAccountHealth(accountId).failureGen;
+  }
+
+  public recordUsage(
     vapiId: string | null,
     accountId: string,
     tokens: number,
-    latencyMs: number,
     providerId?: string | null
   ): void {
     const nowMs = Date.now();
@@ -373,6 +381,19 @@ export class SafetyLimiter {
       h.counter.recordTokens(tokens, nowMs);
       h.sessionTokens += tokens;
     }
+  }
+
+  public recordSuccess(
+    vapiId: string | null,
+    accountId: string,
+    tokens: number,
+    latencyMs: number,
+    providerId?: string | null,
+    failureGen?: number
+  ): void {
+    this.recordUsage(vapiId, accountId, tokens, providerId);
+    const h = this.getOrCreateAccountHealth(accountId);
+    if (failureGen !== undefined && failureGen !== h.failureGen) return;
     h.circuitState = 'closed';
     h.consecutiveFailures = 0;
     h.cooldownUntil = null;
@@ -391,6 +412,7 @@ export class SafetyLimiter {
   ): void {
     const nowMs = Date.now();
     const h = this.getOrCreateAccountHealth(accountId);
+    h.failureGen += 1;
     h.lastError = opts.errorMessage.slice(0, 300);
 
     if (opts.statusCode === 429) {

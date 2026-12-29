@@ -3,7 +3,7 @@ import type { VirtualApi } from '@deeproute/shared';
 import { SendIcon, SquareIcon, ZapIcon } from 'lucide-react';
 import { ModelId, ModelPicker, useRefreshModels } from '@/components/model-picker';
 import { useRouterData } from '@/components/router-data';
-import { EmptyState, Field, LoadState, NumberInput, SwitchField } from '@/components/shared';
+import { EmptyState, Field, LoadState, NumberInput, SwitchField, UpstreamError } from '@/components/shared';
 import { SwitchMap } from '@/components/switch-map';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -11,7 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { ApiError, sendChat, type ChatUsage, type ServedBy } from '@/lib/api';
-import { formatInt, formatMs, plural } from '@/lib/format';
+import { formatInt, formatMs, humanizeUpstreamError, plural } from '@/lib/format';
 import { buildRouteModels, defaultRouteModel, serverLabel, type RouteModels } from '@/lib/models';
 import { attachedGroups, isAccountRoutable, laneColor, resolveLanes, usesAccountPool } from '@/lib/routing';
 
@@ -490,11 +490,15 @@ function RunCard({ run, color }: { run: Run; color: string }) {
           </details>
         )}
         {answer && <p className="max-h-72 overflow-y-auto break-words whitespace-pre-wrap">{answer.trim()}</p>}
-        {run.error && <p className="text-[13px] break-words text-critical">{run.error}</p>}
+        {run.error && (
+          <div className="min-w-0 text-[13px] text-critical">
+            <UpstreamError {...humanizeUpstreamError(run.error)} />
+          </div>
+        )}
         {run.errorDetails.length > 0 && (
           <ul className="grid gap-0.5 font-mono text-xs break-words text-muted-foreground">
             {run.errorDetails.map((d, i) => (
-              <li key={i}>{d}</li>
+              <li key={i}>{humanizeUpstreamError(d).summary}</li>
             ))}
           </ul>
         )}

@@ -101,20 +101,29 @@ else
 fi
 
 echo "Waiting for DeepRoute health check..."
+ready=false
 i=0
 while [ "$i" -lt 30 ]; do
   if command -v curl >/dev/null 2>&1; then
-    if curl -fsS "http://127.0.0.1:${PUBLIC_PORT}/health" >/dev/null 2>&1; then
+    if curl -fsS --max-time 3 "http://127.0.0.1:${PUBLIC_PORT}/health" >/dev/null 2>&1; then
+      ready=true
       break
     fi
   elif command -v wget >/dev/null 2>&1; then
-    if wget -qO- "http://127.0.0.1:${PUBLIC_PORT}/health" >/dev/null 2>&1; then
+    if wget -T 3 -t 1 -qO- "http://127.0.0.1:${PUBLIC_PORT}/health" >/dev/null 2>&1; then
+      ready=true
       break
     fi
   fi
   i=$((i + 1))
   sleep 1
 done
+
+if [ "$ready" != true ]; then
+  echo "DeepRoute failed to become healthy after 30 checks. Recent container logs:" >&2
+  docker compose "$@" logs --tail=50 >&2 || true
+  exit 1
+fi
 
 echo ""
 echo "DeepRoute is running (Split Public/Private Mode)!"

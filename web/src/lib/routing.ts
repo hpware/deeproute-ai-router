@@ -44,7 +44,7 @@ export const STRATEGIES: Record<RoutingStrategy, { label: string; summary: strin
 export const GROUP_STRATEGIES: Record<GroupRoutingStrategy, { label: string; hint: string }> = {
   'fill-first': {
     label: 'Fill first',
-    hint: 'CLIProxyAPI style: drain account #1 for prompt-cache hits, spill to #2 on 429 or limit.',
+    hint: 'Drain #1 first (keeps its prompt cache warm), then move to #2 when #1 hits a limit.',
   },
   'round-robin': {
     label: 'Round robin',

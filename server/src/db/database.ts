@@ -10,7 +10,7 @@ import {
   type EgressKind,
   type EgressProfile,
   type EgressStatus,
-  type GlobalSafetyConfig,
+  type GlobalSafetyConfig as SharedSafetyConfig,
   type GroupRoutingStrategy,
   type OffPeakSchedule,
   type PrivacyMode,
@@ -33,6 +33,7 @@ import {
   type VpnProfileStatus,
   type VpnProtocol,
 } from '@deeproute/shared';
+import { PROVIDER_PRESETS } from './presets.js';
 
 export interface AccountRecord extends Omit<Account, 'apiKeyMasked' | 'hasApiKey' | 'runtime'> {
   apiKey: string;
@@ -50,9 +51,14 @@ export interface SshTunnelRecord
   password: string;
 }
 
+export interface GlobalSafetyConfig extends SharedSafetyConfig {
+  globalRpd?: number;
+}
+
 export const DEFAULT_GLOBAL_SAFETY_CONFIG: GlobalSafetyConfig = {
   globalKillSwitch: false,
   globalRpm: 3000,
+  globalRpd: 0,
   globalTpm: 10_000_000,
   globalTpd: 0, // 0 = unlimited (supports 1B+ token workloads)
   globalMaxConcurrency: 256,
@@ -419,12 +425,7 @@ export class RouterDatabase {
         modelMap: {},
         defaultHeaders: {},
         limits: { rpm: 40 },
-        dataPolicy: {
-          storesData: false,
-          trainsOnData: false,
-          zeroDataRetention: true,
-          notes: 'NVIDIA developer API — no model training on prompts.',
-        },
+        dataPolicy: PROVIDER_PRESETS.find(p => p.preset === 'nvidia-nim')!.dataPolicy,
         supportsStreaming: true,
         isLocal: false,
         enabled: true,
@@ -858,6 +859,7 @@ export class RouterDatabase {
     baseUrl: string;
     defaultModel: string;
     modelMap?: Record<string, string>;
+    discoveredModels?: string[];
     defaultHeaders?: Record<string, string>;
     supportsStreaming?: boolean;
     isLocal?: boolean;
@@ -888,7 +890,7 @@ export class RouterDatabase {
         (id, name, slug, category, preset, api_format, base_url, default_model, model_map_json, default_headers_json,
          supports_streaming, is_local, enabled, limits_json, data_policy_json, off_peak_json,
          discovered_models_json, last_health_status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unknown', ?, ?)`
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)`
       )
       .run(
         id,
@@ -907,6 +909,7 @@ export class RouterDatabase {
         JSON.stringify(limits),
         JSON.stringify(dataPolicy),
         JSON.stringify(offPeak),
+        JSON.stringify(input.discoveredModels ?? []),
         now,
         now
       );
@@ -1040,6 +1043,16 @@ export class RouterDatabase {
       )
       .all() as Record<string, unknown>[];
     return rows.map((r) => this.mapAccountRow(r));
+  }
+
+  public findImportAccount(providerId: string, externalId: string | null, email: string | null): AccountRecord | null {
+    if (!externalId && !email) return null;
+    const row = this.db.prepare(
+      `SELECT id FROM accounts
+       WHERE provider_id = ? AND (external_account_id = ? OR account_email = ? COLLATE NOCASE)
+       ORDER BY external_account_id = ? DESC, created_at ASC LIMIT 1`
+    ).get(providerId, externalId, email, externalId);
+    return row ? this.getAccount(String(row.id)) : null;
   }
 
   public getAccount(id: string): AccountRecord | null {

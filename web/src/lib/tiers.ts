@@ -1,11 +1,13 @@
 import {
   DEFAULT_RATE_LIMITS,
+  type Provider,
   type ProviderCategory,
   type ProviderPresetDefinition,
   type ProviderTierPreset,
   type RateLimitConfig,
 } from '@deeproute/shared';
 import { formatCompact, formatInt } from '@/lib/format';
+import { isSubscriptionProvider } from '@/lib/provider-kinds';
 
 const TAGS: Array<{ key: keyof RateLimitConfig; unit: string }> = [
   { key: 'rpm', unit: 'RPM' },
@@ -64,4 +66,20 @@ export function findActiveTier(
     (unlimited ? undefined : matches[0]) ??
     null
   );
+}
+
+/**
+ * The plan to start a new account on: the one its provider is set to, or a subscription's
+ * first published plan. Null when the provider has custom limits.
+ */
+export function starterTier(
+  tiers: ProviderTierPreset[],
+  provider: Pick<Provider, 'preset' | 'category'> & { limits?: RateLimitConfig }
+): ProviderTierPreset | null {
+  const limits = provider.limits ?? DEFAULT_RATE_LIMITS;
+  const match = findActiveTier(tiers, limits, provider.category, null);
+  const capped = LIMIT_KEYS.some((key) => limits[key] > 0);
+  // A plan provider without limits predates its tiers; it isn't a pay-as-you-go choice.
+  if (isSubscriptionProvider(provider) && !(match && capped)) return tiers[0] ?? null;
+  return match;
 }

@@ -2,6 +2,7 @@ import { memo, useMemo, useState, type ReactNode } from 'react';
 import type { AnalyticsOverview } from '@deeproute/shared';
 import { RequestChart, ShareChart, TokenChart } from '@/components/charts';
 import { EGRESS_KINDS } from '@/components/egress-dialog';
+import { matchesStatus } from '@/components/account-status';
 import { useRouterData } from '@/components/router-data';
 import { LoadState, PageHeader } from '@/components/shared';
 import { Card } from '@/components/ui/card';
@@ -13,12 +14,30 @@ import { formatCompact, formatInt, formatMs, formatPercent, plural } from '@/lib
 import { cn } from '@/lib/utils';
 
 export default function OverviewPage() {
-  const { overview } = useRouterData();
+  const { overview, accounts } = useRouterData();
+  // Counted here, with the rules behind the status badges, so it matches the page it links to.
+  const cloud = accounts.data?.filter((a) => !a.isLocal) ?? [];
   // Health uptime changes every five seconds. Only refresh idle chart time slots once a minute.
-  return <OverviewContent data={overview.data} error={overview.error} minute={Math.floor(Date.now() / 60_000)} />;
+  return (
+    <OverviewContent
+      data={overview.data}
+      error={overview.error}
+      minute={Math.floor(Date.now() / 60_000)}
+      healthy={cloud.filter((a) => matchesStatus(a, 'healthy')).length}
+      attention={cloud.filter((a) => matchesStatus(a, 'attention')).length}
+      accountCount={accounts.data ? cloud.length : null}
+    />
+  );
 }
 
-const OverviewContent = memo(function OverviewContent({ data, error, minute }: {
+interface AccountCounts {
+  healthy: number;
+  attention: number;
+  /** Null while accounts load. */
+  accountCount: number | null;
+}
+
+const OverviewContent = memo(function OverviewContent({ data, error, minute, ...counts }: AccountCounts & {
   data: AnalyticsOverview | null;
   error: string | null;
   minute: number;
@@ -39,7 +58,7 @@ const OverviewContent = memo(function OverviewContent({ data, error, minute }: {
     <>
       <PageHeader title="Overview" description="What the router has carried so far, and what it’s doing now." />
       <TokenOdometer data={data} />
-      <Vitals data={data} />
+      <Vitals data={data} {...counts} />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-[15px] font-semibold">Traffic</h2>
@@ -195,9 +214,8 @@ function Split({ color, label, value, total }: { color: string; label: string; v
   );
 }
 
-function Vitals({ data }: { data: AnalyticsOverview }) {
+function Vitals({ data, healthy, attention, accountCount }: AccountCounts & { data: AnalyticsOverview }) {
   const requests24h = data.buckets.reduce((sum, b) => sum + b.requests, 0);
-  const attention = data.cooledDownAccounts + data.openCircuitAccounts;
   const perRequest = data.totalRequestsAllTime > 0 ? data.totalTokensAllTime / data.totalRequestsAllTime : 0;
 
   return (
@@ -215,11 +233,17 @@ function Vitals({ data }: { data: AnalyticsOverview }) {
       <Vital label="Failovers, last 24 h" value={formatCompact(data.failoverCount24h)}>
         Extra attempts after a failure
       </Vital>
-      <Vital label="Healthy accounts" value={formatInt(data.healthyAccounts)} href="#/providers">
-        <span className={cn(attention > 0 && 'text-warning')}>
-          {data.cooledDownAccounts} cooling down, {data.openCircuitAccounts} open{' '}
-          {data.openCircuitAccounts === 1 ? 'circuit' : 'circuits'}
-        </span>
+      <Vital
+        label="Healthy accounts"
+        value={accountCount === null ? '–' : formatInt(healthy)}
+        href="#/providers?all=1"
+      >
+        of {plural(accountCount ?? 0, 'cloud account')}
+        {attention > 0 && (
+          <span className="text-warning">
+            , {formatInt(attention)} {attention === 1 ? 'needs' : 'need'} attention
+          </span>
+        )}
       </Vital>
       <Vital label="Egress IPs & VPNs" value={formatInt(data.activeEgressProfiles)} href="#/egress">
         {plural(data.localAccounts, 'local model slot')}, {plural(data.activeProviders, 'provider')} on

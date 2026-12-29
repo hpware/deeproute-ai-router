@@ -3,7 +3,7 @@ import type { Account, Provider, ProviderPreset, ProviderPresetDefinition } from
 import { PlusIcon, RefreshCwIcon, RotateCcwIcon, SearchIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { AccountDialog } from '@/components/account-dialog';
-import { accountHealth } from '@/components/account-status';
+import { matchesStatus, type StatusFilter } from '@/components/account-status';
 import { AddProviderDialog, PresetCard } from '@/components/add-provider-dialog';
 import { ProviderCard } from '@/components/provider-card';
 import { ProviderDialog } from '@/components/provider-dialog';
@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useAction } from '@/hooks/use-action';
+import { useHashRoute } from '@/hooks/use-hash-route';
 import { describeSync, isSyncing, useModelSync } from '@/hooks/use-model-sync';
 import { api } from '@/lib/api';
 import { formatInt, plural } from '@/lib/format';
@@ -28,16 +29,6 @@ const QUICK_STARTS: ProviderPreset[] = [
   'cerebras',
 ];
 
-type StatusFilter = 'all' | 'healthy' | 'attention' | 'off';
-
-function matchesStatus(account: Account, filter: StatusFilter): boolean {
-  if (filter === 'all') return true;
-  const health = accountHealth(account);
-  if (filter === 'off') return health === 'disabled';
-  if (filter === 'healthy') return health === 'healthy';
-  return health !== 'healthy' && health !== 'disabled';
-}
-
 type OpenDialog =
   | { kind: 'catalog' }
   | { kind: 'sync' }
@@ -50,7 +41,10 @@ export default function ProvidersPage() {
   const [providerId, setProviderId] = useState('all');
   const [status, setStatus] = useState<StatusFilter>('all');
   const [search, setSearch] = useState('');
-  const [showSubs, setShowSubs] = useState(false);
+  const { params } = useHashRoute();
+  // Null until toggled, so a #/providers?all=1 link decides.
+  const [subsToggle, setShowSubs] = useState<boolean | null>(null);
+  const showSubs = subsToggle ?? params.get('all') === '1';
   const [busy, run] = useAction();
   const modelSync = useModelSync();
 
@@ -79,6 +73,12 @@ export default function ProvidersPage() {
 
   const close = () => setDialog(null);
   const pickPreset = (preset: ProviderPresetDefinition) => setDialog({ kind: 'provider', source: { preset } });
+
+  const addAccount = (provider: Provider) => {
+    // Otherwise a plan picked from the catalog would seem to vanish.
+    if (isSubscriptionProvider(provider)) setShowSubs(true);
+    setDialog({ kind: 'account', provider });
+  };
 
   const syncOne = async (provider: Provider) => {
     const result = await modelSync.sync(provider);
@@ -216,18 +216,12 @@ export default function ProvidersPage() {
         />
       ))}
 
-      {dialog?.kind === 'catalog' && <AddProviderDialog onPick={pickPreset} onClose={close} />}
+      {dialog?.kind === 'catalog' && (
+        <AddProviderDialog onPick={pickPreset} onAddAccount={addAccount} onClose={close} />
+      )}
       {dialog?.kind === 'sync' && <SyncModelsDialog modelSync={modelSync} onClose={close} />}
       {dialog?.kind === 'provider' && (
-        <ProviderDialog
-          source={dialog.source}
-          onClose={close}
-          onCreated={(provider) => {
-            // Otherwise a plan added from the catalog would seem to vanish.
-            if (isSubscriptionProvider(provider)) setShowSubs(true);
-            setDialog({ kind: 'account', provider });
-          }}
-        />
+        <ProviderDialog source={dialog.source} onClose={close} onCreated={addAccount} />
       )}
       {dialog?.kind === 'account' && <AccountDialog provider={dialog.provider} onClose={close} />}
     </>

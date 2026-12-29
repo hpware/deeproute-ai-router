@@ -174,11 +174,12 @@ export class SshTunnelManager {
     const prev = this.opLocks.get(id) ?? Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
     this.opLocks.set(id, next);
-    next.finally(() => {
+    const cleanup = () => {
       if (this.opLocks.get(id) === next) {
         this.opLocks.delete(id);
       }
-    });
+    };
+    void next.then(cleanup, cleanup);
     return next;
   }
 

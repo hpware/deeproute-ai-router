@@ -63,17 +63,20 @@ function isExhausted(window: QuotaWindowStatus, now: number): boolean {
     (!window.resetsAt || Date.parse(window.resetsAt) > now);
 }
 
-function exhaustion(usage: UsageWindows, now: number) {
+function quotaState(usage: UsageWindows, now: number) {
+  let maxPercent = 0;
   let exhausted = false;
   let nextResetAt: string | null = null;
   for (const key of windows) {
     const window = usage[key];
-    if (!window || !isExhausted(window, now)) continue;
+    if (!window || (window.resetsAt && Date.parse(window.resetsAt) <= now)) continue;
+    maxPercent = Math.max(maxPercent, window.percent);
+    if (!isExhausted(window, now)) continue;
     exhausted = true;
     const reset = window.resetsAt;
     if (reset && (!nextResetAt || Date.parse(reset) < Date.parse(nextResetAt))) nextResetAt = reset;
   }
-  return { exhausted, nextResetAt };
+  return { exhausted, nextResetAt, maxPercent };
 }
 
 export function quotaSkipReason(quota: AccountUpstreamQuota, now: number): string | null {
@@ -145,10 +148,7 @@ export class QuotaMonitor {
       return null;
     }
     const { quota } = cached;
-    if (quota.nextResetAt && Date.parse(quota.nextResetAt) <= now) {
-      return { ...quota, ...exhaustion(quota, now) };
-    }
-    return quota;
+    return { ...quota, ...quotaState(quota, now) };
   }
 
   private async fetchUsage(account: AccountRecord, provider: Provider): Promise<UsageWindows> {
@@ -198,8 +198,7 @@ export class QuotaMonitor {
     const quota: AccountUpstreamQuota = {
       source: 'opencode-go',
       ...usage,
-      maxPercent: Math.max(...windows.map(key => usage[key]?.percent ?? 0)),
-      ...(error ? { exhausted: false, nextResetAt: null } : exhaustion(usage, now)),
+      ...quotaState(usage, now),
       fetchedAt: new Date(now).toISOString(),
       error,
     };

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { ProviderPresetDefinition } from '@deeproute/shared';
+import type { Provider, ProviderPresetDefinition } from '@deeproute/shared';
 import { GiftIcon, LayersIcon, PlusIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon } from 'lucide-react';
 import { useRouterData } from '@/components/router-data';
 import { EmptyState, LoadState } from '@/components/shared';
@@ -55,9 +55,12 @@ function matches(preset: ProviderPresetDefinition, query: string): boolean {
 /** Searchable catalog of cloud presets. Picking one hands over to ProviderDialog. */
 export function AddProviderDialog({
   onPick,
+  onAddAccount,
   onClose,
 }: {
   onPick: (preset: ProviderPresetDefinition) => void;
+  /** Offered on presets that are already set up. */
+  onAddAccount: (provider: Provider) => void;
   onClose: () => void;
 }) {
   const { presets, providers } = useRouterData();
@@ -67,7 +70,6 @@ export function AddProviderDialog({
   const custom = presets.data?.find((p) => p.preset === 'custom');
   const found = presets.data?.filter((p) => !p.isLocal && p !== custom && matches(p, search.trim())) ?? [];
   const shown = found.filter((p) => tab === 'all' || tabOf(p) === tab);
-  const added = new Set(providers.data?.map((p) => p.preset));
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -122,14 +124,17 @@ export function AddProviderDialog({
                 <LoadState error={presets.error} what="presets" />
               ) : shown.length > 0 ? (
                 <div className="grid gap-2 sm:grid-cols-2">
-                  {shown.map((preset) => (
-                    <PresetCard
-                      key={preset.preset}
-                      preset={preset}
-                      added={added.has(preset.preset)}
-                      onClick={() => onPick(preset)}
-                    />
-                  ))}
+                  {shown.map((preset) => {
+                    const added = providers.data?.find((p) => p.preset === preset.preset);
+                    return (
+                      <PresetCard
+                        key={preset.preset}
+                        preset={preset}
+                        onClick={() => onPick(preset)}
+                        onAddAccount={added && (() => onAddAccount(added))}
+                      />
+                    );
+                  })}
                 </div>
               ) : (
                 <EmptyState
@@ -163,25 +168,29 @@ export function AddProviderDialog({
 
 export function PresetCard({
   preset,
-  added = false,
   onClick,
+  onAddAccount,
 }: {
   preset: ProviderPresetDefinition;
-  added?: boolean;
   onClick: () => void;
+  /** Set when the preset is already added. */
+  onAddAccount?: () => void;
 }) {
   const tiers = preset.tierPresets?.length ?? 0;
   const { trainsOnData, zeroDataRetention } = preset.dataPolicy;
-  return (
+  const card = (
     <button
       type="button"
       title={preset.notes}
       onClick={onClick}
-      className="flex min-w-0 flex-col gap-1.5 rounded-lg border bg-card p-3 text-left transition-colors outline-none hover:border-input hover:bg-accent/50 focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      className={cn(
+        'flex min-w-0 flex-col gap-1.5 bg-card p-3 text-left transition-colors outline-none hover:bg-accent/50 focus-visible:ring-[3px] focus-visible:ring-ring/50',
+        onAddAccount ? 'flex-1 rounded-t-lg' : 'rounded-lg border hover:border-input'
+      )}
     >
       <span className="flex min-h-6 w-full items-center justify-between gap-2">
         <span className="min-w-0 truncate text-sm font-medium">{preset.name}</span>
-        {added && <Badge variant="secondary">Added</Badge>}
+        {onAddAccount && <Badge variant="secondary">Added</Badge>}
       </span>
       <span className="w-full truncate text-xs text-muted-foreground tabular-nums">
         {presetLimitsSummary(preset) || preset.tierPresets?.[0]?.summary || preset.notes}
@@ -210,5 +219,31 @@ export function PresetCard({
         )}
       </span>
     </button>
+  );
+  if (!onAddAccount) return card;
+  return (
+    <div className="flex min-w-0 flex-col rounded-lg border bg-card">
+      {card}
+      <div className="flex flex-wrap gap-1 border-t p-1.5">
+        <Button
+          variant="secondary"
+          size="sm"
+          className="h-7 px-2 text-xs"
+          aria-label={`Add account to ${preset.name}`}
+          onClick={onAddAccount}
+        >
+          <PlusIcon /> Add account
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-7 px-2 text-xs"
+          aria-label={`Add another ${preset.name} provider`}
+          onClick={onClick}
+        >
+          Add another provider
+        </Button>
+      </div>
+    </div>
   );
 }

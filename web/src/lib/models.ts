@@ -57,8 +57,8 @@ function globToRegExp(pattern: string): RegExp {
 
 function allowedByPrivacy(provider: Provider, mode: PrivacyMode): boolean {
   if (provider.isLocal || mode === 'any') return true;
-  const { trainsOnData, storesData } = provider.dataPolicy;
-  return !trainsOnData && (mode !== 'zdr-only' || !storesData);
+  const { trainsOnData, storesData, zeroDataRetention } = provider.dataPolicy;
+  return !trainsOnData && (mode !== 'zdr-only' || (zeroDataRetention && !storesData));
 }
 
 /** Vendor prefixes the router ties to certain providers even without a fetched model list. */
@@ -133,9 +133,11 @@ function requestableIds(provider: Provider): string[] {
 }
 
 /** IDs the provider itself understands. Overrides skip the alias map, so alias names are left out. */
-export function upstreamModelIds(provider: Provider): string[] {
+export function upstreamModelIds(
+  provider: Pick<Provider, 'modelMap' | 'defaultModel'> & Partial<Pick<Provider, 'discoveredModels'>>
+): string[] {
   const ids = [
-    ...provider.discoveredModels,
+    ...(provider.discoveredModels ?? []),
     ...(provider.defaultModel ? [provider.defaultModel] : []),
     ...Object.values(provider.modelMap),
   ];

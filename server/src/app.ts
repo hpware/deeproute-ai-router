@@ -123,7 +123,7 @@ export async function createRouterApp(options?: {
       exposedHeaders: EXPOSED_PROXY_HEADERS,
     });
     publicApp.get('/health', async () => ({ status: 'ok' }));
-    registerOpenAIRoutes(publicApp, { store, proxy });
+    registerOpenAIRoutes(publicApp, { store, proxy, router });
     publicApp.setNotFoundHandler((_req, reply) =>
       reply.status(404).send({ error: { message: 'Not found', type: 'not_found' } })
     );
@@ -147,7 +147,7 @@ export async function createRouterApp(options?: {
       telemetry,
       endpointMeta,
     });
-    registerOpenAIRoutes(adminApp, { store, proxy });
+    registerOpenAIRoutes(adminApp, { store, proxy, router });
     await attachDashboardStatic(adminApp, options?.webDistPath);
 
     return {
@@ -192,7 +192,7 @@ export async function createRouterApp(options?: {
     telemetry,
     endpointMeta,
   });
-  registerOpenAIRoutes(app, { store, proxy });
+  registerOpenAIRoutes(app, { store, proxy, router });
   await attachDashboardStatic(app, options?.webDistPath);
 
   return {

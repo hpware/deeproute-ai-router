@@ -1,5 +1,11 @@
 import type { ReactNode } from 'react';
-import type { Account, Provider, SubscriptionFamily, SubscriptionGroup } from '@deeproute/shared';
+import type {
+  Account,
+  Provider,
+  ProviderPresetDefinition,
+  SubscriptionFamily,
+  SubscriptionGroup,
+} from '@deeproute/shared';
 import { PencilIcon, PlusIcon, RotateCcwIcon, SettingsIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
 import { AccountStatusBadge, accountHealth } from '@/components/account-status';
 import { OpenCodeQuotaBars, RefreshUsageButton } from '@/components/opencode-quota';
@@ -21,6 +27,8 @@ import { cn } from '@/lib/utils';
 /** Every dialog the Subscriptions page can open. */
 export type SubscriptionDialog =
   | { kind: 'account'; provider: Provider; account?: Account }
+  /** The plan has no provider yet. It is created along with this account. */
+  | { kind: 'first-account'; preset: ProviderPresetDefinition }
   | { kind: 'provider'; provider: Provider }
   | { kind: 'node' }
   | { kind: 'group'; group: SubscriptionGroup }
@@ -319,13 +327,14 @@ const DAY_SEC = 86_400;
 function TokenExpiry({ iso }: { iso: string }) {
   const sec = (Date.parse(iso) - useNow(true)) / 1000;
   if (Number.isNaN(sec)) return null;
+  // The status badge already says it expired, so this only adds when.
+  if (sec <= 0) return <span className="text-xs text-critical tabular-nums">expired {formatAgo(iso)}</span>;
   if (sec > DAY_SEC) {
     return <span className="text-xs text-muted-foreground tabular-nums">expires in {formatDuration(sec)}</span>;
   }
   return (
-    <Badge variant={sec <= 0 ? 'critical' : 'warning'} className="tabular-nums">
-      <TriangleAlertIcon />
-      {sec <= 0 ? `Token expired ${formatAgo(iso)}` : `Token expires in ${formatDuration(sec)}`}
+    <Badge variant="warning" className="tabular-nums">
+      <TriangleAlertIcon /> Token expires in {formatDuration(sec)}
     </Badge>
   );
 }

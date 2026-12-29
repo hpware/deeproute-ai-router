@@ -65,6 +65,25 @@ export function LoadState({ error, what }: { error: string | null; what: string 
   );
 }
 
+/** One readable line, with the raw upstream reply a click away. Takes humanizeUpstreamError's result. */
+export function UpstreamError({ summary, detail }: { summary: string; detail?: string }) {
+  return (
+    <>
+      <span className="wrap-anywhere">{summary}</span>
+      {detail && (
+        <details className="mt-1 text-xs text-muted-foreground">
+          <summary className="w-fit cursor-pointer rounded-sm outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50">
+            Raw response
+          </summary>
+          <pre className="mt-1 max-h-40 overflow-y-auto rounded-md bg-muted/60 px-2.5 py-2 font-mono text-[11px] whitespace-pre-wrap wrap-anywhere">
+            {detail}
+          </pre>
+        </details>
+      )}
+    </>
+  );
+}
+
 export async function copyText(text: string): Promise<void> {
   if (navigator.clipboard) {
     await navigator.clipboard.writeText(text);

@@ -17,7 +17,16 @@ import { LimitsFields } from '@/components/limits-fields';
 import { MODEL_WINDOW, ModelId, SimpleModelPicker } from '@/components/model-picker';
 import { useRouterData } from '@/components/router-data';
 import { TierPicker } from '@/components/tier-picker';
-import { Field, fromPairs, NumberInput, PairEditor, Section, SwitchField, toPairs } from '@/components/shared';
+import {
+  Field,
+  fromPairs,
+  NumberInput,
+  PairEditor,
+  Section,
+  SwitchField,
+  toPairs,
+  UpstreamError,
+} from '@/components/shared';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -34,7 +43,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { useAction } from '@/hooks/use-action';
 import { useActiveTier } from '@/hooks/use-active-tier';
 import { api, type ProviderInput } from '@/lib/api';
-import { formatInt, slugify } from '@/lib/format';
+import { formatInt, humanizeUpstreamError, slugify } from '@/lib/format';
 import { rankModelItems, toPickerModels } from '@/lib/models';
 import { tierLimits } from '@/lib/tiers';
 
@@ -63,22 +72,26 @@ export function ProviderDialog({
     'preset' in source ? source.preset : presets.data?.find((p) => p.preset === source.provider.preset);
   const tierPresets = preset?.tierPresets ?? [];
 
-  const [form, setForm] = useState<ProviderInput>(() => ({
-    name: initial.name,
-    slug: existing?.slug ?? uniqueSlug(slugify(initial.preset), providers.data ?? []),
-    category: initial.category,
-    preset: initial.preset,
-    baseUrl: initial.baseUrl,
-    defaultModel: initial.defaultModel,
-    modelMap: initial.modelMap,
-    defaultHeaders: initial.defaultHeaders,
-    supportsStreaming: existing?.supportsStreaming ?? true,
-    isLocal: initial.isLocal,
-    enabled: existing?.enabled ?? true,
-    limits: { ...DEFAULT_RATE_LIMITS, ...(initial.limits ?? {}) },
-    dataPolicy: { ...DEFAULT_PROVIDER_DATA_POLICY, ...(initial.dataPolicy ?? {}) },
-    offPeak: { ...DEFAULT_OFF_PEAK_SCHEDULE, ...(initial.offPeak ?? {}) },
-  }));
+  const [form, setForm] = useState<ProviderInput>(() =>
+    'preset' in source
+      ? providerFromPreset(source.preset, providers.data ?? [])
+      : {
+          name: source.provider.name,
+          slug: source.provider.slug,
+          category: source.provider.category,
+          preset: source.provider.preset,
+          baseUrl: source.provider.baseUrl,
+          defaultModel: source.provider.defaultModel,
+          modelMap: source.provider.modelMap,
+          defaultHeaders: source.provider.defaultHeaders,
+          supportsStreaming: source.provider.supportsStreaming,
+          isLocal: source.provider.isLocal,
+          enabled: source.provider.enabled,
+          limits: { ...DEFAULT_RATE_LIMITS, ...source.provider.limits },
+          dataPolicy: { ...DEFAULT_PROVIDER_DATA_POLICY, ...source.provider.dataPolicy },
+          offPeak: { ...DEFAULT_OFF_PEAK_SCHEDULE, ...source.provider.offPeak },
+        }
+  );
   const [modelPairs, setModelPairs] = useState(() => toPairs(initial.modelMap));
   const [headerPairs, setHeaderPairs] = useState(() => toPairs(initial.defaultHeaders));
   const [liveModels, setLiveModels] = useState<string[]>(() => existing?.discoveredModels ?? []);
@@ -345,7 +358,11 @@ export function ProviderDialog({
                 </p>
               )}
 
-              {probeError && <p className="text-xs text-critical">{probeError}</p>}
+              {probeError && (
+                <div className="text-xs text-critical">
+                  <UpstreamError {...humanizeUpstreamError(probeError)} />
+                </div>
+              )}
 
               {liveModels.length > 0 && (
                 <div className="grid gap-2 rounded-lg border bg-muted/30 p-3">
@@ -663,6 +680,35 @@ function LiveModelList({
       )}
     </div>
   );
+}
+
+/** Everything a preset defines, ready to save. A second copy gets its own name and slug. */
+export function providerFromPreset(preset: ProviderPresetDefinition, taken: Provider[]): ProviderInput {
+  return {
+    name: uniqueName(preset.name, taken),
+    slug: uniqueSlug(slugify(preset.preset), taken),
+    category: preset.category,
+    preset: preset.preset,
+    apiFormat: preset.apiFormat,
+    baseUrl: preset.baseUrl,
+    defaultModel: preset.defaultModel,
+    modelMap: preset.modelMap,
+    defaultHeaders: preset.defaultHeaders,
+    supportsStreaming: true,
+    isLocal: preset.isLocal,
+    enabled: true,
+    limits: { ...DEFAULT_RATE_LIMITS, ...preset.limits },
+    dataPolicy: { ...DEFAULT_PROVIDER_DATA_POLICY, ...preset.dataPolicy },
+    offPeak: { ...DEFAULT_OFF_PEAK_SCHEDULE, ...preset.offPeak },
+  };
+}
+
+/** "OpenRouter", then "OpenRouter #2", so two cards never look the same. */
+function uniqueName(base: string, taken: Array<{ name: string }>): string {
+  const used = new Set(taken.map((t) => t.name.trim().toLowerCase()));
+  let name = base;
+  for (let n = 2; used.has(name.toLowerCase()); n++) name = `${base} #${n}`;
+  return name;
 }
 
 export function uniqueSlug(base: string, taken: Array<{ slug: string }>): string {

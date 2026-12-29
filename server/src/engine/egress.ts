@@ -137,14 +137,11 @@ export class EgressManager {
       };
     }
 
-    return {
-      http: this.defaultHttpAgent,
-      https: this.defaultHttpsAgent,
-      signature: sig,
-    };
+    throw new Error('Unsupported egress profile kind');
   }
 
   public getAgentForUrl(profile: EgressProfile | null, targetUrl: URL): http.Agent {
+    if (profile !== null && !profile?.enabled) throw new Error('Egress profile disabled or missing');
     const isHttps = targetUrl.protocol === 'https:';
     if (!profile || profile.kind === 'direct') {
       return isHttps ? this.defaultHttpsAgent : this.defaultHttpAgent;

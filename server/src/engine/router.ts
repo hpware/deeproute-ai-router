@@ -35,7 +35,7 @@ function matchesGlobPattern(value: string, pattern: string): boolean {
   return new RegExp(`^${escaped}$`).test(v);
 }
 
-function isProviderModelMatch(
+function hasExactModel(
   requestedModel: string,
   target: VirtualApiTarget | null,
   account: AccountRecord,
@@ -55,15 +55,15 @@ function isProviderModelMatch(
   ) {
     return true;
   }
-  const lower = req.toLowerCase();
+  return false;
+}
+
+function matchesNamespace(requestedModel: string, provider: Provider): boolean {
+  const lower = requestedModel.trim().toLowerCase().replace(/-(no-train|private|train)$/, '');
   if (lower.startsWith('@cf/')) return provider.preset === 'cloudflare';
   if (lower.startsWith('openrouter/')) return provider.preset === 'openrouter';
   if (lower.endsWith(':free')) {
-    return (
-      provider.preset === 'openrouter' ||
-      provider.preset === 'vultr' ||
-      provider.preset === 'numes'
-    );
+    return provider.preset === 'openrouter' || provider.preset === 'vultr' || provider.preset === 'numes';
   }
   if (lower.startsWith('claude-')) {
     return provider.preset === 'anthropic' || provider.preset === 'cliproxyapi';
@@ -85,7 +85,7 @@ function isProviderModelMatch(
 }
 
 function isStrictlyNamespacedModel(requestedModel: string): boolean {
-  const lower = requestedModel.trim().toLowerCase();
+  const lower = requestedModel.trim().toLowerCase().replace(/-(no-train|private|train)$/, '');
   return lower.startsWith('@cf/') || lower.endsWith(':free') || lower.startsWith('openrouter/');
 }
 
@@ -227,12 +227,25 @@ export class RoutingEngine {
    * Virtual API's rotation pool here (instead of during candidate list building)
    * prevents N-target / N-exit modulo skew where every request hits exit #1.
    */
-  public resolveAttemptEgress(vapi: VirtualApi, candidate: RouteCandidate): EgressProfile | null {
-    if (!candidate.useEgressPool) {
-      return candidate.egressProfile;
+  public resolveAttemptEgress(vapi: VirtualApi, candidate: RouteCandidate): EgressProfile | null | undefined {
+    // null explicitly permits direct traffic. undefined means the required exit disappeared.
+    if (candidate.provider.isLocal) return null;
+    const { egressMap, accounts } = this.routingSnapshot();
+    const route = this.store.getVirtualApi(vapi.id);
+    if (!route?.enabled) return undefined;
+    const current = accounts.get(candidate.account.id);
+    if (!current?.enabled || current.egressProfileId !== candidate.account.egressProfileId) return undefined;
+    const pin = current.egressProfileId;
+    const needsPool = (!pin || pin === 'egress_direct') && route.egressRotationIds.length > 0;
+    if (candidate.useEgressPool || needsPool) {
+      if (vapi.egressRotationIds.length && !route.egressRotationIds.length) return undefined;
+      return this.nextEgressFromPool(route, egressMap) ?? undefined;
     }
-    const { egressMap } = this.routingSnapshot();
-    return this.nextEgressFromPool(vapi, egressMap) ?? candidate.egressProfile;
+    if (pin) {
+      const profile = egressMap.get(pin);
+      return profile?.enabled ? profile : undefined;
+    }
+    return egressMap.get('egress_direct')?.enabled === false ? undefined : null;
   }
 
   private resolveUpstreamModel(
@@ -258,6 +271,7 @@ export class RoutingEngine {
     if (stripped && provider.discoveredModels.includes(stripped)) {
       return stripped;
     }
+    if (isStrictlyNamespacedModel(stripped)) return stripped;
     return provider.defaultModel || stripped || requestedModel;
   }
 
@@ -267,7 +281,8 @@ export class RoutingEngine {
       return !provider.dataPolicy.trainsOnData;
     }
     if (effectiveMode === 'zdr-only') {
-      return !provider.dataPolicy.trainsOnData && !provider.dataPolicy.storesData;
+      return provider.dataPolicy.zeroDataRetention === true &&
+        !provider.dataPolicy.trainsOnData && !provider.dataPolicy.storesData;
     }
     return true;
   }
@@ -329,21 +344,13 @@ export class RoutingEngine {
     return scored.map(s => s.candidate);
   }
 
-  /**
-   * Builds an ordered list of candidate upstreams for the current request,
-   * applying Subscription Groups (Claude subs / GPT subs with fill-first &
-   * sticky sessions), Virtual API strategies, egress IP/VPN binding/rotation,
-   * data privacy locks, off-peak scheduling, and local fallback.
-   */
-  public selectCandidates(
+  private candidateBuilder(
+    { providers, egressMap }: ReturnType<RoutingEngine['routingSnapshot']>,
     vapi: VirtualApi,
     requestedModel: string,
-    nowMs = Date.now(),
-    sessionKey?: string | null,
+    nowMs: number,
     skippedReasons?: string[]
-  ): RouteCandidate[] {
-    const { providers, accounts, egressMap, groups } = this.routingSnapshot();
-
+  ) {
     // Per-request privacy hint via model suffix (e.g. deepseek-v4.1-flash-private / -no-train)
     const requestRequiresNoTrain = /-(no-train|private)$/i.test(requestedModel);
     const effectivePrivacy: PrivacyMode =
@@ -353,13 +360,13 @@ export class RoutingEngine {
           ? 'no-training'
           : 'any';
 
-    const buildCandidate = (
+    return (
       account: AccountRecord,
       target: VirtualApiTarget | null,
       isFallback: boolean,
       group?: SubscriptionGroup | null
     ): RouteCandidate | null => {
-      if (!account.enabled) return null;
+      if (!account.enabled || (account.tokenExpiresAt && Date.parse(account.tokenExpiresAt) <= nowMs)) return null;
       const provider = providers.get(account.providerId);
       if (!provider || !provider.enabled) return null;
 
@@ -401,12 +408,6 @@ export class RoutingEngine {
             return null;
           }
           useEgressPool = true;
-          if (account.egressProfileId && (!directDisabled || account.egressProfileId !== 'egress_direct')) {
-            const fallbackPinned = egressMap.get(account.egressProfileId);
-            if (fallbackPinned && fallbackPinned.enabled) {
-              egressProfile = fallbackPinned;
-            }
-          }
         } else if (directDisabled) {
           // Direct (Host IP) is turned off: automatically rotate across all enabled
           // non-direct NIC/VPN/SOCKS5 exits, or fail closed if none are enabled.
@@ -426,6 +427,10 @@ export class RoutingEngine {
       }
 
       const quota = this.quotaMonitor?.getQuota(account.id, nowMs, account, provider);
+      if (quota?.error && /\b(?:401|403)\b/.test(quota.error)) {
+        skippedReasons?.push(`Account "${account.label}" skipped: upstream authorization rejected`);
+        return null;
+      }
       if (quota?.exhausted) {
         const reason = quotaSkipReason(quota, nowMs);
         if (reason) {
@@ -450,6 +455,63 @@ export class RoutingEngine {
         groupCooldownMs: group && group.cooldownSec > 0 ? group.cooldownSec * 1000 : 0,
       };
     };
+  }
+
+  // Catalog reads share account eligibility without consuming rotation or sticky-session state.
+  public availableModels(vapi: VirtualApi, nowMs = Date.now()): string[] {
+    const snapshot = this.routingSnapshot();
+    const { groups, accounts } = snapshot;
+    const build = this.candidateBuilder(snapshot, vapi, '', nowMs);
+    const models = new Set<string>();
+    const add = (candidate: RouteCandidate, patterns?: string[]) => {
+      const p = candidate.provider;
+      const override = candidate.upstreamModel;
+      for (const id of [override, ...p.discoveredModels, ...Object.keys(p.modelMap), p.defaultModel]) {
+        if (id && (!patterns || matchesGroupModelPatterns(id, patterns))) models.add(id);
+      }
+    };
+    for (const id of vapi.groupIds ?? []) {
+      const group = groups.get(id);
+      if (!group?.enabled) continue;
+      for (const member of group.accountIds) {
+        const account = accounts.get(member);
+        const candidate = account && build(account, null, false);
+        if (candidate) add(candidate, group.modelPatterns);
+      }
+    }
+    for (const target of vapi.targets) {
+      const account = accounts.get(target.accountId);
+      const candidate = account && build(account, target, Boolean(target.fallbackOnly));
+      if (candidate) add(candidate);
+    }
+    const implicit = !vapi.targets.length && !vapi.groupIds?.length;
+    if (implicit || vapi.fallbackToLocal) {
+      const eligible = Array.from(accounts.values()).map(a => build(a, null, false))
+        .filter((c): c is RouteCandidate => c !== null);
+      const hasCloud = eligible.some(c => !c.provider.isLocal);
+      for (const c of eligible) {
+        if (c.provider.isLocal ? vapi.fallbackToLocal || (implicit && !hasCloud) : implicit) add(c);
+      }
+    }
+    return [...models];
+  }
+
+  /**
+   * Builds an ordered list of candidate upstreams for the current request,
+   * applying Subscription Groups (Claude subs / GPT subs with fill-first &
+   * sticky sessions), Virtual API strategies, egress IP/VPN binding/rotation,
+   * data privacy locks, off-peak scheduling, and local fallback.
+   */
+  public selectCandidates(
+    vapi: VirtualApi,
+    requestedModel: string,
+    nowMs = Date.now(),
+    sessionKey?: string | null,
+    skippedReasons?: string[]
+  ): RouteCandidate[] {
+    const snapshot = this.routingSnapshot();
+    const { providers, accounts, groups } = snapshot;
+    const buildCandidate = this.candidateBuilder(snapshot, vapi, requestedModel, nowMs, skippedReasons);
 
     // 1. Resolve attached Subscription Groups (Claude Subs, GPT Subs, etc.) matching requestedModel
     const groupCandidates: RouteCandidate[] = [];
@@ -529,13 +591,7 @@ export class RoutingEngine {
     // AND NO configured groupIds (even if those groups are currently disabled/deleted!).
     let configuredTargets: VirtualApiTarget[] = [...vapi.targets].sort((a, b) => a.order - b.order);
     if (configuredTargets.length === 0 && configuredGroupIds.length === 0) {
-      const enabledAccounts = Array.from(accounts.values()).filter((a) => {
-        const p = providers.get(a.providerId);
-        return a.enabled && p && p.enabled;
-      });
-      const cloudAccounts = enabledAccounts.filter((a) => !providers.get(a.providerId)?.isLocal);
-      const sourceList = cloudAccounts.length > 0 ? cloudAccounts : enabledAccounts;
-      configuredTargets = sourceList.map((a, i) => ({
+      configuredTargets = Array.from(accounts.values()).map((a, i) => ({
         accountId: a.id,
         weight: a.weight,
         order: i,
@@ -543,7 +599,8 @@ export class RoutingEngine {
       }));
     }
 
-    const primaryItems: Array<{ target: VirtualApiTarget; candidate: RouteCandidate }> = [];
+    let primaryItems: Array<{ target: VirtualApiTarget; candidate: RouteCandidate }> = [];
+    const strict = isStrictlyNamespacedModel(requestedModel);
     const explicitFallbacks: RouteCandidate[] = [];
 
     for (const target of configuredTargets) {
@@ -552,42 +609,36 @@ export class RoutingEngine {
       const cand = buildCandidate(acc, target, Boolean(target.fallbackOnly));
       if (!cand) continue;
       if (target.fallbackOnly) {
-        explicitFallbacks.push(cand);
+        if (!strict || hasExactModel(requestedModel, target, acc, cand.provider)) {
+          explicitFallbacks.push(cand);
+        }
       } else {
         primaryItems.push({ target, candidate: cand });
       }
     }
 
+    if (!vapi.targets.length && !configuredGroupIds.length && primaryItems.some(i => !i.candidate.provider.isLocal)) {
+      primaryItems = primaryItems.filter(i => !i.candidate.provider.isLocal);
+    }
+
     let orderedPrimary: RouteCandidate[] = [];
 
-    // When a mixed-provider pool has candidates that explicitly host/map requestedModel
-    // (via discoveredModels, modelMap, or provider namespace like @cf/* or *:free),
-    // route across the matching candidates first before falling back to unmatched providers.
-    let activePrimaryItems = primaryItems;
-    let unmatchedFallback: RouteCandidate[] = [];
-    if (primaryItems.length > 0 && requestedModel) {
-      const matched = primaryItems.filter((item) =>
-        isProviderModelMatch(requestedModel, item.target, item.candidate.account, item.candidate.provider)
-      );
-      if (matched.length > 0 && matched.length < primaryItems.length) {
-        activePrimaryItems = matched;
-        if (!isStrictlyNamespacedModel(requestedModel)) {
-          const matchedIds = new Set(matched.map((m) => m.candidate.account.id));
-          unmatchedFallback = primaryItems
-            .filter(
-              (item) =>
-                !matchedIds.has(item.candidate.account.id) &&
-                canServeAsUnmatchedFallback(item.candidate.provider)
-            )
-            .map((item) => item.candidate);
-        }
-      } else if (matched.length === 0 && isStrictlyNamespacedModel(requestedModel)) {
-        // Never spray strictly namespaced models (@cf/*, *:free, openrouter/*)
-        // to unrelated providers (e.g. Groq/OpenAI) when their owning provider was
-        // filtered out by privacyMode, off-peak lock, or disabled state.
-        activePrimaryItems = [];
-      }
+    // A catalog entry or explicit map takes precedence across groups AND the main pool.
+    // Namespace guesses are only useful when no configured provider has an exact match.
+    const exact = new Set<RouteCandidate>();
+    for (const c of groupCandidates) {
+      if (hasExactModel(requestedModel, null, c.account, c.provider)) exact.add(c);
     }
+    for (const { target, candidate: c } of primaryItems) {
+      if (hasExactModel(requestedModel, target, c.account, c.provider)) exact.add(c);
+    }
+    const matches = (c: RouteCandidate) => exact.size ? exact.has(c) : matchesNamespace(requestedModel, c.provider);
+    const hasMatch = exact.size > 0 || groupCandidates.some(matches) || primaryItems.some(i => matches(i.candidate));
+    const active = (c: RouteCandidate) => (!strict && !hasMatch) || matches(c);
+    const activePrimaryItems = primaryItems.filter(i => active(i.candidate));
+    const activeGroups = groupCandidates.filter(active);
+    const unmatchedFallback = strict ? [] : [...groupCandidates, ...primaryItems.map(i => i.candidate)]
+      .filter(c => !active(c) && canServeAsUnmatchedFallback(c.provider));
 
     if (activePrimaryItems.length > 0) {
       const nextIfNeeded = () => (counterAdvanced ? (this.routeCounters.get(vapi.id) ?? vapi.requestCounter) - 1 : advanceRouteCounterOnce());
@@ -693,7 +744,7 @@ export class RoutingEngine {
 
     const result: RouteCandidate[] = [];
     const seenIds = new Set<string>();
-    for (const c of [...groupCandidates, ...orderedPrimary, ...unmatchedFallback, ...explicitFallbacks]) {
+    for (const c of [...activeGroups, ...orderedPrimary, ...unmatchedFallback, ...explicitFallbacks]) {
       if (seenIds.has(c.account.id)) continue;
       seenIds.add(c.account.id);
       result.push(c);
@@ -706,7 +757,7 @@ export class RoutingEngine {
         const prov = providers.get(acc.providerId);
         if (!prov || !prov.isLocal || !prov.enabled || !acc.enabled) continue;
         const cand = buildCandidate(acc, null, true);
-        if (cand) {
+        if (cand && (!strict || hasExactModel(requestedModel, null, acc, prov))) {
           result.push(cand);
           seenIds.add(acc.id);
         }

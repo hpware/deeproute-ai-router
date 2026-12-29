@@ -248,8 +248,8 @@ export function SubscriptionGroupDialog({
                   )}
                 </Field>
                 <Field
-                  label="Model glob patterns"
-                  hint="Comma-separated globs routed to this group (e.g. claude-* or gpt-*, o1*, o3*, o4*, codex*)."
+                  label="Model patterns (e.g. claude-*)"
+                  hint="Requests for a matching model go to this group. * stands for anything; separate patterns with commas."
                   className="sm:col-span-2"
                 >
                   {(id) => (
@@ -279,27 +279,25 @@ export function SubscriptionGroupDialog({
 
             <Section
               title="Member subscriptions"
-              description="Order sets the drain priority for fill-first routing (#1 is filled until 429 or limit, then #2)."
+              description="Fill first works down this list, so put the account to use up first at the top."
             >
               {form.accountIds.length > 0 && (
-                <ol className="grid gap-2">
+                <ol className="grid grid-cols-1 gap-2">
                   {form.accountIds.map((accId, idx) => {
                     const acc = accountById.get(accId);
                     const name = acc?.label ?? 'Deleted account';
                     return (
                       <li
                         key={accId}
-                        className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm"
+                        className="flex min-w-0 items-center gap-1 rounded-lg border px-3 py-2 text-sm"
                       >
-                        <span className="w-6 font-mono text-xs text-muted-foreground">
+                        <span className="w-6 shrink-0 font-mono text-xs text-muted-foreground">
                           #{idx + 1}
                         </span>
-                        <div className="min-w-0 flex-1">
-                          <span className={cn('font-medium', !acc && 'text-critical')}>{name}</span>
+                        <div className="min-w-0 flex-1" title={name}>
+                          <p className={cn('truncate font-medium', !acc && 'text-critical')}>{name}</p>
                           {acc?.providerName && (
-                            <span className="ml-2 text-xs text-muted-foreground">
-                              {acc.providerName}
-                            </span>
+                            <p className="truncate text-xs text-muted-foreground">{acc.providerName}</p>
                           )}
                         </div>
                         <Button
@@ -370,15 +368,15 @@ export function SubscriptionGroupDialog({
               )}
             </Section>
 
-            <Section title="Session affinity & cooldown">
+            <Section title="Sticky sessions & cooldown">
               <SwitchField
-                label="Sticky session affinity"
-                hint="Keeps multi-turn sessions (x-session-id, anthropic-session-id, prompt_cache_key, metadata.user_id) pinned to the same subscription for Anthropic/OpenAI prompt-cache hits."
+                label="Keep a conversation on one account"
+                hint="Follow-up messages stay on the account that answered first, so its prompt cache keeps saving you quota."
                 checked={form.sessionAffinity}
                 onChange={(sessionAffinity) => set({ sessionAffinity })}
               />
               <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="Session TTL (seconds)" hint="Minimum 60s; default 1800s (30 minutes).">
+                <Field label="Forget a conversation after (seconds)" hint="Counted from its last message. Default 1800 (30 minutes).">
                   {(id) => (
                     <NumberInput
                       id={id}
@@ -390,8 +388,8 @@ export function SubscriptionGroupDialog({
                   )}
                 </Field>
                 <Field
-                  label="429 cooldown (seconds)"
-                  hint="How long to skip a rate-limited subscription before retrying it."
+                  label="Rate-limit cooldown (seconds)"
+                  hint="How long to skip an account after a 429 before trying it again."
                 >
                   {(id) => (
                     <NumberInput
@@ -425,6 +423,26 @@ export function SubscriptionGroupDialog({
   );
 }
 
+/** What pasted JSON is called in import results. */
+const PASTED_FILENAME = 'pasted-auth.json';
+
+interface AuthFile {
+  filename: string;
+  content: string;
+}
+
+/** Results name files, not positions, so two picks with one name have to be told apart. */
+function withUniqueNames(current: AuthFile[], added: AuthFile[]): AuthFile[] {
+  const used = new Set([PASTED_FILENAME, ...current.map((f) => f.filename)]);
+  const renamed = added.map((file) => {
+    let filename = file.filename;
+    for (let n = 2; used.has(filename); n++) filename = file.filename.replace(/(\.json)?$/i, `-${n}$1`);
+    used.add(filename);
+    return { ...file, filename };
+  });
+  return [...current, ...renamed];
+}
+
 export function CliProxyImportDialog({
   hint,
   onClose,
@@ -436,7 +454,7 @@ export function CliProxyImportDialog({
   const { subscriptionGroups, providers, accounts, egress } = useRouterData();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const [files, setFiles] = useState<Array<{ filename: string; content: string }>>([]);
+  const [files, setFiles] = useState<AuthFile[]>([]);
   const [rawJson, setRawJson] = useState('');
   const [familyOverride, setFamilyOverride] = useState<'auto' | SubImportFamily>('auto');
   const [groupId, setGroupId] = useState<string>('auto');
@@ -454,7 +472,7 @@ export function CliProxyImportDialog({
         content: await f.text(),
       }))
     );
-    setFiles((prev) => [...prev, ...loaded]);
+    setFiles((prev) => withUniqueNames(prev, loaded));
     setImportErrors([]);
     e.target.value = '';
   };
@@ -463,7 +481,7 @@ export function CliProxyImportDialog({
     e.preventDefault();
     const items = [...files];
     if (rawJson.trim()) {
-      items.push({ filename: 'pasted-auth.json', content: rawJson.trim() });
+      items.push({ filename: PASTED_FILENAME, content: rawJson.trim() });
     }
     if (items.length === 0) {
       toast.error('Select at least one CLIProxyAPI JSON file or paste JSON below.');
@@ -488,8 +506,12 @@ export function CliProxyImportDialog({
       if (result.errors.length > 0) {
         const formatted = result.errors.map((err) => `${err.filename}: ${err.error}`);
         setImportErrors(formatted);
+        // Keep only what failed, so trying again can't import the rest twice.
+        const failed = new Set(result.errors.map((err) => err.filename));
+        setFiles((prev) => prev.filter((f) => failed.has(f.filename)));
+        if (!failed.has(PASTED_FILENAME)) setRawJson('');
         toast.warning(
-          `Imported ${result.importedCount}, skipped ${result.errors.length}. See details below.`
+          `Imported ${result.importedCount}. Only the ${result.errors.length} that failed ${result.errors.length === 1 ? 'is' : 'are'} still listed.`
         );
         return;
       }
@@ -537,7 +559,7 @@ export function CliProxyImportDialog({
         </DialogHeader>
         <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
           <DialogBody className="grid gap-5">
-            <div className="grid gap-2">
+            <div className="grid grid-cols-1 gap-2">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -558,13 +580,13 @@ export function CliProxyImportDialog({
                 files (you can pick several)
               </Button>
               {files.length > 0 && (
-                <ul className="grid gap-1.5">
+                <ul className="grid grid-cols-1 gap-1.5">
                   {files.map((f, idx) => (
                     <li
                       key={`${f.filename}-${idx}`}
-                      className="flex items-center justify-between rounded-md border bg-muted/30 px-3 py-1.5 text-xs"
+                      className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-1.5 text-xs"
                     >
-                      <span className="truncate font-mono">{f.filename}</span>
+                      <span className="min-w-0 truncate font-mono">{f.filename}</span>
                       <Button
                         type="button"
                         variant="ghost"
@@ -625,7 +647,7 @@ export function CliProxyImportDialog({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="auto">Auto-create / match by family</SelectItem>
+                      <SelectItem value="auto">Automatic (the plan’s own group)</SelectItem>
                       {(subscriptionGroups.data ?? []).map((g) => (
                         <SelectItem key={g.id} value={g.id}>
                           {g.name} ({FAMILY_META[g.family]?.badge ?? g.family})
@@ -673,6 +695,10 @@ export function CliProxyImportDialog({
                 )}
               </Field>
             </div>
+            <p className="rounded-lg border bg-muted/30 px-3.5 py-2.5 text-xs text-pretty text-muted-foreground">
+              Imported OAuth access tokens stop working on the expiry date set by Claude or OpenAI. DeepRoute
+              can’t renew them, so import the file again when an account shows “Token expired”.
+            </p>
             {importErrors.length > 0 && (
               <div
                 role="alert"
@@ -732,6 +758,7 @@ export function BulkKeysImportDialog({
   const [egressProfileId, setEgressProfileId] = useState<string>('none');
 
   const isCloudflare = family === 'cloudflare';
+  const familyGroups = subscriptionGroups.data?.filter((g) => g.family === family) ?? [];
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -823,8 +850,8 @@ export function BulkKeysImportDialog({
             ) : (
               <>
                 Paste one API key per line (optionally <code>Account Name | sk-...</code>).
-                DeepRoute auto-creates the <code>{BULK_ENDPOINTS[family]}</code> provider and
-                subscription group with fill-first + 429 spillover.
+                They join a group that uses the first account until it hits a limit, then the next. The
+                provider and group are set up for you if they’re missing.
               </>
             )}
           </DialogDescription>
@@ -839,6 +866,8 @@ export function BulkKeysImportDialog({
                     onValueChange={(v) => {
                       const next = v as SubImportFamily;
                       setFamily(next);
+                      // The picked group may belong to the plan being left.
+                      setGroupId('auto');
                       setRpdLimit(next === 'cloudflare' ? 650 : 0);
                     }}
                   >
@@ -864,10 +893,10 @@ export function BulkKeysImportDialog({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="auto">Auto-create / match by family</SelectItem>
-                      {(subscriptionGroups.data ?? []).map((g) => (
+                      <SelectItem value="auto">Automatic (the plan’s own group)</SelectItem>
+                      {familyGroups.map((g) => (
                         <SelectItem key={g.id} value={g.id}>
-                          {g.name} ({FAMILY_META[g.family]?.badge ?? g.family})
+                          {g.name}
                         </SelectItem>
                       ))}
                     </SelectContent>

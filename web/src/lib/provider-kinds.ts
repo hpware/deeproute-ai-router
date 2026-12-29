@@ -54,6 +54,16 @@ export function subscriptionBucket(
   }
 }
 
+/** The group family a plan's accounts belong to. */
+export const PRESET_FAMILY: Partial<Record<ProviderPreset, SubscriptionFamily>> = {
+  anthropic: 'claude',
+  openai: 'gpt',
+  'opencode-go': 'opencode-go',
+  'opendesign-go': 'opendesign-go',
+  'vercel-token-pass': 'vercel-token-pass',
+  cloudflare: 'cloudflare',
+};
+
 export type AuthType = NonNullable<Account['authType']>;
 
 /** Reads the credential type off well-known prefixes, or null when it can't tell. */

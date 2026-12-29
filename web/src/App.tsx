@@ -51,7 +51,7 @@ export function App() {
         <AdminTokenGate />
         <Toaster
           theme={theme}
-          position="top-center"
+          position="bottom-right"
           toastOptions={{
             style: {
               background: 'var(--popover)',

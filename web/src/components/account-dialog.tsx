@@ -1,7 +1,15 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { DEFAULT_RATE_LIMITS, type Account, type Provider } from '@deeproute/shared';
+import {
+  DEFAULT_RATE_LIMITS,
+  type Account,
+  type Provider,
+  type ProviderPresetDefinition,
+  type SubscriptionFamily,
+} from '@deeproute/shared';
+import { toast } from 'sonner';
 import { LimitsFields } from '@/components/limits-fields';
 import { SimpleModelPicker, useRefreshModels } from '@/components/model-picker';
+import { providerFromPreset } from '@/components/provider-dialog';
 import { useRouterData } from '@/components/router-data';
 import { Field, fromPairs, NumberInput, PairEditor, Section, SwitchField, toPairs } from '@/components/shared';
 import { Button } from '@/components/ui/button';
@@ -19,58 +27,103 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useAction } from '@/hooks/use-action';
 import { useActiveTier } from '@/hooks/use-active-tier';
-import { api } from '@/lib/api';
+import { api, type AccountInput } from '@/lib/api';
 import { upstreamModelIds } from '@/lib/models';
 import { detectAuthType, type AuthType } from '@/lib/provider-kinds';
-import { formatLimits } from '@/lib/tiers';
+import { formatLimits, starterTier, tierLimits } from '@/lib/tiers';
 
 const NO_PIN = 'none';
 const CHATGPT_ID_HEADER = 'ChatGPT-Account-Id';
 
 const PLAN_NAMES: Partial<Record<Provider['preset'], string>> = { anthropic: 'Claude', openai: 'GPT' };
 
-export function AccountDialog({
-  provider,
-  account,
-  onClose,
-  onSaved,
-}: {
-  provider: Provider;
+type AccountDialogProps = {
   account?: Account;
+  /** Offers a new account to this family's routing group, when there is one. */
+  joinFamily?: SubscriptionFamily;
   onClose: () => void;
   onSaved?: () => void;
-}) {
-  const { accounts, egress, presets, providers } = useRouterData();
+} & (
+  | { provider: Provider; pendingPreset?: undefined }
+  /** No provider yet: it is created on save, so cancelling leaves nothing behind. */
+  | { provider?: undefined; pendingPreset: ProviderPresetDefinition }
+);
+
+export function AccountDialog({
+  provider,
+  pendingPreset,
+  account,
+  joinFamily,
+  onClose,
+  onSaved,
+}: AccountDialogProps) {
+  const { accounts, egress, presets, providers, subscriptionGroups } = useRouterData();
   const refreshModels = useRefreshModels();
+  const [target] = useState(() =>
+    pendingPreset ? providerFromPreset(pendingPreset, providers.data ?? []) : provider
+  );
   // The prop is a snapshot from when the dialog opened; a refresh lands in the shared list.
-  const liveProvider = providers.data?.find((p) => p.id === provider.id) ?? provider;
+  const liveProvider = providers.data?.find((p) => p.id === provider?.id) ?? target;
   const models = useMemo(() => upstreamModelIds(liveProvider), [liveProvider]);
-  const siblings = accounts.data?.filter((a) => a.providerId === provider.id).length ?? 0;
+  const siblings = accounts.data?.filter((a) => a.providerId === provider?.id).length ?? 0;
   const [label, setLabel] = useState(
-    account?.label ?? `${PLAN_NAMES[provider.preset] ?? provider.name} #${siblings + 1}`
+    account?.label ?? `${PLAN_NAMES[target.preset] ?? target.name} #${siblings + 1}`
   );
   const [apiKey, setApiKey] = useState('');
   const [externalAccountId, setExternalAccountId] = useState(account?.externalAccountId ?? '');
   const [clearApiKey, setClearApiKey] = useState(false);
-  const isPlanAccount = provider.preset in PLAN_NAMES || account?.authType === 'oauth-sub';
+  const isPlanAccount = target.preset in PLAN_NAMES || account?.authType === 'oauth-sub';
   const [accountEmail, setAccountEmail] = useState(account?.accountEmail ?? '');
   const [authType, setAuthType] = useState<AuthType>(account?.authType ?? 'api-key');
-  const needsChatGptId = provider.preset === 'openai' && authType === 'oauth-sub';
+  const needsChatGptId = target.preset === 'openai' && authType === 'oauth-sub';
   const needsExternalAccountId =
-    provider.preset === 'cloudflare' || provider.baseUrl.includes('{accountId}');
+    target.preset === 'cloudflare' || target.baseUrl.includes('{accountId}');
   const [egressId, setEgressId] = useState(account?.egressProfileId ?? NO_PIN);
   const [modelOverride, setModelOverride] = useState(account?.modelOverride ?? '');
   const [priority, setPriority] = useState(account?.priority ?? 10);
   const [weight, setWeight] = useState(account?.weight ?? 1);
   const [enabled, setEnabled] = useState(account?.enabled ?? true);
   const [headers, setHeaders] = useState(() => toPairs(account?.customHeaders ?? {}));
-  const [limits, setLimits] = useState(
-    account?.limits ?? { ...DEFAULT_RATE_LIMITS, maxConcurrency: provider.isLocal ? 1 : 0 }
-  );
-  const tierPresets = presets.data?.find((p) => p.preset === provider.preset)?.tierPresets ?? [];
+  const tierPresets =
+    (pendingPreset ?? presets.data?.find((p) => p.preset === target.preset))?.tierPresets ?? [];
+  const [limits, setLimits] = useState(() => {
+    if (account) return account.limits;
+    if (target.isLocal) return { ...DEFAULT_RATE_LIMITS, maxConcurrency: 1 };
+    const tier = starterTier(tierPresets, target);
+    return tier ? tierLimits(tier) : DEFAULT_RATE_LIMITS;
+  });
   const [activeTier, setActiveTier] = useActiveTier(tierPresets, limits, liveProvider.category);
   const providerCaps = formatLimits(liveProvider.limits);
+  const group =
+    joinFamily && !account ? subscriptionGroups.data?.find((g) => g.family === joinFamily) : undefined;
+  const [joinGroup, setJoinGroup] = useState(true);
   const [busy, run] = useAction();
+
+  /** Undoes the provider if the account is refused, so a failed save leaves nothing behind either. */
+  const createAccount = async (input: Omit<AccountInput, 'providerId'>): Promise<Account> => {
+    if (provider) return api.createAccount({ ...input, providerId: provider.id });
+    const created = await api.createProvider(target);
+    try {
+      return await api.createAccount({ ...input, providerId: created.id });
+    } catch (err) {
+      await api.deleteProvider(created.id).catch(() => undefined);
+      throw err;
+    }
+  };
+
+  const addToGroup = async (groupId: string, accountId: string) => {
+    try {
+      // The shared list can be seconds old, and this replaces every member.
+      const current = (await api.subscriptionGroups()).find((g) => g.id === groupId);
+      if (!current) throw new Error('that group was deleted');
+      await api.updateSubscriptionGroup(groupId, { accountIds: [...current.accountIds, accountId] });
+    } catch (err) {
+      // The account itself is saved, so don't fail the form and invite a duplicate.
+      toast.warning(
+        `Account added, but it couldn’t join ${group?.name ?? 'its group'}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -85,7 +138,6 @@ export function AccountDialog({
       if (externalId) customHeaders[CHATGPT_ID_HEADER] = externalId;
     }
     const input = {
-      providerId: provider.id,
       label: label.trim(),
       externalAccountId: externalId,
       egressProfileId: egressId === NO_PIN ? null : egressId,
@@ -101,8 +153,13 @@ export function AccountDialog({
     };
     const ok = await run(
       async () => {
-        if (account) await api.updateAccount(account.id, { ...input, clearApiKey });
-        else await api.createAccount(input);
+        if (account) {
+          await api.updateAccount(account.id, { ...input, clearApiKey });
+        } else {
+          const created = await createAccount(input);
+          if (group && joinGroup) await addToGroup(group.id, created.id);
+          await Promise.all([providers.refresh(), subscriptionGroups.refresh()]);
+        }
         await accounts.refresh();
       },
       account ? 'Account saved' : 'Account added'
@@ -118,7 +175,7 @@ export function AccountDialog({
         <DialogHeader>
           <DialogTitle>{account ? `Edit ${account.label}` : 'Add account'}</DialogTitle>
           <DialogDescription>
-            {provider.name} · <span className="font-mono text-xs">{provider.baseUrl}</span>
+            {target.name} · <span className="font-mono text-xs">{target.baseUrl}</span>
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
@@ -172,7 +229,7 @@ export function AccountDialog({
                       <>
                         Stored: <span className="font-mono">{account.apiKeyMasked}</span>. Leave empty to keep it.
                       </>
-                    ) : provider.isLocal ? (
+                    ) : target.isLocal ? (
                       'Local servers usually need none.'
                     ) : undefined
                   }
@@ -196,7 +253,7 @@ export function AccountDialog({
                 </Field>
                 {needsExternalAccountId && (
                   <Field
-                    label={provider.preset === 'cloudflare' ? 'Cloudflare Account ID' : 'Provider Account ID'}
+                    label={target.preset === 'cloudflare' ? 'Cloudflare Account ID' : 'Provider Account ID'}
                     hint="Replaces {accountId} in this provider's Base URL so each account uses its own endpoint."
                     className="sm:col-span-2"
                   >
@@ -205,9 +262,9 @@ export function AccountDialog({
                         id={id}
                         required
                         maxLength={120}
-                        pattern={provider.preset === 'cloudflare' ? '[0-9a-fA-F]{32}' : '[A-Za-z0-9_\\-]+'}
+                        pattern={target.preset === 'cloudflare' ? '[0-9a-fA-F]{32}' : '[A-Za-z0-9_\\-]+'}
                         title={
-                          provider.preset === 'cloudflare'
+                          target.preset === 'cloudflare'
                             ? '32-character hexadecimal Cloudflare Account ID'
                             : 'Letters, numbers, hyphens, and underscores only'
                         }
@@ -253,11 +310,26 @@ export function AccountDialog({
                   </label>
                 )}
               </div>
+              {group && (
+                <label className="flex items-start gap-2 text-[13px]">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={joinGroup}
+                    onCheckedChange={(v) => setJoinGroup(v === true)}
+                  />
+                  <span className="min-w-0 wrap-anywhere">
+                    Also add to <span className="font-medium">{group.name}</span>
+                    <span className="block text-xs text-muted-foreground">
+                      Virtual APIs that use this group can then route to the account.
+                    </span>
+                  </span>
+                </label>
+              )}
             </Section>
 
             <Section title="Routing">
               <div className="grid gap-4 sm:grid-cols-2">
-                {!provider.isLocal && (
+                {!target.isLocal && (
                   <Field
                     label="Send through"
                     hint={
@@ -314,7 +386,7 @@ export function AccountDialog({
                       onChange={setModelOverride}
                       models={models}
                       defaultModel={liveProvider.defaultModel}
-                      onRefresh={() => refreshModels(provider.id)}
+                      onRefresh={provider && (() => refreshModels(provider.id))}
                     />
                   )}
                 </Field>
@@ -324,7 +396,7 @@ export function AccountDialog({
             <Section
               title="Limits"
               description={
-                provider.isLocal
+                target.isLocal
                   ? 'Keep “Max at once” at 1 or 2 so a single GPU doesn’t run out of memory.'
                   : 'Set these just under the provider’s own limits. The router moves to the next account instead of hitting a 429.'
               }
@@ -336,9 +408,9 @@ export function AccountDialog({
                 activeTier={activeTier}
                 onSelectTier={setActiveTier}
               />
-              {providerCaps && !provider.isLocal && (
+              {providerCaps && !target.isLocal && (
                 <p className="text-xs text-pretty text-muted-foreground">
-                  {provider.name} also has a provider-wide lock of{' '}
+                  {target.name} also has a provider-wide lock of{' '}
                   <span className="font-medium text-foreground tabular-nums">{providerCaps}</span>, shared by all of
                   its accounts. Raise it by editing the provider if this account’s plan allows more.
                 </p>

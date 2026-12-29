@@ -40,6 +40,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/use-action';
 import { useResource } from '@/hooks/use-resource';
 import { api, type GeneratedSshKeypair, type SshTunnelInput } from '@/lib/api';
+import { cn } from '@/lib/utils';
 
 const STATUS = {
   connected: { variant: 'good', icon: <CircleCheckIcon />, text: 'Connected' },
@@ -226,6 +227,8 @@ function SshTunnelDialog({
   const [busy, run] = useAction();
   const [generating, runGenerate] = useAction();
   const keyFileRef = useRef<HTMLInputElement>(null);
+  const keyTextRef = useRef<HTMLTextAreaElement>(null);
+  const [keyMissing, setKeyMissing] = useState(false);
   const [generated, setGenerated] = useState<GeneratedSshKeypair | null>(null);
 
   const [form, setForm] = useState<SshTunnelInput>(() =>
@@ -263,7 +266,10 @@ function SshTunnelDialog({
         }
   );
 
-  const set = (patch: Partial<SshTunnelInput>) => setForm((f) => ({ ...f, ...patch }));
+  const set = (patch: Partial<SshTunnelInput>) => {
+    setKeyMissing(false);
+    setForm((f) => ({ ...f, ...patch }));
+  };
 
   const handleGenerateKeypair = () =>
     void runGenerate(async () => {
@@ -289,6 +295,11 @@ function SshTunnelDialog({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (form.authMethod === 'key' && !form.privateKey?.trim() && !tunnel?.hasPrivateKey) {
+      setKeyMissing(true);
+      keyTextRef.current?.focus();
+      return;
+    }
     const payload: SshTunnelInput = {
       ...form,
       name: form.name.trim(),
@@ -427,7 +438,10 @@ function SshTunnelDialog({
                     />
                     <Textarea
                       id={id}
-                      className="min-h-24 font-mono text-xs"
+                      ref={keyTextRef}
+                      aria-invalid={keyMissing}
+                      aria-describedby={keyMissing ? `${id}-error` : undefined}
+                      className={cn('min-h-24 font-mono text-xs', keyMissing && 'border-critical')}
                       placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
                       value={form.privateKey ?? ''}
                       onChange={(e) => {
@@ -435,6 +449,11 @@ function SshTunnelDialog({
                         set({ privateKey: e.target.value, publicKey: null });
                       }}
                     />
+                    {keyMissing && (
+                      <p id={`${id}-error`} role="alert" className="text-xs text-critical">
+                        Add a private key first: paste one, load a key file or generate a keypair.
+                      </p>
+                    )}
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
                         type="button"

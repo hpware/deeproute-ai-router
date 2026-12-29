@@ -345,6 +345,7 @@ const sshTunnelUpdateSchema = sshTunnelCreateSchema.partial();
 const safetyConfigPatchSchema = z.object({
   globalKillSwitch: z.boolean().optional(),
   globalRpm: z.number().int().min(0).optional(),
+  globalRpd: z.number().int().min(0).optional(),
   globalTpm: z.number().int().min(0).optional(),
   globalTpd: z.number().int().min(0).optional(),
   globalMaxConcurrency: z.number().int().min(0).optional(),
@@ -776,9 +777,14 @@ export function registerAdminRoutes(
 
   app.delete('/api/vpn-profiles/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
+    const existing = store.getVpnProfileRecord(id);
     await vpn.disconnectProfile(id).catch(() => {});
     const ok = store.deleteVpnProfile(id);
     if (!ok) return reply.status(404).send({ error: 'VPN profile not found' });
+    if (existing?.egressProfileId) {
+      store.updateEgressProfile(existing.egressProfileId, { enabled: false });
+      egress.invalidate(existing.egressProfileId);
+    }
     return { deleted: true };
   });
 
@@ -1237,87 +1243,12 @@ export function registerAdminRoutes(
     const existing = store.listProviders().find((p) => p.preset === targetPreset);
     if (existing) return existing.id;
 
-    const suffix = Date.now().toString(36).slice(-4);
-    if (family === 'claude') {
-      return store.createProvider({
-        name: 'Anthropic / Claude Subs',
-        slug: `claude-subs-${suffix}`,
-        category: 'cloud-api',
-        preset: 'anthropic',
-        apiFormat: 'anthropic',
-        baseUrl: baseUrlOverride ?? 'https://api.anthropic.com/v1',
-        defaultModel: '',
-        defaultHeaders: { 'anthropic-version': '2023-06-01' },
-      }).id;
-    }
-    if (family === 'gpt') {
-      return store.createProvider({
-        name: 'OpenAI / GPT Codex Subs',
-        slug: `gpt-subs-${suffix}`,
-        category: 'cloud-api',
-        preset: 'openai',
-        apiFormat: 'openai',
-        baseUrl: baseUrlOverride ?? 'https://api.openai.com/v1',
-        defaultModel: '',
-      }).id;
-    }
-    if (family === 'opencode-go') {
-      return store.createProvider({
-        name: 'OpenCode Go',
-        slug: `opencode-go-${suffix}`,
-        category: 'cloud-api',
-        preset: 'opencode-go',
-        apiFormat: 'openai',
-        baseUrl: baseUrlOverride ?? 'https://opencode.ai/zen/go/v1',
-        defaultModel: '',
-      }).id;
-    }
-    if (family === 'vercel-token-pass') {
-      return store.createProvider({
-        name: 'Vercel Token Pass',
-        slug: `vercel-token-pass-${suffix}`,
-        category: 'cloud-api',
-        preset: 'vercel-token-pass',
-        apiFormat: 'openai',
-        baseUrl: baseUrlOverride ?? 'https://ai-gateway.vercel.sh/v1',
-        defaultModel: '',
-        dataPolicy: {
-          storesData: false,
-          trainsOnData: false,
-          zeroDataRetention: true,
-          notes:
-            'Vercel AI Gateway Token Pass routes to US/EU ZDR providers that do not retain or train on prompt data.',
-        },
-      }).id;
-    }
-    if (family === 'cloudflare') {
-      return store.createProvider({
-        name: 'Cloudflare Workers AI',
-        slug: `cloudflare-free-${suffix}`,
-        category: 'deepseek-free',
-        preset: 'cloudflare',
-        apiFormat: 'openai',
-        baseUrl:
-          baseUrlOverride ??
-          'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1',
-        defaultModel: '',
-        dataPolicy: {
-          storesData: false,
-          trainsOnData: false,
-          zeroDataRetention: true,
-          notes:
-            '10,000 free Neurons/day per account (resets 00:00 UTC). Workers AI does not train on API inputs/outputs.',
-        },
-      }).id;
-    }
+    const preset = PROVIDER_PRESETS.find(p => p.preset === targetPreset);
+    if (!preset) throw new Error(`Missing provider preset: ${targetPreset}`);
     return store.createProvider({
-      name: 'OpenDesign Go',
-      slug: `opendesign-go-${suffix}`,
-      category: 'cloud-api',
-      preset: 'opendesign-go',
-      apiFormat: 'openai',
-      baseUrl: baseUrlOverride ?? 'https://amr-link.open-design.ai/v1',
-      defaultModel: '',
+      ...preset,
+      slug: `${family}-${Date.now().toString(36)}`,
+      baseUrl: baseUrlOverride ?? preset.baseUrl,
     }).id;
   };
 
@@ -1505,10 +1436,22 @@ export function registerAdminRoutes(
               ? raw.accountId.trim()
               : null;
 
-        const account = store.createAccount({
+        const existing = store.findImportAccount(providerId, chatGptAccountId, email);
+        const credentials = {
+          apiKey: accessToken,
+          tokenExpiresAt,
+          enabled: true,
+          externalAccountId: chatGptAccountId ?? existing?.externalAccountId ?? null,
+          accountEmail: email ?? existing?.accountEmail ?? null,
+          customHeaders: {
+            ...existing?.customHeaders,
+            ...(detectedFamily === 'gpt' && chatGptAccountId ? { 'ChatGPT-Account-Id': chatGptAccountId } : {}),
+          },
+        };
+        const account = existing ? store.updateAccount(existing.id, credentials)! : store.createAccount({
+          ...credentials,
           providerId,
           label,
-          apiKey: accessToken,
           authType:
             detectedFamily === 'opencode-go' ||
             detectedFamily === 'opendesign-go' ||
@@ -1516,15 +1459,7 @@ export function registerAdminRoutes(
             detectedFamily === 'cloudflare'
               ? 'api-key'
               : 'oauth-sub',
-          accountEmail: email,
-          tokenExpiresAt,
-          externalAccountId: chatGptAccountId,
-          customHeaders:
-            detectedFamily === 'gpt' && chatGptAccountId
-              ? { 'ChatGPT-Account-Id': chatGptAccountId }
-              : {},
           egressProfileId: parsed.data.egressProfileId ?? null,
-          enabled: true,
         });
 
         const nextAccountIds = Array.from(new Set([...group.accountIds, account.id]));

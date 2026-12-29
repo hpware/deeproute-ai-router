@@ -3,7 +3,7 @@ import type { Account, Provider } from '@deeproute/shared';
 import { CircleAlertIcon, CircleCheckIcon, ClockIcon, LoaderCircleIcon, PlusIcon, RefreshCwIcon } from 'lucide-react';
 import { AccountDialog } from '@/components/account-dialog';
 import { useRouterData } from '@/components/router-data';
-import { EmptyState } from '@/components/shared';
+import { EmptyState, UpstreamError } from '@/components/shared';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -184,9 +184,9 @@ function SyncRow({
         </div>
         {state?.phase === 'failed' ? (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-            <p className="line-clamp-3 min-w-0 flex-1 basis-56 text-xs wrap-anywhere text-critical" title={state.error}>
-              {describeFailure(state.error, hasKey)}
-            </p>
+            <div className="min-w-0 flex-1 basis-56 text-xs text-critical">
+              <UpstreamError {...describeFailure(state.error, hasKey)} />
+            </div>
             <div className="flex gap-1.5">
               {(accountCount === 0 || (!hasKey && keyless)) && (
                 <Button

@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { VirtualApi } from '@deeproute/shared';
 import type { RouterDatabase } from '../db/database.js';
+import type { RoutingEngine } from '../engine/router.js';
 import type { ProxyExecutor } from '../engine/proxy.js';
 
 function extractBearerToken(req: FastifyRequest): string | null {
@@ -61,59 +62,12 @@ function resolveVirtualApi(
   };
 }
 
-function buildModelsList(store: RouterDatabase, vapi?: VirtualApi | null) {
-  const allProviders = store.listProviders().filter((p) => p.enabled);
-  let providers = allProviders;
-  const extraModels = new Set<string>();
-
-  if (vapi) {
-    const accounts = store.listAccounts().filter((a) => a.enabled);
-    const accountMap = new Map(accounts.map((a) => [a.id, a]));
-    const providerMap = new Map(allProviders.map((p) => [p.id, p]));
-    const scopedProviderIds = new Set<string>();
-
-    const configuredGroupIds = vapi.groupIds ?? [];
-    const attachedGroups = configuredGroupIds
-      .map((id) => store.getSubscriptionGroup(id))
-      .filter((g): g is NonNullable<typeof g> => Boolean(g && g.enabled));
-
-    for (const g of attachedGroups) {
-      for (const accId of g.accountIds) {
-        const acc = accountMap.get(accId);
-        if (!acc || !providerMap.has(acc.providerId)) continue;
-        scopedProviderIds.add(acc.providerId);
-        if (acc.modelOverride) extraModels.add(acc.modelOverride);
-      }
-    }
-
-    for (const t of vapi.targets) {
-      const acc = accountMap.get(t.accountId);
-      if (!acc || !providerMap.has(acc.providerId)) continue;
-      scopedProviderIds.add(acc.providerId);
-      if (t.modelOverride) extraModels.add(t.modelOverride);
-      if (acc.modelOverride) extraModels.add(acc.modelOverride);
-    }
-
-    if (scopedProviderIds.size > 0) {
-      providers = allProviders.filter((p) => scopedProviderIds.has(p.id));
-    } else if (configuredGroupIds.length === 0 && vapi.targets.length === 0) {
-      const cloud = allProviders.filter((p) => !p.isLocal);
-      providers = cloud.length > 0 ? cloud : allProviders;
-    } else {
-      providers = [];
-    }
-  }
-
-  const modelIds = new Set<string>(extraModels);
-  for (const p of providers) {
-    for (const m of p.discoveredModels) modelIds.add(m);
-    for (const k of Object.keys(p.modelMap)) modelIds.add(k);
-    if (p.defaultModel) modelIds.add(p.defaultModel);
-  }
+function buildModelsList(router: RoutingEngine, vapi: VirtualApi) {
+  const modelIds = router.availableModels(vapi);
   const nowSec = Math.floor(Date.now() / 1000);
   return {
     object: 'list',
-    data: Array.from(modelIds).map((id) => ({
+    data: modelIds.map((id) => ({
       id,
       object: 'model',
       created: nowSec,
@@ -124,7 +78,7 @@ function buildModelsList(store: RouterDatabase, vapi?: VirtualApi | null) {
 
 export function registerOpenAIRoutes(
   app: FastifyInstance,
-  deps: { store: RouterDatabase; proxy: ProxyExecutor }
+  deps: { store: RouterDatabase; proxy: ProxyExecutor; router: RoutingEngine }
 ): void {
   const { store, proxy } = deps;
 
@@ -155,7 +109,7 @@ export function registerOpenAIRoutes(
         error: { message: resolved.errorMessage, type: 'authentication_error' },
       });
     }
-    return buildModelsList(store, resolved.vapi);
+    return buildModelsList(deps.router, resolved.vapi);
   });
   app.post('/v1/chat/completions', async (req, reply) => handle(req, reply, '/chat/completions'));
   app.post('/v1/completions', async (req, reply) => handle(req, reply, '/completions'));
@@ -172,7 +126,7 @@ export function registerOpenAIRoutes(
         error: { message: resolved.errorMessage, type: 'authentication_error' },
       });
     }
-    return buildModelsList(store, resolved.vapi);
+    return buildModelsList(deps.router, resolved.vapi);
   });
 
   app.post('/r/:slug/v1/chat/completions', async (req, reply) => {
