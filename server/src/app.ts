@@ -11,7 +11,7 @@ import { ProxyExecutor } from './engine/proxy.js';
 import { QuotaMonitor } from './engine/quota.js';
 import { RoutingEngine } from './engine/router.js';
 import { SshTunnelManager } from './engine/ssh-tunnel.js';
-import { VpnManager } from './engine/vpn.js';
+import { VpnManager, type CommandRunner } from './engine/vpn.js';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerOpenAIRoutes } from './routes/openai.js';
 
@@ -59,6 +59,44 @@ function createFastifyInstance(logger: boolean): FastifyInstance {
   });
 }
 
+/** How long in-flight requests (long SSE streams included) get to finish before being cut. */
+const SHUTDOWN_GRACE_MS = 5000;
+
+/**
+ * Builds the shutdown routine. Repeated calls (e.g. SIGINT then SIGTERM) share one run.
+ * Listeners close first so no new request can touch a torn-down tunnel or a closed database.
+ */
+function createShutdown(
+  apps: FastifyInstance[],
+  deps: {
+    quota: QuotaMonitor;
+    router: RoutingEngine;
+    sshTunnels: SshTunnelManager;
+    egress: EgressManager;
+    telemetry: TelemetryService;
+    store: RouterDatabase;
+  }
+): () => Promise<void> {
+  let closing: Promise<void> | null = null;
+  const run = async () => {
+    deps.quota.stop();
+    deps.router.stop();
+    const force = setTimeout(() => {
+      for (const app of apps) app.server.closeAllConnections();
+    }, SHUTDOWN_GRACE_MS);
+    try {
+      await Promise.all(apps.map((app) => app.close()));
+    } finally {
+      clearTimeout(force);
+    }
+    await deps.sshTunnels.stopAll();
+    deps.egress.destroyAll();
+    deps.telemetry.stop(); // flushes what the drained requests recorded
+    deps.store.close();
+  };
+  return () => (closing ??= run());
+}
+
 async function attachDashboardStatic(target: FastifyInstance, webDist?: string): Promise<void> {
   if (!webDist || !fs.existsSync(webDist)) return;
   await target.register(fastifyStatic, {
@@ -86,6 +124,8 @@ export async function createRouterApp(options?: {
   publicPort?: number;
   adminPort?: number;
   publicUrl?: string | null;
+  /** Replaces the wg-quick / ip executor (tests) */
+  vpnRunner?: CommandRunner;
 }): Promise<RouterAppContext> {
   const dbPath =
     options?.dbPath ??
@@ -95,13 +135,14 @@ export async function createRouterApp(options?: {
   const store = new RouterDatabase(dbPath, { seedDefaults: options?.seedDefaults });
   const limiter = new SafetyLimiter();
   const egress = new EgressManager();
-  const vpn = new VpnManager(store);
+  const vpn = new VpnManager(store, options?.vpnRunner);
   const sshTunnels = new SshTunnelManager(store);
   const quota = new QuotaMonitor(store, egress);
   const router = new RoutingEngine(store, limiter, quota);
   const telemetry = new TelemetryService(store, limiter, options?.telemetryFlushMs ?? 1000);
   const proxy = new ProxyExecutor(store, limiter, egress, router, telemetry, quota);
   const logger = options?.logger ?? false;
+  await vpn.reconcileOnStartup();
   sshTunnels.startAutoConnect();
   const testing = dbPath === ':memory:' || process.env.NODE_ENV === 'test' || process.env.NODE_TEST_CONTEXT;
   const quotaPollMs = options?.quotaPollMs ?? (testing ? 0 : 120_000);
@@ -162,15 +203,7 @@ export async function createRouterApp(options?: {
       telemetry,
       proxy,
       quota,
-      close: async () => {
-        quota.stop();
-        router.stop();
-        telemetry.stop();
-        await sshTunnels.stopAll();
-        egress.destroyAll();
-        await Promise.all([publicApp.close(), adminApp.close()]);
-        store.close();
-      },
+      close: createShutdown([publicApp, adminApp], { quota, router, sshTunnels, egress, telemetry, store }),
     };
   }
 
@@ -207,14 +240,6 @@ export async function createRouterApp(options?: {
     telemetry,
     proxy,
     quota,
-    close: async () => {
-      quota.stop();
-      router.stop();
-      telemetry.stop();
-      await sshTunnels.stopAll();
-      egress.destroyAll();
-      await app.close();
-      store.close();
-    },
+    close: createShutdown([app], { quota, router, sshTunnels, egress, telemetry, store }),
   };
 }

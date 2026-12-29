@@ -56,7 +56,21 @@ COPY --from=builder /app/web/dist ./web/dist
 
 RUN mkdir -p /data && chown -R node:node /data /app
 
-USER node
+# The container starts as root only long enough to fix /data ownership, then drops to `node`.
+# host-nics / TUN mode sets DEEPROUTE_RUN_AS_ROOT=1 because wg-quick requires UID 0 (NET_ADMIN
+# alone is not enough). The chown lets you switch modes without /data becoming unreadable.
+COPY --chmod=755 <<'EOT' /usr/local/bin/deeproute-entrypoint
+#!/bin/sh
+set -e
+if [ "$(id -u)" = "0" ] && [ "${DEEPROUTE_RUN_AS_ROOT:-0}" != "1" ]; then
+  chown -R node:node /data
+  export HOME=/home/node
+  exec setpriv --reuid=node --regid=node --init-groups "$@"
+fi
+exec "$@"
+EOT
+
+ENTRYPOINT ["deeproute-entrypoint"]
 EXPOSE 8787 8788
 VOLUME ["/data"]
 

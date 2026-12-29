@@ -1,5 +1,7 @@
-import type { Account } from '@deeproute/shared';
+import { useMemo } from 'react';
+import type { Account, Provider } from '@deeproute/shared';
 import {
+  CalendarClockIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
@@ -7,15 +9,18 @@ import {
   GaugeIcon,
   KeyRoundIcon,
   TimerIcon,
+  UnplugIcon,
 } from 'lucide-react';
+import { useRouterData } from '@/components/router-data';
 import { Badge } from '@/components/ui/badge';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useNow } from '@/hooks/use-now';
 import { formatAgo, formatDuration, formatReset, humanizeUpstreamError } from '@/lib/format';
+import { enabledEgressIds, routingBlock, type RoutingBlock } from '@/lib/routing';
 
 export type AccountHealth =
   | 'healthy'
-  | 'expired'
+  | RoutingBlock
   | 'auth-error'
   | 'quota'
   | 'cooldown'
@@ -34,11 +39,35 @@ export function hasRejectedKey({ runtime: { lastError, upstreamQuota } }: Accoun
   return AUTH_ERROR_BODY.test(lastError ?? '') || AUTH_REJECTED.test(upstreamQuota?.error ?? '');
 }
 
-export function accountHealth(account: Account, now = Date.now()): AccountHealth {
+/** What an account depends on besides itself. */
+interface RoutingState {
+  providerById: Map<string, Provider>;
+  liveEgress: Set<string> | null;
+}
+
+/** The current providers and exits, in the shape accountHealth and matchesStatus need. */
+export function useRoutingState(): RoutingState {
+  const { providers, egress } = useRouterData();
+  return useMemo(
+    () => ({
+      providerById: new Map((providers.data ?? []).map((p) => [p.id, p])),
+      liveEgress: enabledEgressIds(egress.data),
+    }),
+    [providers.data, egress.data]
+  );
+}
+
+export function accountHealth(
+  account: Account,
+  { providerById, liveEgress }: RoutingState,
+  now = Date.now()
+): AccountHealth {
   const { circuitState, cooldownUntil, upstreamQuota } = account.runtime;
   if (!account.enabled) return 'disabled';
-  // Ahead of the rest: these never clear on their own.
-  if (account.tokenExpiresAt && Date.parse(account.tokenExpiresAt) <= now) return 'expired';
+  // Ahead of the rest: most of these never clear on their own.
+  const provider = providerById.get(account.providerId);
+  const block = provider && routingBlock(account, provider, liveEgress, new Date(now));
+  if (block) return block;
   if (upstreamQuota?.error && AUTH_REJECTED.test(upstreamQuota.error)) return 'auth-error';
   // Next, because a used-up plan is what causes the cooldowns and failures below.
   if (upstreamQuota?.exhausted) return 'quota';
@@ -50,17 +79,23 @@ export function accountHealth(account: Account, now = Date.now()): AccountHealth
 
 export type StatusFilter = 'all' | 'healthy' | 'attention' | 'off';
 
-export function matchesStatus(account: Account, filter: StatusFilter): boolean {
+/** Idle because of a switch or schedule someone set, so nothing is wrong with the account. */
+const OFF_BY_CHOICE: AccountHealth[] = ['disabled', 'provider-off', 'off-peak'];
+
+export function matchesStatus(account: Account, filter: StatusFilter, routing: RoutingState): boolean {
   if (filter === 'all') return true;
-  const health = accountHealth(account);
-  if (filter === 'off') return health === 'disabled';
-  if (filter === 'healthy') return health === 'healthy';
-  return health !== 'healthy' && health !== 'disabled';
+  const health = accountHealth(account, routing);
+  const off = OFF_BY_CHOICE.includes(health);
+  if (filter === 'off') return off;
+  return filter === 'healthy' ? health === 'healthy' : health !== 'healthy' && !off;
 }
 
 const EXPLAIN: Record<AccountHealth, string> = {
   healthy: 'Taking traffic normally.',
   expired: 'Its access token has expired. Import the file again or paste a new token.',
+  'provider-off': 'Its provider is turned off, so it gets no traffic.',
+  'exit-off': 'The exit it sends through is off or gone. It gets no traffic, so nothing leaks from another IP.',
+  'off-peak': 'Its provider only takes traffic in off-peak hours. The router skips it until they start.',
   'auth-error': 'The provider refused this key. Check it, or replace it with a new one.',
   quota: 'This plan’s usage allowance is used up. The router skips it until the window resets.',
   cooldown: 'Rate limited or rejected upstream. The router skips it until the timer ends.',
@@ -70,14 +105,21 @@ const EXPLAIN: Record<AccountHealth, string> = {
 };
 
 export function AccountStatusBadge({ account }: { account: Account }) {
-  const now = useNow(account.runtime.cooldownUntil !== null || Boolean(account.tokenExpiresAt));
-  const health = accountHealth(account, now);
+  const routing = useRoutingState();
+  const offPeak = routing.providerById.get(account.providerId)?.offPeak;
+  const now = useNow(
+    account.runtime.cooldownUntil !== null || Boolean(account.tokenExpiresAt) || Boolean(offPeak?.enabled)
+  );
+  const health = accountHealth(account, routing, now);
   const resetsAt = account.runtime.upstreamQuota?.nextResetAt;
   const seconds = Math.ceil(((account.runtime.cooldownUntil ?? 0) - now) / 1000);
 
   const badge = {
     healthy: { variant: 'good', icon: <CircleCheckIcon />, text: 'Ready' },
     expired: { variant: 'critical', icon: <CircleAlertIcon />, text: 'Token expired' },
+    'provider-off': { variant: 'outline', icon: <CirclePauseIcon />, text: 'Provider off' },
+    'exit-off': { variant: 'warning', icon: <UnplugIcon />, text: 'Exit is off' },
+    'off-peak': { variant: 'outline', icon: <CalendarClockIcon />, text: `Locked until ${offPeak?.startUtc} UTC` },
     'auth-error': { variant: 'critical', icon: <KeyRoundIcon />, text: 'Key rejected' },
     quota: { variant: 'critical', icon: <GaugeIcon />, text: 'Quota exhausted' },
     cooldown: { variant: 'warning', icon: <TimerIcon />, text: `Cooling down ${formatDuration(seconds)}` },

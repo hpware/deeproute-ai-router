@@ -3,7 +3,7 @@ import type { Account, Provider, ProviderPreset, ProviderPresetDefinition } from
 import { PlusIcon, RefreshCwIcon, RotateCcwIcon, SearchIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { AccountDialog } from '@/components/account-dialog';
-import { matchesStatus, type StatusFilter } from '@/components/account-status';
+import { matchesStatus, useRoutingState, type StatusFilter } from '@/components/account-status';
 import { AddProviderDialog, PresetCard } from '@/components/add-provider-dialog';
 import { ProviderCard } from '@/components/provider-card';
 import { ProviderDialog } from '@/components/provider-dialog';
@@ -47,6 +47,7 @@ export default function ProvidersPage() {
   const showSubs = subsToggle ?? params.get('all') === '1';
   const [busy, run] = useAction();
   const modelSync = useModelSync();
+  const routing = useRoutingState();
 
   if (!providers.data || !accounts.data) {
     return <LoadState error={providers.error ?? accounts.error} what="API providers" />;
@@ -66,7 +67,7 @@ export default function ProvidersPage() {
       return {
         provider,
         all,
-        shown: all.filter((a) => matchesStatus(a, status) && (nameHit || a.label.toLowerCase().includes(term))),
+        shown: all.filter((a) => matchesStatus(a, status, routing) && (nameHit || a.label.toLowerCase().includes(term))),
       };
     })
     .filter((g) => !filtering || g.shown.length > 0);
@@ -273,8 +274,9 @@ function Summary({
   accounts: Account[];
   onShowAttention: () => void;
 }) {
-  const healthy = accounts.filter((a) => matchesStatus(a, 'healthy')).length;
-  const attention = accounts.filter((a) => matchesStatus(a, 'attention')).length;
+  const routing = useRoutingState();
+  const healthy = accounts.filter((a) => matchesStatus(a, 'healthy', routing)).length;
+  const attention = accounts.filter((a) => matchesStatus(a, 'attention', routing)).length;
   const models = providers.reduce((sum, p) => sum + p.discoveredModels.length, 0);
   return (
     <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted-foreground tabular-nums">

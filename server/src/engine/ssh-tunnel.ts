@@ -131,6 +131,23 @@ export function buildSshCommandPreview(rec: {
   return parts.join(' ');
 }
 
+/** Ports DeepRoute itself listens on; an `ssh -D` there would collide with the router. */
+export function reservedAppPorts(): Set<number> {
+  const ports = [process.env.PORT ?? 8787, process.env.ADMIN_PORT ?? 8788, process.env.PROXY_PORT];
+  return new Set(ports.map(Number).filter((p) => p > 0));
+}
+
+export function isLocalPortFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', () => resolve(false));
+    server.listen({ port, host: '127.0.0.1', exclusive: true }, () => server.close(() => resolve(true)));
+  });
+}
+
+/** How long ssh must survive after the SOCKS port answers before it counts as connected. */
+const SSH_STABLE_MS = 500;
+
 function waitTcpReady(port: number, timeoutMs: number, isAborted: () => boolean): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve) => {
@@ -344,7 +361,7 @@ export class SshTunnelManager {
         sshArgs.push('-i', keyPath, '-o', 'IdentitiesOnly=yes');
       }
     } else if (rec.authMethod === 'password') {
-      if (!rec.password) {
+      if (!rec.password.trim()) {
         const msg = 'SSH password auth selected, but no password is saved.';
         state.status = 'error';
         state.lastError = msg;
@@ -358,16 +375,6 @@ export class SshTunnelManager {
     }
 
     finalArgs.push(`${rec.username}@${rec.host}`);
-
-    let stderrBuf = '';
-    let exitedEarly = false;
-
-    const child = spawn(command, finalArgs, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env,
-    });
-    state.child = child;
-    state.pid = child.pid ?? null;
 
     const isCurrent = () => this.tunnels.get(id)?.gen === gen;
 
@@ -387,6 +394,30 @@ export class SshTunnelManager {
       }, delayMs);
       state.reconnectTimer.unref?.();
     };
+
+    // Without this check the readiness probe below would happily "connect" to whoever owns the port.
+    const portErr = reservedAppPorts().has(rec.localPort)
+      ? `Local SOCKS5 port ${rec.localPort} is used by DeepRoute itself; pick another port.`
+      : !(await isLocalPortFree(rec.localPort))
+        ? `Local SOCKS5 port 127.0.0.1:${rec.localPort} is already in use by another process.`
+        : null;
+    if (portErr) {
+      state.status = 'error';
+      state.lastError = portErr;
+      this.store.updateSshTunnelStatus(id, 'error', portErr);
+      if (!reservedAppPorts().has(rec.localPort)) scheduleReconnect();
+      return this.toPublicProfile(this.store.getSshTunnelRecord(id)!);
+    }
+
+    let stderrBuf = '';
+    let exitedEarly = false;
+
+    const child = spawn(command, finalArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    });
+    state.child = child;
+    state.pid = child.pid ?? null;
 
     child.stderr?.on('data', (chunk: Buffer) => {
       if (stderrBuf.length < 2048) {
@@ -434,6 +465,9 @@ export class SshTunnelManager {
       12_000,
       () => exitedEarly || !isCurrent() || state.manuallyStopped || this.stopping
     );
+
+    // ssh can open the port and still die (auth/forwarding failure), so wait before trusting it.
+    if (ready) await new Promise((resolve) => setTimeout(resolve, SSH_STABLE_MS));
 
     if (ready && !exitedEarly && isCurrent() && state.child) {
       state.status = 'connected';

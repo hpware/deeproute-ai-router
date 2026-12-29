@@ -57,11 +57,47 @@ export function EmptyState({
   );
 }
 
-export function LoadState({ error, what }: { error: string | null; what: string }) {
-  return error ? (
-    <EmptyState title={`Couldn't load ${what}`}>{error} Retrying automatically.</EmptyState>
-  ) : (
-    <div className="h-40 animate-pulse rounded-xl border bg-card" role="status" aria-label={`Loading ${what}`} />
+export function LoadState({
+  error,
+  what,
+  onRetry,
+  className,
+}: {
+  error: string | null;
+  what: string;
+  /** Adds a button for people who don't want to wait for the next automatic try. */
+  onRetry?: () => Promise<void>;
+  /** Sizes the placeholder like the content it stands in for. */
+  className?: string;
+}) {
+  const [retrying, setRetrying] = useState(false);
+  if (!error) {
+    return (
+      <div
+        className={cn('h-40 animate-pulse rounded-xl border bg-card', className)}
+        role="status"
+        aria-label={`Loading ${what}`}
+      />
+    );
+  }
+  const retry = async () => {
+    setRetrying(true);
+    await onRetry?.();
+    setRetrying(false);
+  };
+  return (
+    <EmptyState
+      title={`Couldn't load ${what}`}
+      action={
+        onRetry && (
+          <Button variant="outline" size="sm" disabled={retrying} onClick={() => void retry()}>
+            {retrying ? 'Retrying…' : 'Retry'}
+          </Button>
+        )
+      }
+    >
+      {error} Retrying automatically.
+    </EmptyState>
   );
 }
 

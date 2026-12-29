@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge';
 import { plural } from '@/lib/format';
 import {
   attachedGroups,
+  enabledEgressIds,
   GROUP_STRATEGIES,
   isAccountRoutable,
   predictSequence,
@@ -29,9 +30,7 @@ export function RouteMap({
   const allGroups = subscriptionGroups.data ?? [];
   const groups = attachedGroups(route, allGroups);
   const providerById = new Map(providers.data.map((p) => [p.id, p]));
-  const liveEgress = egress.data
-    ? new Set(egress.data.filter((e) => e.enabled).map((e) => e.id))
-    : null;
+  const liveEgress = enabledEgressIds(egress.data);
   const usable = accounts.data.filter((a) =>
     isAccountRoutable(a, providerById.get(a.providerId), liveEgress)
   );

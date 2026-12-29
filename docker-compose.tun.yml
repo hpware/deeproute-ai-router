@@ -3,5 +3,9 @@
 services:
   deeproute:
     user: "0:0"
+    cap_add:
+      - NET_ADMIN
+    environment:
+      - DEEPROUTE_RUN_AS_ROOT=1
     devices:
       - /dev/net/tun:/dev/net/tun

@@ -1,4 +1,4 @@
-import { createContext, use, useCallback, useMemo, type ReactNode } from 'react';
+import { createContext, use, useCallback, useEffect, useMemo, type ReactNode } from 'react';
 import type {
   Account,
   AnalyticsOverview,
@@ -43,6 +43,13 @@ export function RouterDataProvider({ children }: { children: ReactNode }) {
   const virtualApis = useResource(api.virtualApis, LIVE_MS);
   const subscriptionGroups = useResource(api.subscriptionGroups, CONFIG_MS);
   const safety = useResource(api.safety, CONFIG_MS);
+
+  // Presets load once because they never change, so only a failed load is tried again.
+  useEffect(() => {
+    if (!presets.error) return;
+    const timer = setInterval(() => void presets.refresh(), LIVE_MS);
+    return () => clearInterval(timer);
+  }, [presets.error, presets.refresh]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([

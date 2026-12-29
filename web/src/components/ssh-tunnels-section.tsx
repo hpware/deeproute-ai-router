@@ -300,21 +300,22 @@ function SshTunnelDialog({
       keyTextRef.current?.focus();
       return;
     }
+    // Secrets are left out unless one was entered for the chosen method, which keeps the saved ones.
+    const { privateKey, publicKey, password, ...settings } = form;
     const payload: SshTunnelInput = {
-      ...form,
+      ...settings,
       name: form.name.trim(),
       host: form.host.trim(),
       username: form.username.trim(),
       proxyJump: form.proxyJump?.trim() || null,
       region: form.region?.trim() || null,
-      ...(form.privateKey?.trim() ? { privateKey: form.privateKey } : { privateKey: undefined }),
-      ...(form.publicKey !== undefined ? { publicKey: form.publicKey } : {}),
-      ...(form.password ? { password: form.password } : { password: undefined }),
+      ...(form.authMethod === 'key' && privateKey?.trim() ? { privateKey, publicKey } : {}),
+      ...(form.authMethod === 'password' && password ? { password } : {}),
     };
 
     const ok = await run(
       async () => {
-        if (tunnel) await api.updateSshTunnel(tunnel.id, payload);
+        if (tunnel) await api.updateSshTunnel(tunnel.id, { ...payload, localPort: payload.localPort || null });
         else await api.createSshTunnel(payload);
         await onSaved();
       },
@@ -446,7 +447,9 @@ function SshTunnelDialog({
                       value={form.privateKey ?? ''}
                       onChange={(e) => {
                         setGenerated(null);
-                        set({ privateKey: e.target.value, publicKey: null });
+                        // Emptied again means the saved key stays, and so does its public half.
+                        const saved = e.target.value.trim() ? null : (tunnel?.publicKey ?? null);
+                        set({ privateKey: e.target.value, publicKey: saved });
                       }}
                     />
                     {keyMissing && (

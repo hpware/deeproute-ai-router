@@ -18,12 +18,23 @@ function fetchJson(
   return new Promise((resolve, reject) => {
     const target = new URL(urlStr);
     const transport = target.protocol === 'https:' ? https : http;
+    let settled = false;
+    const settle = () => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(deadline);
+      return true;
+    };
+    const fail = (error: Error) => {
+      if (!settle()) return;
+      req.destroy();
+      reject(error);
+    };
     const req = transport.request(
       target,
       {
         method: 'GET',
         agent: options.agent,
-        timeout: timeoutMs,
         headers: {
           Accept: 'application/json',
           'User-Agent': 'DeepRoute-Discovery/1.0',
@@ -33,18 +44,22 @@ function fetchJson(
       (res) => {
         const chunks: Buffer[] = [];
         let totalBytes = 0;
-        let overflow = false;
+        res.on('error', fail);
+        res.once('aborted', () => fail(new Error('Model catalog response aborted')));
+        res.once('close', () => {
+          if (!res.complete) fail(new Error('Model catalog response closed prematurely'));
+        });
         res.on('data', (c: Buffer) => {
+          if (settled) return;
           totalBytes += c.length;
           if (totalBytes > MAX_DISCOVERY_BYTES) {
-            overflow = true;
-            req.destroy(new Error(`Model catalog exceeded ${MAX_DISCOVERY_BYTES} bytes`));
+            fail(new Error(`Model catalog exceeded ${MAX_DISCOVERY_BYTES} bytes`));
             return;
           }
           chunks.push(c);
         });
         res.on('end', () => {
-          if (overflow) return;
+          if (!settle()) return;
           const text = Buffer.concat(chunks).toString('utf8');
           if ((res.statusCode ?? 500) >= 400) {
             const clean = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 150);
@@ -63,8 +78,9 @@ function fetchJson(
         });
       }
     );
-    req.on('timeout', () => req.destroy(new Error(`Timed out after ${timeoutMs}ms`)));
-    req.on('error', reject);
+    const deadline = setTimeout(() => fail(new Error('Model discovery timed out after ' + timeoutMs + 'ms')), timeoutMs);
+    deadline.unref();
+    req.on('error', fail);
     req.end();
   });
 }
@@ -140,9 +156,20 @@ export function resolveProviderBaseUrl(baseUrl: string, externalAccountId?: stri
   return trimmed.replace(/\{accountId\}/g, cleanId);
 }
 
+export function requiresFreeModel(preset: string | undefined, baseUrl: string): boolean {
+  if (preset === 'openrouter' || preset === 'numes' || preset === 'vultr') return true;
+  const host = URL.parse(baseUrl)?.hostname ?? '';
+  return /(^|\.)(openrouter\.ai|numes\.ai|vultrinference\.com)$/.test(host);
+}
+
+export function isFreeModel(id: string): boolean {
+  return id.endsWith(':free') || id === 'openrouter/free';
+}
+
 export async function probeModelsAtUrl(options: {
   baseUrl: string;
   preset?: string;
+  timeoutMs?: number;
   freeOnly?: boolean;
   externalAccountId?: string | null;
   headers?: Record<string, string>;
@@ -156,6 +183,7 @@ export async function probeModelsAtUrl(options: {
   error?: string;
 }> {
   const started = Date.now();
+  const deadline = started + (options.timeoutMs ?? 8000);
   let base: string;
   try {
     base = resolveProviderBaseUrl(options.baseUrl, options.externalAccountId);
@@ -223,7 +251,12 @@ export async function probeModelsAtUrl(options: {
         : undefined;
 
     const tryFetch = async (hdrs?: Record<string, string>) => {
-      const payload = await fetchJson(url, { headers: hdrs, agent });
+      const fetchPage = (href: string) => {
+        const timeoutMs = deadline - Date.now();
+        if (timeoutMs <= 0) throw new Error('Model discovery timed out');
+        return fetchJson(href, { headers: hdrs, agent, timeoutMs });
+      };
+      const payload = await fetchPage(url);
       const uniqueModels = new Set<string>(extractModelIds(payload));
 
       // Handle Cloudflare /ai/models/search pagination (up to 5 pages max)
@@ -239,22 +272,14 @@ export async function probeModelsAtUrl(options: {
         const maxPages = Math.min(5, Math.max(1, totalPages));
         for (let page = 2; page <= maxPages; page++) {
           const pageUrl = `${url}&page=${page}`;
-          const nextPayload = await fetchJson(pageUrl, { headers: hdrs, agent });
+          const nextPayload = await fetchPage(pageUrl);
           for (const id of extractModelIds(nextPayload)) uniqueModels.add(id);
         }
       }
 
       let models = Array.from(uniqueModels);
-      const hostLower = targetUrl.hostname.toLowerCase();
-      const isFreeSuffixGateway =
-        options.preset === 'openrouter' ||
-        options.preset === 'numes' ||
-        hostLower === 'openrouter.ai' ||
-        hostLower.endsWith('.openrouter.ai') ||
-        hostLower === 'numes.ai' ||
-        hostLower.endsWith('.numes.ai');
-      if (isFreeSuffixGateway && options.freeOnly) {
-        models = models.filter((id) => id.endsWith(':free') || id === 'openrouter/free');
+      if (options.freeOnly && requiresFreeModel(options.preset, url)) {
+        models = models.filter(isFreeModel);
       }
 
       return {
@@ -296,6 +321,10 @@ export async function probeModelsAtUrl(options: {
   };
 }
 
+// Scope generations to the database instance, including independent in-memory routers.
+const refreshes = new WeakMap<RouterDatabase, Map<string, number>>();
+let nextGeneration = 0;
+
 export async function discoverLocalModels(
   store: RouterDatabase,
   provider: Provider,
@@ -306,6 +335,21 @@ export async function discoverLocalModels(
     providerName: provider.name,
     previousCount: provider.discoveredModels.length,
   };
+
+  const matchesConfig = () => {
+    const current = store.getProvider(provider.id);
+    return current && current.baseUrl === provider.baseUrl && current.preset === provider.preset &&
+      current.category === provider.category && current.apiFormat === provider.apiFormat &&
+      current.isLocal === provider.isLocal;
+  };
+  const superseded = () => ({
+    ...catalog, reachable: false, latencyMs: 0, models: [], error: 'Model discovery superseded by a newer refresh or configuration.',
+  });
+  if (!matchesConfig()) return superseded();
+  const generations = refreshes.get(store) ?? new Map<string, number>();
+  refreshes.set(store, generations);
+  const generation = ++nextGeneration;
+  generations.set(provider.id, generation);
 
   // Use an enabled account's API key, headers, and pinned egress profile when available
   const accounts = store
@@ -352,6 +396,7 @@ export async function discoverLocalModels(
     egressProfile,
   });
 
+  if (generations.get(provider.id) !== generation || !matchesConfig()) return superseded();
   if (probed.reachable) {
     store.updateProvider(provider.id, {
       discoveredModels: probed.models,

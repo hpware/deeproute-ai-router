@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { EgressProfile } from '@deeproute/shared';
 import {
   ActivityIcon,
@@ -23,7 +23,7 @@ import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useAction } from '@/hooks/use-action';
 import { useResource } from '@/hooks/use-resource';
-import { api, type EgressInput } from '@/lib/api';
+import { api, onAdminUnlocked, type EgressInput } from '@/lib/api';
 import { formatAgo, formatMs, maskProxyUrl, plural } from '@/lib/format';
 
 const STATUS = {
@@ -36,6 +36,8 @@ const STATUS = {
 export default function EgressPage() {
   const { egress } = useRouterData();
   const interfaces = useResource(api.egressInterfaces);
+  const reloadInterfaces = interfaces.refresh;
+  useEffect(() => onAdminUnlocked(() => void reloadInterfaces()), [reloadInterfaces]);
   const [dialog, setDialog] = useState<{ profile?: EgressProfile; initial?: Partial<EgressInput> } | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [probing, setProbing] = useState<string[]>([]);

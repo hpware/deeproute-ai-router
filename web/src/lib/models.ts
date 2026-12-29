@@ -6,7 +6,7 @@ import type {
   SubscriptionGroup,
   VirtualApi,
 } from '@deeproute/shared';
-import { attachedGroups, isLockedByOffPeak, usesAccountPool } from '@/lib/routing';
+import { attachedGroups, enabledEgressIds, isAccountRoutable, usesAccountPool } from '@/lib/routing';
 
 /** One group/provider pairing that a request for a model would reach. */
 export interface ModelServer {
@@ -160,7 +160,7 @@ export function buildRouteModels(
       .map((provider) => [provider.id, { provider, discovered: new Set(provider.discoveredModels) }])
   );
   const accountById = new Map(accounts.map((a) => [a.id, a]));
-  const liveEgress = egress ? new Set(egress.filter((e) => e.enabled).map((e) => e.id)) : null;
+  const liveEgress = enabledEgressIds(egress);
   const directDisabled = Boolean(egress?.some((e) => e.id === 'egress_direct' && !e.enabled));
   const hasNonDirectExit = Boolean(egress?.some((e) => e.id !== 'egress_direct' && e.enabled));
   const rotationPoolEmpty =
@@ -174,17 +174,10 @@ export function buildRouteModels(
     rest: Partial<Pick<Candidate, 'override' | 'group' | 'fallbackOnly'>> = {}
   ): Candidate[] => {
     const catalog = account && catalogs.get(account.providerId);
-    if (!account?.enabled || !catalog) return [];
-    if (isLockedByOffPeak(catalog.provider.offPeak, now)) return [];
-    // A pinned exit that is off or gone blocks the account instead of leaking the host IP.
-    const pin = account.egressProfileId;
-    if (!catalog.provider.isLocal) {
-      if (pin && pin !== 'egress_direct') {
-        if (liveEgress && !liveEgress.has(pin)) return [];
-      } else if (rotationPoolEmpty) {
-        return [];
-      }
-    }
+    if (!account || !catalog || !isAccountRoutable(account, catalog.provider, liveEgress, now)) return [];
+    // Accounts without a pin of their own leave through the route's rotation pool.
+    const pinned = account.egressProfileId && account.egressProfileId !== 'egress_direct';
+    if (!catalog.provider.isLocal && !pinned && rotationPoolEmpty) return [];
     return [
       {
         account,

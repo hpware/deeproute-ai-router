@@ -98,6 +98,7 @@ export default function SubscriptionsPage() {
     <Button
       size={primary ? 'default' : 'sm'}
       variant={primary ? 'default' : 'outline'}
+      // A plan's first account needs its preset, which retries by itself if it failed to load.
       disabled={!presets.data && providersOf(preset).length === 0}
       onClick={() => addAccount(preset)}
     >
@@ -141,6 +142,10 @@ export default function SubscriptionsPage() {
         title="Subscriptions"
         description="Your Claude, GPT and other plan accounts, each kept separate. Routing groups pool them behind a Virtual API."
       />
+
+      {!presets.data && presets.error && (
+        <LoadState error={presets.error} what="plan presets" onRetry={presets.refresh} />
+      )}
 
       <Tabs
         value={tab}
@@ -277,7 +282,12 @@ export default function SubscriptionsPage() {
               description: 'Running CLIProxyAPI servers that hold their own subscription logins.',
               empty: 'No CLIProxyAPI node accounts yet. Add a node with its URL, then its API key.',
             },
-            <Button variant="outline" size="sm" onClick={() => setDialog({ kind: 'node' })}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!presets.data}
+              onClick={() => setDialog({ kind: 'node' })}
+            >
               <PlusIcon /> Add node
             </Button>
           )}
@@ -398,8 +408,12 @@ function UnpooledCloudflare({ onOpen }: { onOpen: (dialog: SubscriptionDialog) =
   const add = () => {
     if (!pool) return onOpen({ kind: 'new-group', family: 'cloudflare', accountIds });
     void run(async () => {
-      await api.updateSubscriptionGroup(pool.id, { accountIds: [...pool.accountIds, ...accountIds] });
-      await subscriptionGroups.refresh();
+      try {
+        // One at a time, so they join in the order shown.
+        for (const id of accountIds) await api.addSubscriptionGroupMember(pool.id, id);
+      } finally {
+        await subscriptionGroups.refresh();
+      }
     }, `Added ${plural(loose.length, 'account')} to ${pool.name}`);
   };
   return (

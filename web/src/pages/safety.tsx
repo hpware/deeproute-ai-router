@@ -8,7 +8,12 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Progress } from '@/components/ui/progress';
 import { useAction } from '@/hooks/use-action';
-import { discardSafetyDraft, editSafetyDraft as set, useSafetyDraft } from '@/hooks/use-safety-draft';
+import {
+  discardSafetyDraft,
+  editSafetyDraft as set,
+  settleSafetyDraft,
+  useSafetyDraft,
+} from '@/hooks/use-safety-draft';
 import { api } from '@/lib/api';
 import { formatCompact, formatInt, plural } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -32,7 +37,7 @@ export default function SafetyPage() {
       await api.updateSafety(Object.fromEntries(changed.map((k) => [k, draft[k]])));
       await safety.refresh();
     }, 'Safety limits saved');
-    if (ok) discardSafetyDraft();
+    if (ok) settleSafetyDraft(draft);
   };
 
   const paused = saved.globalKillSwitch;

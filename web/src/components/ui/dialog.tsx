@@ -1,4 +1,4 @@
-import type { ComponentProps } from 'react';
+import { useState, type ComponentProps } from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { XIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -19,16 +19,45 @@ export function DialogOverlay({ className, ...props }: ComponentProps<typeof Dia
   );
 }
 
+/** Last element outside any dialog to open one, for when one dialog hands over to the next. */
+let pageOpener: HTMLElement | null = null;
+
+/**
+ * Radix only gives focus back to a DialogTrigger, and most dialogs here open from state instead.
+ * Relies on DialogContent mounting when the dialog opens, before anything in it takes focus.
+ */
+function useFocusReturn(): (event: Event) => void {
+  const [opener] = useState(() => {
+    const el = document.activeElement;
+    if (!(el instanceof HTMLElement) || el === document.body) return null;
+    if (!el.closest('[role=dialog]')) pageOpener = el;
+    return el;
+  });
+  return (event) => {
+    event.preventDefault();
+    const target = opener?.isConnected ? opener : pageOpener;
+    const open = [
+      ...document.querySelectorAll(':is([role=dialog], [role=alertdialog])[data-state=open]'),
+    ];
+    // The next dialog already has focus. It comes back here once that one closes.
+    if (open.length > 0 && !open.some((dialog) => dialog.contains(target))) return;
+    target?.focus();
+    if (open.length === 0) pageOpener = null;
+  };
+}
+
 export function DialogContent({
   className,
   children,
   ...props
 }: ComponentProps<typeof DialogPrimitive.Content>) {
+  const returnFocus = useFocusReturn();
   return (
     <DialogPrimitive.Portal>
       <DialogOverlay />
       <DialogPrimitive.Content
         data-slot="dialog-content"
+        onCloseAutoFocus={returnFocus}
         className={cn(
           'fixed inset-x-0 top-[5dvh] z-50 mx-auto flex max-h-[90dvh] w-[calc(100%-1.5rem)] max-w-lg flex-col overflow-hidden rounded-xl border bg-card shadow-2xl outline-none data-[state=closed]:animate-pop-out data-[state=open]:animate-pop-in',
           className

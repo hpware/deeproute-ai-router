@@ -10,7 +10,7 @@ import type { EgressManager } from './egress.js';
 import type { SafetyLimiter } from './limiter.js';
 import { resolveProviderBaseUrl } from './local.js';
 import type { QuotaMonitor } from './quota.js';
-import type { RouteCandidate, RoutingEngine } from './router.js';
+import type { RouteCandidate, RouteSkip, RoutingEngine } from './router.js';
 
 interface UsageMetrics {
   promptTokens: number;
@@ -27,31 +27,126 @@ function estimateTokensFromText(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
+function isTokenSequence(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every(token => typeof token === 'number');
+}
+
 function estimatePromptTokens(body: Record<string, unknown>): number {
-  if (Array.isArray(body.messages)) {
-    let chars = 0;
-    for (const msg of body.messages) {
-      if (msg && typeof msg === 'object') {
-        const content = (msg as { content?: unknown }).content;
-        if (typeof content === 'string') {
-          chars += content.length + 12;
-        } else if (Array.isArray(content)) {
-          chars += JSON.stringify(content).length;
-        }
+  let tokens = 0;
+  for (const field of ['system', 'instructions', 'tools', 'functions', 'messages', 'input', 'prompt']) {
+    const value = body[field];
+    if (value == null) continue;
+    if ((field === 'input' || field === 'prompt') && Array.isArray(value)) {
+      if (isTokenSequence(value)) {
+        tokens += value.length;
+        continue;
+      }
+      if (value.every(isTokenSequence)) {
+        tokens += value.reduce((sum, ids) => sum + ids.length, 0);
+        continue;
       }
     }
-    return Math.max(1, Math.ceil(chars / 4));
+    // Count the full structured payload, including tool calls/results and nested content.
+    tokens += estimateTokensFromText(typeof value === 'string' ? value : JSON.stringify(value));
   }
-  if (typeof body.prompt === 'string') {
-    return estimateTokensFromText(body.prompt);
+  return tokens || 1;
+}
+
+interface UpstreamUsage {
+  prompt_tokens?: number;
+  input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  cache_read_input_tokens?: number;
+  completion_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+}
+
+function readUsage(usage: UpstreamUsage, previous?: UsageMetrics | null): UsageMetrics {
+  const input = usage.prompt_tokens ?? usage.input_tokens;
+  const cache = Number(usage.cache_creation_input_tokens ?? 0) + Number(usage.cache_read_input_tokens ?? 0);
+  const promptTokens = input == null && !cache ? previous?.promptTokens ?? 0 : Number(input ?? 0) + cache;
+  const completionTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? previous?.completionTokens ?? 0);
+  const totalTokens = Math.max(usage.total_tokens ?? 0, promptTokens + completionTokens);
+  return { promptTokens, completionTokens, totalTokens };
+}
+
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_SSE_EVENT_BYTES = 1024 * 1024;
+
+interface StreamPayload {
+  type?: string;
+  error?: unknown;
+  usage?: UpstreamUsage;
+  message?: { usage?: UpstreamUsage };
+  response?: { usage?: UpstreamUsage; error?: unknown };
+  delta?: string | { text?: string; thinking?: string };
+  choices?: Array<{
+    delta?: { content?: string; reasoning_content?: string };
+    text?: string;
+    finish_reason?: string | null;
+  }>;
+}
+
+class StreamInspector {
+  usage: UsageMetrics | null = null;
+  chars = 0;
+  terminal = false;
+
+  // Read a whole event before exposing it to the client. An event name and
+  // its JSON data may arrive in separate HTTP chunks.
+  inspect(frame: string): boolean {
+    let event = '';
+    const data: string[] = [];
+    for (const line of frame.split(/\r?\n/)) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+    }
+    const text = data.join('\n').trim();
+    const parsed = text.startsWith('{') ? this.parse(text) : undefined;
+    const type = parsed?.type ?? event;
+    if (event === 'error' || event === 'response.failed' || type === 'error' ||
+        type === 'response.failed' || parsed?.error || parsed?.response?.error) {
+      throw new Error('Upstream SSE error (' + (type || 'error') + ')');
+    }
+    if (!text && !event) return false;
+    if (text === '[DONE]' || type === 'message_stop' || type === 'response.completed' ||
+        type === 'response.incomplete') this.terminal = true;
+    if (!parsed) return true;
+
+    const usage = parsed.usage ?? parsed.message?.usage ?? parsed.response?.usage;
+    if (usage) this.usage = readUsage(usage, this.usage);
+    for (const choice of parsed.choices ?? []) {
+      if (choice.finish_reason) this.terminal = true;
+      this.chars += (choice.delta?.content?.length ?? 0) +
+        (choice.delta?.reasoning_content?.length ?? 0) + (choice.text?.length ?? 0);
+    }
+    const delta = parsed.delta;
+    this.chars += typeof delta === 'string' ? delta.length :
+      (delta?.text?.length ?? 0) + (delta?.thinking?.length ?? 0);
+    return true;
   }
-  if (Array.isArray(body.input) || Array.isArray(body.prompt)) {
-    return estimateTokensFromText(JSON.stringify(body.input ?? body.prompt));
+
+  private parse(text: string): StreamPayload | undefined {
+    try {
+      return JSON.parse(text) as StreamPayload;
+    } catch {
+      // Some compatible upstreams send plain text rather than JSON deltas.
+      return undefined;
+    }
   }
-  if (typeof body.input === 'string') {
-    return estimateTokensFromText(body.input);
-  }
-  return 16;
+}
+
+function skipDescription(skip: RouteSkip): string {
+  return skip.code + ': ' + skip.message;
+}
+
+function unavailableMessage(vapi: VirtualApi, model: string, skips: RouteSkip[]): string {
+  const route = 'Virtual API "' + vapi.name + '" (' + vapi.slug + ')';
+  if (!skips.length) return 'No enabled upstream accounts configured for ' + route + '. Add an account in the DeepRoute dashboard.';
+  const other = skips.find(skip => skip.code !== 'model_not_in_catalog');
+  if (other) return 'No available upstream accounts for ' + route + '. ' + other.message;
+  return `Model "${model}" wasn't found in any synced provider catalog for ${route}. Sync models or pick a listed model.`;
 }
 
 function isRetryableStatus(statusCode: number): boolean {
@@ -174,19 +269,38 @@ export class ProxyExecutor {
   ): Promise<void> {
     const requestId = `req_${crypto.randomBytes(8).toString('hex')}`;
     const startedAt = Date.now();
-    const globalConfig = this.store.getGlobalConfig();
+    let globalConfig = this.store.getGlobalConfig();
+    const rawBody = (request.body ?? {}) as Record<string, unknown>;
+    const requestedModel = typeof rawBody.model === 'string' && rawBody.model.trim()
+      ? rawBody.model.trim() : 'deepseek-chat';
+    const isStream = Boolean(rawBody.stream) && endpointPath !== '/embeddings';
+    let attemptsMade = 0;
+    const skippedReasons: string[] = [];
+    const refuse = (
+      statusCode: number,
+      error: { message: string; type: string; code?: string; details?: string[] },
+      failed?: RouteCandidate
+    ) => {
+      this.telemetry.record({
+        requestId, timestamp: new Date().toISOString(), virtualApiId: vapi.id, virtualApiSlug: vapi.slug,
+        providerId: failed?.provider.id ?? null, providerName: failed?.provider.name ?? null,
+        accountId: failed?.account.id ?? null, accountLabel: failed?.account.label ?? null,
+        egressProfileId: failed?.egressProfile?.id ?? null, egressName: failed?.egressProfile?.name ?? null,
+        requestedModel, upstreamModel: failed?.upstreamModel ?? null,
+        statusCode, promptTokens: 0, completionTokens: 0, totalTokens: 0,
+        latencyMs: Date.now() - startedAt, ttftMs: null, stream: isStream, attempts: attemptsMade,
+        failoverReason: skippedReasons.join(', ') || error.code || null, errorMessage: error.message, isLocal: failed?.provider.isLocal ?? false,
+      });
+      if (!reply.sent && !reply.raw.destroyed && !reply.raw.headersSent) reply.status(statusCode).send({ error });
+    };
+    const safetyFailure = (reason: string) => refuse(reason === 'global_kill_switch_enabled' ? 503 : 429, {
+      message: 'DeepRoute safety limit active: ' + reason, type: 'deeproute_safety_limit', code: reason,
+    });
 
     // 1. Global safety check
     const globalCheck = this.limiter.checkGlobal(globalConfig);
     if (!globalCheck.allowed) {
-      reply.status(globalCheck.reason === 'global_kill_switch_enabled' ? 503 : 429).send({
-        error: {
-          message: `DeepRoute safety limit active: ${globalCheck.reason}`,
-          type: 'deeproute_safety_limit',
-          code: globalCheck.reason,
-        },
-      });
-      return;
+      return safetyFailure(globalCheck.reason!);
     }
 
     // 2. Virtual API limit check
@@ -195,74 +309,54 @@ export class ProxyExecutor {
       if (vapiCheck.retryAfterMs) {
         reply.header('retry-after', String(Math.ceil(vapiCheck.retryAfterMs / 1000)));
       }
-      reply.status(429).send({
-        error: {
-          message: `Virtual API limit reached (${vapi.slug}): ${vapiCheck.reason}`,
-          type: 'rate_limit_error',
-          code: vapiCheck.reason,
-        },
+      return refuse(429, {
+        message: 'Virtual API limit reached (' + vapi.slug + '): ' + vapiCheck.reason,
+        type: 'rate_limit_error', code: vapiCheck.reason,
       });
-      return;
     }
 
     // 3. Parse and validate body
-    const rawBody = (request.body ?? {}) as Record<string, unknown>;
     let serialized = globalConfig.maxRequestBodyBytes > 0 ? JSON.stringify(rawBody) : undefined;
     const bodySizeEstimate = serialized ? Buffer.byteLength(serialized) : 0;
     if (globalConfig.maxRequestBodyBytes > 0 && bodySizeEstimate > globalConfig.maxRequestBodyBytes) {
-      reply.status(413).send({
-        error: {
-          message: `Request payload (${bodySizeEstimate} bytes) exceeds DeepRoute limit (${globalConfig.maxRequestBodyBytes} bytes).`,
-          type: 'invalid_request_error',
-          code: 'payload_too_large',
-        },
+      return refuse(413, {
+        message: 'Request payload (' + bodySizeEstimate + ' bytes) exceeds DeepRoute limit (' + globalConfig.maxRequestBodyBytes + ' bytes).',
+        type: 'invalid_request_error', code: 'payload_too_large',
       });
-      return;
     }
 
-    const requestedModel =
-      typeof rawBody.model === 'string' && rawBody.model.trim()
-        ? rawBody.model.trim()
-        : 'deepseek-chat';
-    const isStream = Boolean(rawBody.stream) && endpointPath !== '/embeddings';
+    const n = rawBody.n ?? 1;
+    const bestOf = rawBody.best_of ?? 1;
+    const promptBatch = Array.isArray(rawBody.prompt) && !isTokenSequence(rawBody.prompt)
+      ? Math.max(1, rawBody.prompt.length) : 1;
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1 ||
+        typeof bestOf !== 'number' || !Number.isSafeInteger(bestOf) || bestOf < 1 ||
+        !Number.isSafeInteger(promptBatch * Math.max(n, bestOf))) {
+      return refuse(400, { message: 'Invalid completion dimensions.', type: 'invalid_request_error' });
+    }
+    const completionFactor = promptBatch * Math.max(n, bestOf);
     const sessionKey = extractSessionKey(request, rawBody);
 
-    // 4. Select ordered route candidates
-    const skippedReasons: string[] = [];
-    const candidates = this.router.selectCandidates(vapi, requestedModel, Date.now(), sessionKey, skippedReasons);
-    if (candidates.length === 0) {
-      const routeName = `Virtual API "${vapi.name}" (${vapi.slug})`;
-      let message: string;
-      if (skippedReasons.length) {
-        message = `No available upstream accounts for ${routeName}.`;
-      } else {
-        const providerById = new Map(this.store.listProviders().map((p) => [p.id, p]));
-        const hasSyncedEnabledProvider = this.store
-          .listAccounts()
-          .some((a) => {
-            if (!a.enabled) return false;
-            const p = providerById.get(a.providerId);
-            return Boolean(p?.enabled && p.discoveredModels.length > 0);
-          });
-        message = hasSyncedEnabledProvider
-          ? `Model "${requestedModel}" wasn't found in any synced provider catalog for ${routeName}. Sync models or pick a listed model.`
-          : `No enabled upstream accounts configured for ${routeName}. Add an account in the DeepRoute dashboard.`;
-      }
-      reply.status(503).send({
-        error: {
-          message: skippedReasons.length === 1 ? `${message} ${skippedReasons[0]}` : message,
-          ...(skippedReasons.length ? { details: skippedReasons } : {}),
-          type: 'service_unavailable',
-          code: 'no_upstreams',
-        },
+    // 4. Order once per logical request. After each await, rebuild eligibility
+    // against the latest configuration without advancing rotation counters.
+    const skips: RouteSkip[] = [];
+    const candidates = this.router.selectCandidates(vapi, requestedModel, Date.now(), sessionKey, skips);
+    skippedReasons.push(...skips.map(skipDescription));
+    if (!candidates.length) {
+      return refuse(503, {
+        message: unavailableMessage(vapi, requestedModel, skips), details: skippedReasons,
+        type: 'service_unavailable', code: 'no_upstreams',
       });
-      return;
     }
 
+    const initialRoute = vapi;
     const maxAttempts = Math.min(candidates.length, Math.max(1, vapi.maxRetries + 1));
-    let attemptsMade = 0;
+    let validatedAtAttempt = 0;
+    let eligible: Map<string, RouteCandidate> | undefined;
+    let freshSkips: RouteSkip[] = [];
     let lastError = 'All upstream candidates failed or were rate-limited';
     let lastStatus = 503;
+    let lastAttempt: RouteCandidate | undefined;
 
     const promptEstimate = estimatePromptTokens(rawBody);
     // Chat clients may use max_completion_tokens in place of max_tokens.
@@ -271,14 +365,49 @@ export class ProxyExecutor {
         ? 'max_completion_tokens' : 'max_tokens';
     const requested = rawBody[limitField];
     const requestedMax = typeof requested === 'number' && requested > 0 ? requested : 0;
-    const n = Math.max(1, Math.min(128, Math.floor(Number(rawBody.n) || 1)));
-    const bestOf = Math.max(1, Math.min(128, Math.floor(Number(rawBody.best_of) || 1)));
-    const promptBatch = Array.isArray(rawBody.prompt) ? Math.max(1, Math.min(128, rawBody.prompt.length)) : 1;
-    const completionFactor = promptBatch * Math.max(n, bestOf);
 
-    for (const candidate of candidates) {
+    for (const original of candidates) {
       if (reply.raw.destroyed || reply.raw.headersSent) return;
       if (attemptsMade >= maxAttempts) break;
+
+      if (validatedAtAttempt !== attemptsMade) {
+        globalConfig = this.store.getGlobalConfig();
+        if (globalConfig.globalKillSwitch) return safetyFailure('global_kill_switch_enabled');
+        const current = this.store.getVirtualApi(vapi.id);
+        if (!current?.enabled) {
+          return refuse(503, { message: 'Virtual API was disabled or deleted.', type: 'service_unavailable', code: 'disabled_route' });
+        }
+        vapi = current;
+        if (attemptsMade > vapi.maxRetries) break;
+        freshSkips = [];
+        const fresh = this.router.selectCandidates(vapi, requestedModel, Date.now(), null, freshSkips, true);
+        eligible = new Map(fresh.map(c => [c.account.id, c]));
+        validatedAtAttempt = attemptsMade;
+        for (const reason of freshSkips.map(skipDescription)) {
+          if (!skippedReasons.includes(reason)) skippedReasons.push(reason);
+        }
+      }
+      // A refusal has no upstream. Attribute an exhausted request only when
+      // the final error actually came from an attempted account.
+      lastAttempt = undefined;
+      const candidate = eligible ? eligible.get(original.account.id) : original;
+      const removed = eligible && !original.groupId && initialRoute.targets.some(t => t.accountId === original.account.id) &&
+        !vapi.targets.some(t => t.accountId === original.account.id);
+      if (!candidate || candidate.groupId !== original.groupId || removed) {
+        lastStatus = 503;
+        const reason = freshSkips.find(skip => skip.accountId === original.account.id) ??
+          freshSkips.find(skip => original.groupId && skip.groupId === original.groupId);
+        lastError = reason ? skipDescription(reason) : 'deleted_target: target no longer eligible on this route.';
+        if (!reason) skippedReasons.push(lastError);
+        continue;
+      }
+      if ((original.useEgressPool && !candidate.useEgressPool) ||
+          original.account.egressProfileId !== candidate.account.egressProfileId) {
+        lastStatus = 503;
+        lastError = 'egress_unavailable: the required exit changed during failover.';
+        skippedReasons.push(lastError);
+        continue;
+      }
 
       const clamps = [
         candidate.account.limits.maxTokensPerRequest,
@@ -299,6 +428,9 @@ export class ProxyExecutor {
         }
       }
       const tokens = Math.max(1, promptEstimate + Math.ceil(outputLimit) * completionFactor);
+      if (!Number.isSafeInteger(tokens)) {
+        return refuse(400, { message: 'Completion reservation is too large.', type: 'invalid_request_error' });
+      }
       const retry = attemptsMade > 0;
       // Check and reserve synchronously, before yielding to any other admission.
       const clientChecks = [
@@ -321,7 +453,8 @@ export class ProxyExecutor {
         tokens
       );
       if (!provCheck.allowed) {
-        skippedReasons.push(`${candidate.provider.name}:${provCheck.reason}`);
+        lastError = candidate.provider.name + ': ' + provCheck.reason;
+        skippedReasons.push(lastError);
         continue;
       }
 
@@ -333,13 +466,15 @@ export class ProxyExecutor {
         tokens
       );
       if (!accCheck.allowed) {
-        skippedReasons.push(`${candidate.account.label}:${accCheck.reason}`);
+        lastError = candidate.account.label + ': ' + accCheck.reason;
+        skippedReasons.push(lastError);
         continue;
       }
 
       const attemptEgress = this.router.resolveAttemptEgress(vapi, candidate);
       if (attemptEgress === undefined) {
-        skippedReasons.push(`${candidate.account.label}:egress_unavailable`);
+        lastError = candidate.account.label + ': egress_unavailable';
+        skippedReasons.push(lastError);
         continue;
       }
       attemptsMade += 1;
@@ -347,6 +482,7 @@ export class ProxyExecutor {
         attemptEgress === candidate.egressProfile
           ? candidate
           : { ...candidate, egressProfile: attemptEgress };
+      lastAttempt = activeCandidate;
       const release = this.limiter.acquireRequest(
         vapi.id,
         activeCandidate.account.id,
@@ -361,7 +497,6 @@ export class ProxyExecutor {
           vapi,
           candidate: activeCandidate,
           outputLimit,
-          n,
           limitField,
           endpointPath,
           request,
@@ -425,7 +560,8 @@ export class ProxyExecutor {
         const msg = err instanceof Error ? err.message : String(err);
         lastError = msg;
         lastStatus = 502;
-        skippedReasons.push(`${candidate.account.label}:ERR`);
+        const reason = /^(Upstream SSE|Empty upstream SSE|TTFT timeout)/.test(msg) ? msg.slice(0, 200) : 'ERR';
+        skippedReasons.push(candidate.account.label + ': ' + reason);
         this.limiter.recordFailure(candidate.account.id, globalConfig, {
           errorMessage: msg,
         });
@@ -434,44 +570,10 @@ export class ProxyExecutor {
       }
     }
 
-    // All candidates exhausted
-    const totalLatency = Date.now() - startedAt;
-    this.telemetry.record({
-      requestId,
-      timestamp: new Date().toISOString(),
-      virtualApiId: vapi.id,
-      virtualApiSlug: vapi.slug,
-      providerId: null,
-      providerName: null,
-      accountId: null,
-      accountLabel: null,
-      egressProfileId: null,
-      egressName: null,
-      requestedModel,
-      upstreamModel: null,
-      statusCode: lastStatus,
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-      latencyMs: totalLatency,
-      ttftMs: null,
-      stream: isStream,
-      attempts: Math.max(1, attemptsMade),
-      failoverReason: skippedReasons.join(', ') || null,
-      errorMessage: lastError,
-      isLocal: false,
-    });
-
-    if (!reply.sent && !reply.raw.destroyed && !reply.raw.headersSent) {
-      reply.status(lastStatus).send({
-        error: {
-          message: `DeepRoute failover exhausted after ${attemptsMade} attempt(s): ${lastError}`,
-          type: 'upstream_exhausted',
-          code: 'all_candidates_failed',
-          details: skippedReasons,
-        },
-      });
-    }
+    refuse(lastStatus, {
+      message: 'DeepRoute failover exhausted after ' + attemptsMade + ' attempt(s): ' + lastError,
+      type: 'upstream_exhausted', code: 'all_candidates_failed', details: skippedReasons,
+    }, lastAttempt);
   }
 
   private async executeCandidate(params: {
@@ -479,7 +581,6 @@ export class ProxyExecutor {
     vapi: VirtualApi;
     candidate: RouteCandidate;
     outputLimit: number;
-    n: number;
     limitField: string;
     endpointPath: string;
     request: FastifyRequest;
@@ -518,10 +619,9 @@ export class ProxyExecutor {
     };
 
     const incomingHeaders = request.headers;
-    const { outputLimit, limitField, n } = params;
+    const { outputLimit, limitField } = params;
     if (outputLimit > 0) {
       upstreamBody[limitField] = outputLimit;
-      if (rawBody.n !== undefined) upstreamBody.n = n;
       // Some clients send both chat limit fields.
       if (typeof upstreamBody.max_tokens === 'number' && upstreamBody.max_tokens > outputLimit) {
         upstreamBody.max_tokens = outputLimit;
@@ -542,7 +642,6 @@ export class ProxyExecutor {
     // Only reuse the size-check serialization when this attempt changed nothing.
     const unchanged =
       upstreamBody.model === rawBody.model &&
-      upstreamBody.n === rawBody.n &&
       upstreamBody.max_tokens === rawBody.max_tokens &&
       upstreamBody.max_completion_tokens === rawBody.max_completion_tokens &&
       upstreamBody.max_output_tokens === rawBody.max_output_tokens &&
@@ -634,7 +733,7 @@ export class ProxyExecutor {
       let detachClientListeners: (() => void) | undefined;
       let clientAborted = false;
       let ttftMs: number | null = null;
-      const logStream = (statusCode: number, usage: UsageMetrics, error?: Error) => {
+      const logAttempt = (statusCode: number, usage: UsageMetrics, error?: Error) => {
         this.telemetry.record({
           requestId,
           timestamp: new Date().toISOString(),
@@ -654,7 +753,7 @@ export class ProxyExecutor {
           totalTokens: usage.totalTokens,
           latencyMs: Date.now() - startedAt,
           ttftMs,
-          stream: true,
+          stream: isStream,
           attempts: attemptsMade,
           failoverReason: skippedReasons.length > 0 ? skippedReasons.join(', ') : null,
           errorMessage: error?.message ?? null,
@@ -679,7 +778,7 @@ export class ProxyExecutor {
           finishStream(error);
           resolve({ handled: true, ok: false });
         } else if (clientAborted) {
-          logStream(499, { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, error);
+          logAttempt(499, { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, error);
           resolve({ handled: true, ok: false });
         } else {
           reject(error);
@@ -697,13 +796,16 @@ export class ProxyExecutor {
             upstreamRes.destroy();
             return;
           }
-          upstreamRes.once('data', () => {
+          const markFirstToken = () => {
+            if (ttftMs !== null) return;
             ttftMs = Date.now() - attemptStart;
             clearTimeout(ttftTimer);
-          });
+          };
           upstreamRes.on('error', fail);
           upstreamRes.once('aborted', () => fail(new Error('Upstream response aborted')));
           const statusCode = upstreamRes.statusCode ?? 502;
+          const streaming = isStream && statusCode >= 200 && statusCode < 300;
+          if (!streaming) upstreamRes.once('data', markFirstToken);
           if (statusCode === 429 && isOpenCodeGo) {
             this.quotaMonitor?.notifyRateLimited(candidate.account.id);
           }
@@ -805,9 +907,10 @@ export class ProxyExecutor {
             'x-deeproute-off-peak': String(Boolean(candidate.offPeakActive)),
           };
 
-          if (isStream && statusCode >= 200 && statusCode < 300) {
+          if (streaming) {
             const commit = () => {
               if (responseCommitted) return;
+              markFirstToken();
               reply.hijack();
               reply.raw.writeHead(statusCode, {
                 'Content-Type': upstreamRes.headers['content-type'] || 'text/event-stream; charset=utf-8',
@@ -821,90 +924,59 @@ export class ProxyExecutor {
             const resume = () => upstreamRes.resume();
 
             const decoder = new StringDecoder('utf8');
-            let lineCarry = '';
-            let observedUsage: UsageMetrics | null = null;
-            let streamedChars = 0;
-
-            upstreamRes.on('data', (chunk: Buffer) => {
+            const inspector = new StreamInspector();
+            let carry = '';
+            let prelude = '';
+            let preludeBytes = 0;
+            const consume = (text: string) => {
               if (settled) return;
+              carry += text;
+              let start = 0;
+              let output = '';
+              const separator = /\r?\n\r?\n/g;
+              try {
+                while (separator.test(carry)) {
+                  const frame = carry.slice(start, separator.lastIndex);
+                  start = separator.lastIndex;
+                  const bytes = Buffer.byteLength(frame);
+                  if (bytes > MAX_SSE_EVENT_BYTES) throw new Error('Upstream SSE event too large');
+                  if (!inspector.inspect(frame) && !responseCommitted && !output) {
+                    preludeBytes += bytes;
+                    if (preludeBytes > MAX_SSE_EVENT_BYTES) throw new Error('Upstream SSE prelude too large');
+                    prelude += frame;
+                    continue;
+                  }
+                  output += frame;
+                }
+                carry = carry.slice(start);
+                if (Buffer.byteLength(carry) > MAX_SSE_EVENT_BYTES) throw new Error('Upstream SSE event too large');
+              } catch (error) {
+                fail(error instanceof Error ? error : new Error('Invalid upstream SSE event'));
+                return;
+              }
+              if (!output) return;
               commit();
-              if (!reply.raw.write(chunk)) {
+              if (!reply.raw.write(prelude + output)) {
                 upstreamRes.pause();
                 reply.raw.once('drain', resume);
               }
-
-              // Lightweight zero-buffer SSE usage & delta character tap
-              const text = lineCarry + decoder.write(chunk);
-              let start = 0;
-              let end: number;
-              while ((end = text.indexOf('\n', start)) !== -1) {
-                const trimmed = text.slice(start, end).trim();
-                start = end + 1;
-                if (!trimmed.startsWith('data:')) continue;
-                const dataStr = trimmed.slice(5).trim();
-                if (!dataStr || dataStr === '[DONE]') continue;
-                try {
-                  const parsed = JSON.parse(dataStr) as {
-                    usage?: {
-                      prompt_tokens?: number;
-                      completion_tokens?: number;
-                      total_tokens?: number;
-                      input_tokens?: number;
-                      output_tokens?: number;
-                    };
-                    message?: { usage?: { input_tokens?: number; output_tokens?: number } };
-                    response?: { usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } };
-                    delta?: { text?: string; thinking?: string };
-                    choices?: Array<{
-                      delta?: { content?: string; reasoning_content?: string };
-                      text?: string;
-                    }>;
-                  };
-                  if (parsed.usage && typeof parsed.usage.total_tokens === 'number') {
-                    observedUsage = {
-                      promptTokens: Number(parsed.usage.prompt_tokens ?? 0),
-                      completionTokens: Number(parsed.usage.completion_tokens ?? 0),
-                      totalTokens: Number(parsed.usage.total_tokens ?? 0),
-                    };
-                  } else if (parsed.message?.usage && typeof parsed.message.usage.input_tokens === 'number') {
-                    const pt = Number(parsed.message.usage.input_tokens ?? 0);
-                    const ct = Number(parsed.message.usage.output_tokens ?? 0);
-                    observedUsage = { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct };
-                  } else if (parsed.usage && typeof parsed.usage.output_tokens === 'number') {
-                    const pt = Number(parsed.usage.input_tokens ?? observedUsage?.promptTokens ?? 0);
-                    const ct = Number(parsed.usage.output_tokens ?? 0);
-                    observedUsage = { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct };
-                  } else if (parsed.response?.usage) {
-                    const pt = Number(parsed.response.usage.input_tokens ?? 0);
-                    const ct = Number(parsed.response.usage.output_tokens ?? 0);
-                    observedUsage = {
-                      promptTokens: pt,
-                      completionTokens: ct,
-                      totalTokens: Number(parsed.response.usage.total_tokens ?? pt + ct),
-                    };
-                  }
-                  for (const choice of parsed.choices ?? []) {
-                    if (choice.delta?.content) streamedChars += choice.delta.content.length;
-                    if (choice.delta?.reasoning_content) streamedChars += choice.delta.reasoning_content.length;
-                    if (choice.text) streamedChars += choice.text.length;
-                  }
-                  if (parsed.delta?.text) streamedChars += parsed.delta.text.length;
-                  if (parsed.delta?.thinking) streamedChars += parsed.delta.thinking.length;
-                } catch {
-                  // ignore partial or non-JSON SSE comments
-                }
-              }
-              lineCarry = text.slice(start);
-            });
+              prelude = '';
+            };
+            upstreamRes.on('data', (chunk: Buffer) => consume(decoder.write(chunk)));
 
             finishStream = (error?: Error) => {
               reply.raw.off('drain', resume);
-              if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.end();
+              if (!reply.raw.writableEnded && !reply.raw.destroyed && !clientAborted) {
+                if (error) {
+                  reply.raw.write('event: error\ndata: {"error":{"message":"Upstream stream aborted","type":"upstream_error"}}\n\n');
+                }
+                reply.raw.end();
+              }
               const totalLatency = Date.now() - startedAt;
-              let usage = observedUsage;
+              let usage = inspector.usage;
               if (!usage) {
                 const promptTokens = estimatePromptTokens(rawBody);
-                const completionTokens = Math.ceil(streamedChars / 4);
+                const completionTokens = Math.ceil(inspector.chars / 4);
                 usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
               }
               if (error) {
@@ -917,11 +989,14 @@ export class ProxyExecutor {
                   vapi.id, candidate.account.id, usage.totalTokens, totalLatency, candidate.provider.id, failureGen
                 );
               }
-              logStream(clientAborted ? 499 : error ? 502 : statusCode, usage, error);
+              logAttempt(clientAborted ? 499 : error ? 502 : statusCode, usage, error);
             };
             upstreamRes.on('end', () => {
+              consume(decoder.end());
+              if (settled) return;
+              if (!responseCommitted) return fail(new Error('Empty upstream SSE stream'));
+              if (!inspector.terminal || carry.trim()) return fail(new Error('Upstream SSE stream aborted before completion'));
               if (!settle()) return;
-              commit();
               finishStream();
               resolve({ handled: true, ok: true });
             });
@@ -930,7 +1005,11 @@ export class ProxyExecutor {
 
           // Non-streaming JSON response
           const chunks: Buffer[] = [];
+          let bytes = 0;
           upstreamRes.on('data', (chunk: Buffer) => {
+            if (settled) return;
+            bytes += chunk.length;
+            if (bytes > MAX_RESPONSE_BYTES) return fail(new Error('Upstream response too large'));
             chunks.push(chunk);
           });
 
@@ -943,13 +1022,8 @@ export class ProxyExecutor {
             let errorMessage: string | null = null;
             try {
               const parsed = JSON.parse(rawText) as {
-                usage?: {
-                  prompt_tokens?: number;
-                  completion_tokens?: number;
-                  total_tokens?: number;
-                  input_tokens?: number;
-                  output_tokens?: number;
-                };
+                usage?: UpstreamUsage;
+                output?: Array<{ content?: Array<{ text?: string }> }>;
                 choices?: Array<{
                   message?: { content?: string; reasoning_content?: string };
                   text?: string;
@@ -959,26 +1033,16 @@ export class ProxyExecutor {
                 error?: { message?: string };
               };
               if (statusCode >= 200 && statusCode < 300) {
-                if (parsed.usage && typeof parsed.usage.total_tokens === 'number') {
-                  usage = {
-                    promptTokens: Number(parsed.usage.prompt_tokens ?? parsed.usage.input_tokens ?? 0),
-                    completionTokens: Number(parsed.usage.completion_tokens ?? parsed.usage.output_tokens ?? 0),
-                    totalTokens: Number(parsed.usage.total_tokens ?? 0),
-                  };
-                } else if (
-                  parsed.usage &&
-                  (typeof parsed.usage.input_tokens === 'number' || typeof parsed.usage.output_tokens === 'number')
-                ) {
-                  const pt = Number(parsed.usage.input_tokens ?? 0);
-                  const ct = Number(parsed.usage.output_tokens ?? 0);
-                  usage = { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct };
+                if (parsed.usage) {
+                  usage = readUsage(parsed.usage);
                 } else {
                   const pt = estimatePromptTokens(rawBody);
                   const contentText =
                     (parsed.choices?.map(choice => (choice.message?.content ?? '') +
                       (choice.message?.reasoning_content ?? '') + (choice.text ?? '')).join('') ?? '') +
                     (parsed.content?.map((c) => c.text ?? '').join('') ?? '') +
-                    (parsed.output_text ?? '');
+                    (parsed.output_text ?? parsed.output?.map(item =>
+                      item.content?.map(block => block.text ?? '').join('') ?? '').join('') ?? '');
                   const ct = estimateTokensFromText(contentText);
                   usage = { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct };
                 }
@@ -1048,23 +1112,21 @@ export class ProxyExecutor {
       }, totalTimeoutMs);
       totalTimer.unref();
       req.on('error', fail);
-      if (isStream) {
-        const abort = () => {
-          if (settled || reply.raw.writableEnded) return;
-          clientAborted = true;
-          fail(new Error('Client closed SSE stream'));
-        };
-        // IncomingMessage also closes after a normally completed POST body.
-        const onRequestClose = () => { if (!request.raw.complete) abort(); };
-        request.raw.once('close', onRequestClose);
-        reply.raw.once('close', abort);
-        reply.raw.once('error', abort);
-        detachClientListeners = () => {
-          request.raw.off('close', onRequestClose);
-          reply.raw.off('close', abort);
-          reply.raw.off('error', abort);
-        };
-      }
+      const abort = () => {
+        if (settled || reply.raw.writableEnded) return;
+        clientAborted = true;
+        fail(new Error('Client closed ' + (isStream ? 'SSE stream' : 'JSON request')));
+      };
+      // IncomingMessage also closes after a normally completed POST body.
+      const onRequestClose = () => { if (!request.raw.complete) abort(); };
+      request.raw.once('close', onRequestClose);
+      reply.raw.once('close', abort);
+      reply.raw.once('error', abort);
+      detachClientListeners = () => {
+        request.raw.off('close', onRequestClose);
+        reply.raw.off('close', abort);
+        reply.raw.off('error', abort);
+      };
       req.end(body);
     });
   }

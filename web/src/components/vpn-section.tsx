@@ -30,7 +30,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/use-action';
 import { useResource } from '@/hooks/use-resource';
 import { api, type VpnExport } from '@/lib/api';
-import { maskProxyUrl } from '@/lib/format';
+import { maskProxyUrl, plural } from '@/lib/format';
 
 const PROTOCOLS: Record<VpnProtocol, { label: string; hint: string }> = {
   wireguard: { label: 'WireGuard', hint: 'The router can connect it for you, next to your other tunnels.' },
@@ -96,10 +96,11 @@ function VpnRow({
   onRefresh: () => Promise<void>;
   onExport: (data: VpnExport) => void;
 }) {
-  const { egress } = useRouterData();
+  const { egress, accounts } = useRouterData();
   const [busy, run] = useAction();
   const status = STATUS[vpn.status];
   const linked = egress.data?.find((e) => e.id === vpn.egressProfileId);
+  const pinned = accounts.data?.filter((a) => linked && a.egressProfileId === linked.id && !a.isLocal) ?? [];
   const facts = [vpn.region, vpn.tunnelIp, vpn.endpoint].filter(Boolean).join(' · ');
 
   // Connecting reports failure through the returned status, not an HTTP error.
@@ -160,7 +161,13 @@ function VpnRow({
           title={`Delete ${vpn.name}?`}
           description={
             linked
-              ? `Its config is removed for good. The egress “${linked.name}” stays, so delete that too if nothing needs it.`
+              ? `Its config is removed for good, and its egress “${linked.name}” is turned off. ${
+                  pinned.length > 0
+                    ? `${plural(pinned.length, 'account')} pinned to it will get no traffic until you re-pin ${
+                        pinned.length === 1 ? 'it' : 'them'
+                      }: ${pinned.map((a) => a.label).join(', ')}.`
+                    : 'No accounts are pinned to it.'
+                }`
               : 'Its config is removed for good.'
           }
           action="Delete VPN"

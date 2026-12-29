@@ -63,9 +63,10 @@ export function RequestLogs({ active }: { active: boolean }) {
   const load = useCallback(() => api.logs(PAGE, page * PAGE), [page]);
   const logs = useResource(active ? load : null, live ? 3000 : 0);
 
-  if (!logs.data) return <LoadState error={logs.error} what="request logs" />;
+  // Until a new page loads, `logs` still holds the previous one.
+  const loaded = logs.stale ? null : logs.data;
   const term = search.trim().toLowerCase();
-  const rows = logs.data.filter((l) => matches(l, term, outcome, source));
+  const rows = (loaded ?? []).filter((l) => matches(l, term, outcome, source));
 
   return (
     <div className="grid gap-4">
@@ -110,7 +111,7 @@ export function RequestLogs({ active }: { active: boolean }) {
           variant="outline"
           size="sm"
           className="sm:ml-auto"
-          disabled={busy || logs.data.length === 0}
+          disabled={busy || !loaded || (page === 0 && loaded.length === 0)}
           title="Clear all request logs?"
           description="Every log row is deleted for good. Token totals and charts stay."
           action="Clear logs"
@@ -126,11 +127,18 @@ export function RequestLogs({ active }: { active: boolean }) {
         </ConfirmButton>
       </div>
 
-      {rows.length === 0 ? (
-        <EmptyState title={logs.data.length === 0 ? 'No requests logged' : 'Nothing on this page matches'}>
-          {logs.data.length === 0
+      {!loaded ? (
+        <LoadState
+          error={logs.stale ? null : logs.error}
+          what="request logs"
+          onRetry={logs.refresh}
+          className="h-96"
+        />
+      ) : rows.length === 0 ? (
+        <EmptyState title={loaded.length === 0 ? 'No requests logged' : 'Nothing on this page matches'}>
+          {loaded.length === 0
             ? 'Send one from the playground, or point a client at a Virtual API.'
-            : `Filters look at the ${plural(logs.data.length, 'request')} loaded here. Try an older page or a wider filter.`}
+            : `Filters look at the ${plural(loaded.length, 'request')} loaded here. Try an older page or a wider filter.`}
         </EmptyState>
       ) : (
         <Card className="overflow-hidden">
@@ -164,10 +172,14 @@ export function RequestLogs({ active }: { active: boolean }) {
         </Card>
       )}
 
-      {(page > 0 || logs.data.length === PAGE) && (
+      {(page > 0 || loaded?.length === PAGE) && (
         <div className="flex items-center justify-end gap-2 text-[13px] text-muted-foreground">
           <span className="tabular-nums">
-            Requests {formatInt(page * PAGE + 1)}–{formatInt(page * PAGE + logs.data.length)}, newest first
+            {!loaded
+              ? `Page ${formatInt(page + 1)}`
+              : loaded.length === 0
+                ? 'No older requests'
+                : `Requests ${formatInt(page * PAGE + 1)}–${formatInt(page * PAGE + loaded.length)}, newest first`}
           </span>
           <Button variant="outline" size="sm" disabled={page === 0} onClick={() => setPage(page - 1)}>
             Newer
@@ -175,7 +187,7 @@ export function RequestLogs({ active }: { active: boolean }) {
           <Button
             variant="outline"
             size="sm"
-            disabled={logs.data.length < PAGE}
+            disabled={!loaded || loaded.length < PAGE}
             onClick={() => setPage(page + 1)}
           >
             Older

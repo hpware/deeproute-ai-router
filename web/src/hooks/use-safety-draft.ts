@@ -22,6 +22,14 @@ function put(next: SafetyDraft): void {
 export const editSafetyDraft = (patch: SafetyDraft) => put({ ...current, ...patch });
 export const discardSafetyDraft = () => put({});
 
+/** Drops what was just saved. A field edited again while the save ran keeps its newer value. */
+export const settleSafetyDraft = (saved: SafetyDraft) =>
+  put(
+    Object.fromEntries(
+      Object.entries(current).filter(([key, value]) => value !== saved[key as keyof SafetyDraft])
+    )
+  );
+
 export function useSafetyDraft() {
   const saved = useRouterData().safety.data;
   const draft = useSyncExternalStore(subscribe, () => current);

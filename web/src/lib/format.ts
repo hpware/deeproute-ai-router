@@ -19,9 +19,10 @@ export function formatInt(n: number): string {
   return Math.round(n).toLocaleString('en-US');
 }
 
-/** Keeps tiny progress readable: 0.00124% instead of 0%. */
+/** Tiny but real amounts show as <0.01%, never as 0% or 5e-7%. */
 export function formatPercent(pct: number): string {
   if (pct === 0) return '0%';
+  if (pct > 0 && pct < 0.01) return '<0.01%';
   if (pct >= 99.995 || Number.isInteger(pct)) return `${Number(pct.toFixed(2))}%`;
   if (pct >= 1) return `${pct.toFixed(2)}%`;
   return `${Number(pct.toPrecision(3))}%`;

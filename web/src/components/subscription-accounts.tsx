@@ -7,7 +7,7 @@ import type {
   SubscriptionGroup,
 } from '@deeproute/shared';
 import { PencilIcon, PlusIcon, RotateCcwIcon, SettingsIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
-import { AccountStatusBadge, accountHealth } from '@/components/account-status';
+import { AccountStatusBadge } from '@/components/account-status';
 import { OpenCodeQuotaBars, RefreshUsageButton } from '@/components/opencode-quota';
 import { useRouterData } from '@/components/router-data';
 import { ConfirmButton } from '@/components/shared';
@@ -379,9 +379,7 @@ function GroupMembership({ account, familyGroup, onOpen }: AccountProps) {
             disabled={busy}
             onClick={() =>
               void run(async () => {
-                await api.updateSubscriptionGroup(familyGroup.id, {
-                  accountIds: [...familyGroup.accountIds, account.id],
-                });
+                await api.addSubscriptionGroupMember(familyGroup.id, account.id);
                 await subscriptionGroups.refresh();
               }, `${account.label} added to ${familyGroup.name}`)
             }
@@ -409,8 +407,10 @@ function AccountActions({
       await fn();
       await accounts.refresh();
     }, message);
-  const health = accountHealth(account);
-  const tripped = health === 'cooldown' || health === 'open' || health === 'half-open' || runtime.lastError !== null;
+  const tripped =
+    runtime.circuitState !== 'closed' ||
+    (runtime.cooldownUntil ?? 0) > Date.now() ||
+    runtime.lastError !== null;
   const usedBy = [
     ...(subscriptionGroups.data?.filter((g) => g.accountIds.includes(account.id)) ?? []),
     ...(virtualApis.data?.filter((v) => v.targets.some((t) => t.accountId === account.id)) ?? []),

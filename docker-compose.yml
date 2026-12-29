@@ -121,7 +121,8 @@ services:
     profiles: ["local"]
     restart: unless-stopped
     ports:
-      - "11434:11434"
+      # Loopback only: the Ollama API has no authentication. DeepRoute reaches it over deeproute_net.
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama_models:/root/.ollama
     # Uncomment for Proxmox NVIDIA GPU passthrough (requires nvidia-container-toolkit):
@@ -137,6 +138,11 @@ services:
 
 volumes:
   deeproute_data:
+    # One fixed name shared by every compose file, so switching modes keeps your database.
+    # Upgrading from an older install? Your data is in <project>_deeproute_data: either copy it over
+    # (docker run --rm -v deeproute_deeproute_data:/from -v deeproute_data:/to alpine cp -a /from/. /to/)
+    # or set DEEPROUTE_DATA_VOLUME=deeproute_deeproute_data in .env to keep using it.
+    name: ${DEEPROUTE_DATA_VOLUME:-deeproute_data}
   ollama_models:
 
 networks:

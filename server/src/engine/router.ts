@@ -8,7 +8,27 @@ import type {
 } from '@deeproute/shared';
 import type { AccountRecord, RouterDatabase } from '../db/database.js';
 import { isOffPeakActive, type SafetyLimiter } from './limiter.js';
+import { isFreeModel, requiresFreeModel } from './local.js';
 import { quotaSkipReason, type QuotaMonitor } from './quota.js';
+
+export interface RouteSkip {
+  accountId?: string;
+  groupId?: string;
+  code: 'expired_token' | 'paused_account' | 'disabled_provider' | 'off_peak_locked' |
+    'egress_unavailable' | 'paused_group' | 'privacy_mismatch' | 'model_not_in_catalog' |
+    'cooldown' | 'quota_exhausted' | 'deleted_target' | 'authorization_rejected' |
+    'free_tier_only' | 'model_mismatch';
+  message: string;
+}
+
+function hasCatalog(provider: Provider): boolean {
+  return provider.discoveredModels.length > 0 ||
+    (provider.lastHealthCheckAt !== null && provider.lastHealthStatus === 'healthy');
+}
+
+function freeOnly(provider: Provider): boolean {
+  return provider.category === 'deepseek-free' && requiresFreeModel(provider.preset, provider.baseUrl);
+}
 
 export interface RouteCandidate {
   account: AccountRecord;
@@ -96,7 +116,7 @@ function isStrictlyNamespacedModel(requestedModel: string): boolean {
  * so a 429 on the true owner never sprays unrelated providers and hides the real error.
  */
 function canServeAsUnmatchedFallback(provider: Provider): boolean {
-  if (provider.discoveredModels.length > 0) return false;
+  if (hasCatalog(provider)) return false;
   if (
     provider.preset === 'openai' ||
     provider.preset === 'anthropic' ||
@@ -289,7 +309,7 @@ export class RoutingEngine {
     }
     // Catalog enumeration passes an empty request. Omit stale defaults there and
     // reject real requests that neither the catalog nor an explicit alias covers.
-    if (provider.discoveredModels.length) return requestedModel ? null : '';
+    if (hasCatalog(provider)) return requestedModel ? null : '';
     if (isStrictlyNamespacedModel(stripped)) return stripped;
     return provider.defaultModel || stripped || requestedModel;
   }
@@ -368,7 +388,7 @@ export class RoutingEngine {
     vapi: VirtualApi,
     requestedModel: string,
     nowMs: number,
-    skippedReasons?: string[]
+    skippedReasons?: RouteSkip[]
   ) {
     // Per-request privacy hint via model suffix (e.g. deepseek-v4.1-flash-private / -no-train)
     const requestRequiresNoTrain = /-(no-train|private)$/i.test(requestedModel);
@@ -385,25 +405,31 @@ export class RoutingEngine {
       isFallback: boolean,
       group?: SubscriptionGroup | null
     ): RouteCandidate | null => {
-      if (!account.enabled || (account.tokenExpiresAt && Date.parse(account.tokenExpiresAt) <= nowMs)) return null;
+      const skip = (code: RouteSkip['code'], message: string) => {
+        skippedReasons?.push({ code, accountId: account.id, message: `Account "${account.label}" skipped: ${message}` });
+        return null;
+      };
+      if (!account.enabled) return skip('paused_account', 'account is paused.');
+      if (account.tokenExpiresAt && Date.parse(account.tokenExpiresAt) <= nowMs) {
+        return skip('expired_token', 'token expired. Renew the account credentials.');
+      }
       const provider = providers.get(account.providerId);
-      if (!provider || !provider.enabled) return null;
-      const upstreamModel = this.resolveUpstreamModel(requestedModel, target, account, provider);
-      if (upstreamModel === null) return null;
+      if (!provider) return skip('deleted_target', 'provider no longer exists.');
+      if (!provider.enabled) return skip('disabled_provider', 'provider is disabled.');
+      if (this.limiter.isCoolingDown(account.id, nowMs)) return skip('cooldown', 'account is in cooldown.');
 
       // Enforce data privacy & training lock
       if (!this.providerAllowedByPrivacy(provider, effectivePrivacy)) {
         const reason = effectivePrivacy === 'zdr-only'
           ? 'Privacy mode zdr-only requires a local provider or confirmed zero data retention (ZDR) without storage or training.'
           : 'Privacy mode no-training requires a provider that does not train on your data.';
-        if (skippedReasons && !skippedReasons.includes(reason)) skippedReasons.push(reason);
-        return null;
+        return skip('privacy_mismatch', reason);
       }
 
       // Enforce off-peak window lock
       const offPeakActive = isOffPeakActive(provider.offPeak, nowMs);
       if (provider.offPeak?.enabled && provider.offPeak.mode === 'off-peak-only' && !offPeakActive) {
-        return null;
+        return skip('off_peak_locked', 'outside the allowed off-peak window.');
       }
 
       let egressProfile: EgressProfile | null = null;
@@ -419,7 +445,7 @@ export class RoutingEngine {
         if (hasSpecificPin) {
           const pinned = egressMap.get(account.egressProfileId!);
           if (!pinned || !pinned.enabled) {
-            return null;
+            return skip('egress_unavailable', 'pinned egress exit is disabled or missing.');
           }
           egressProfile = pinned;
         } else if (vapi.egressRotationIds.length > 0) {
@@ -430,7 +456,7 @@ export class RoutingEngine {
             return Boolean(ep && ep.enabled);
           });
           if (!hasEnabledPoolExit) {
-            return null;
+            return skip('egress_unavailable', 'no enabled exit in the egress pool.');
           }
           useEgressPool = true;
         } else if (directDisabled) {
@@ -440,7 +466,7 @@ export class RoutingEngine {
             (e) => e.id !== 'egress_direct' && e.enabled
           );
           if (!hasNonDirectExit) {
-            return null;
+            return skip('egress_unavailable', 'direct egress is disabled and no other exit is enabled.');
           }
           useEgressPool = true;
         } else if (account.egressProfileId) {
@@ -453,15 +479,19 @@ export class RoutingEngine {
 
       const quota = this.quotaMonitor?.getQuota(account.id, nowMs, account, provider);
       if (quota?.error && /\b(?:401|403)\b/.test(quota.error)) {
-        skippedReasons?.push(`Account "${account.label}" skipped: upstream authorization rejected`);
-        return null;
+        return skip('authorization_rejected', 'upstream authorization rejected.');
       }
       if (quota?.exhausted) {
         const reason = quotaSkipReason(quota, nowMs);
-        if (reason) {
-          skippedReasons?.push(`Account "${account.label}" skipped: ${reason}`);
-          return null;
-        }
+        if (reason) return skip('quota_exhausted', reason);
+      }
+
+      const upstreamModel = this.resolveUpstreamModel(requestedModel, target, account, provider);
+      if (upstreamModel === null) {
+        return skip('model_not_in_catalog', 'model is absent from the synced provider catalog.');
+      }
+      if (upstreamModel && freeOnly(provider) && !isFreeModel(upstreamModel)) {
+        return skip('free_tier_only', 'the resolved model is unavailable on the free tier. Choose a :free model.');
       }
 
       return {
@@ -491,8 +521,11 @@ export class RoutingEngine {
     const { attached, matching } = groupMatcher(vapi, groups);
     const add = (candidate: RouteCandidate, group?: SubscriptionGroup) => {
       const p = candidate.provider;
+      const restrictToFree = freeOnly(p);
       for (const id of [candidate.upstreamModel, ...p.discoveredModels, ...Object.keys(p.modelMap)]) {
-        if (id && (!group || matching(id).includes(group))) models.add(id);
+        if (!id || (group && !matching(id).includes(group))) continue;
+        if (restrictToFree && !isFreeModel(p.modelMap[id] ?? id)) continue;
+        models.add(id);
       }
     };
     for (const group of attached) {
@@ -530,7 +563,8 @@ export class RoutingEngine {
     requestedModel: string,
     nowMs = Date.now(),
     sessionKey?: string | null,
-    skippedReasons?: string[]
+    skippedReasons?: RouteSkip[],
+    revalidate = false
   ): RouteCandidate[] {
     const snapshot = this.routingSnapshot();
     const { providers, accounts, groups } = snapshot;
@@ -541,6 +575,19 @@ export class RoutingEngine {
     const configuredGroupIds = vapi.groupIds ?? [];
     const matchedGroups = groupMatcher(vapi, groups).matching(requestedModel);
 
+    for (const id of configuredGroupIds) {
+      const group = groups.get(id);
+      if (!group) skippedReasons?.push({ code: 'deleted_target', groupId: id, message: 'Subscription group was deleted.' });
+      else if (!group.enabled) skippedReasons?.push({ code: 'paused_group', groupId: id, message: 'Subscription group is paused.' });
+      else if (matchedGroups.includes(group) && !group.accountIds.length) {
+        skippedReasons?.push({ code: 'deleted_target', groupId: id, message: 'Subscription group has no accounts.' });
+      }
+    }
+    if (configuredGroupIds.length && !matchedGroups.length && configuredGroupIds.some(id => groups.get(id)?.enabled)) {
+      skippedReasons?.push({ code: 'model_mismatch', message: 'No subscription group matches this model.' });
+    }
+    const missingAccount = (accountId: string) =>
+      skippedReasons?.push({ code: 'deleted_target', accountId, message: 'Target account was deleted.' });
     let counterAdvanced = false;
     const advanceRouteCounterOnce = (): number => {
       counterAdvanced = true;
@@ -552,14 +599,14 @@ export class RoutingEngine {
         const members: RouteCandidate[] = [];
         for (const accId of grp.accountIds) {
           const acc = accounts.get(accId);
-          if (!acc) continue;
+          if (!acc) { missingAccount(accId); continue; }
           const cand = buildCandidate(acc, null, false, grp);
           if (cand) members.push(cand);
         }
         if (members.length === 0) continue;
 
         let orderedMembers: RouteCandidate[];
-        switch (grp.strategy) {
+        switch (revalidate ? 'fill-first' : grp.strategy) {
           case 'round-robin':
           case 'alternating': {
             const idx = this.nextGroupCounter(grp.id) % members.length;
@@ -590,7 +637,7 @@ export class RoutingEngine {
 
         groupCandidates.push(...orderedMembers);
       }
-      if (groupCandidates.length > 0) {
+      if (!revalidate && groupCandidates.length > 0) {
         advanceRouteCounterOnce();
       }
     }
@@ -613,12 +660,14 @@ export class RoutingEngine {
 
     for (const target of configuredTargets) {
       const acc = accounts.get(target.accountId);
-      if (!acc) continue;
+      if (!acc) { missingAccount(target.accountId); continue; }
       const cand = buildCandidate(acc, target, Boolean(target.fallbackOnly));
       if (!cand) continue;
       if (target.fallbackOnly) {
         if (!strict || hasExactModel(requestedModel, target, acc, cand.provider)) {
           explicitFallbacks.push(cand);
+        } else {
+          skippedReasons?.push({ code: 'model_mismatch', accountId: acc.id, message: 'Fallback does not match this model namespace.' });
         }
       } else {
         primaryItems.push({ target, candidate: cand });
@@ -648,7 +697,10 @@ export class RoutingEngine {
     const unmatchedFallback = strict ? [] : [...groupCandidates, ...primaryItems.map(i => i.candidate)]
       .filter(c => !active(c) && canServeAsUnmatchedFallback(c.provider));
 
-    if (activePrimaryItems.length > 0) {
+    // Retry eligibility must not advance group, weighted or route rotation twice.
+    if (revalidate) {
+      orderedPrimary = activePrimaryItems.map(item => item.candidate);
+    } else if (activePrimaryItems.length > 0) {
       const nextIfNeeded = () => (counterAdvanced ? (this.routeCounters.get(vapi.id) ?? vapi.requestCounter) - 1 : advanceRouteCounterOnce());
       switch (vapi.strategy) {
         case 'alternating': {
@@ -772,6 +824,9 @@ export class RoutingEngine {
       }
     }
 
+    if (!result.length && (primaryItems.length || groupCandidates.length)) {
+      skippedReasons?.push({ code: 'model_mismatch', message: 'No configured upstream matches this model namespace.' });
+    }
     return result;
   }
 }

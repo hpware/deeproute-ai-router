@@ -53,6 +53,23 @@ PUBLIC_PORT="$(read_env DEEPROUTE_PUBLIC_PORT 8787)"
 ADMIN_PORT="$(read_env DEEPROUTE_ADMIN_PORT 8788)"
 ADMIN_BIND="$(read_env DEEPROUTE_ADMIN_BIND 127.0.0.1)"
 
+# Preserve existing data volume on upgrades from older installs where each compose
+# file created a project-prefixed volume, while new installs share `deeproute_data`.
+if [ -z "${DEEPROUTE_DATA_VOLUME:-}" ] && [ -z "$(read_env DEEPROUTE_DATA_VOLUME '')" ]; then
+  if ! docker volume inspect deeproute_data >/dev/null 2>&1; then
+    if [ "$MODE" = "host-nics" ] && docker volume inspect deeproute-multi-nic_deeproute_data >/dev/null 2>&1; then
+      export DEEPROUTE_DATA_VOLUME=deeproute-multi-nic_deeproute_data
+      echo "Preserving existing data volume: $DEEPROUTE_DATA_VOLUME"
+    elif docker volume inspect deeproute_deeproute_data >/dev/null 2>&1; then
+      export DEEPROUTE_DATA_VOLUME=deeproute_deeproute_data
+      echo "Preserving existing data volume: $DEEPROUTE_DATA_VOLUME"
+    elif docker volume inspect deeproute-multi-nic_deeproute_data >/dev/null 2>&1; then
+      export DEEPROUTE_DATA_VOLUME=deeproute-multi-nic_deeproute_data
+      echo "Preserving existing data volume: $DEEPROUTE_DATA_VOLUME"
+    fi
+  fi
+fi
+
 case "$MODE" in
   standard)
     echo "Starting DeepRoute (standard bridge mode)..."

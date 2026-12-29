@@ -280,7 +280,7 @@ export class SafetyLimiter {
     if (rpmCap > 0 && snap.rpm >= rpmCap) {
       return { allowed: false, reason: 'provider_rpm_locked', retryAfterMs: 5000 };
     }
-    const rpdCap = scale(limits.rpd);
+    const rpdCap = limits.rpd;
     if (rpdCap > 0 && snap.rpd >= rpdCap) {
       return { allowed: false, reason: 'provider_rpd_locked', retryAfterMs: 60_000 };
     }
@@ -318,6 +318,11 @@ export class SafetyLimiter {
       }
     }
 
+    // checkAccount and acquireRequest run synchronously. The reservation also
+    // releases the probe slot on cancellation or a model-only rejection.
+    if (h.circuitState === 'half-open' && h.counter.activeConcurrency > 0) {
+      return { allowed: false, reason: 'circuit_probe_in_flight', retryAfterMs: 1000 };
+    }
     if (h.cooldownUntil && h.cooldownUntil > nowMs) {
       return {
         allowed: false,
@@ -383,6 +388,10 @@ export class SafetyLimiter {
 
   public failureGeneration(accountId: string): number {
     return this.getOrCreateAccountHealth(accountId).failureGen;
+  }
+
+  public isCoolingDown(accountId: string, nowMs: number): boolean {
+    return (this.accountHealth.get(accountId)?.cooldownUntil ?? 0) > nowMs;
   }
 
   public recordUsage(

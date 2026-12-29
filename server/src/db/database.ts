@@ -599,6 +599,20 @@ export class RouterDatabase {
     this.db.close();
   }
 
+  /** Runs `fn` atomically. Uses savepoints, so calls may nest. `fn` must be synchronous. */
+  public transaction<T>(fn: () => T): T {
+    this.db.exec('SAVEPOINT router_tx');
+    try {
+      const result = fn();
+      this.db.exec('RELEASE router_tx');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK TO router_tx');
+      this.db.exec('RELEASE router_tx');
+      throw err;
+    }
+  }
+
   // -------------------- Global Safety Config --------------------
 
   public getGlobalConfig(): GlobalSafetyConfig {
@@ -1066,8 +1080,13 @@ export class RouterDatabase {
   }
 
   public deleteProvider(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
+    return this.transaction(() => {
+      // Accounts go away by cascade, so collect their IDs first.
+      const accountIds = this.listAccounts().filter((a) => a.providerId === id).map((a) => a.id);
+      const res = this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
+      this.removeAccountReferences(accountIds);
+      return Number(res.changes) > 0;
+    });
   }
 
   // -------------------- Accounts --------------------
@@ -1115,19 +1134,38 @@ export class RouterDatabase {
     return rows.map((r) => this.mapAccountRow(r));
   }
 
+  /**
+   * Finds the account a re-imported auth file belongs to. `externalId` alone is not an identity:
+   * teammates in one ChatGPT team workspace share it, so the email has to match as well.
+   */
   public findImportAccount(
     providerId: string, authType: NonNullable<Account['authType']>, externalId: string | null, email: string | null
   ): AccountRecord | null {
-    if (!externalId && !email) return null;
-    const identity = externalId
-      ? 'external_account_id = ?'
-      : "COALESCE(external_account_id, '') = '' AND account_email = ? COLLATE NOCASE";
-    const row = this.db.prepare(
-      `SELECT id FROM accounts
-       WHERE provider_id = ? AND auth_type = ? AND ${identity}
-       ORDER BY created_at ASC LIMIT 1`
-    ).get(providerId, authType, externalId || email);
-    return row ? this.getAccount(String(row.id)) : null;
+    const mail = email?.trim().toLowerCase() || '';
+    if (!externalId && !mail) return null;
+    const where = 'SELECT id FROM accounts WHERE provider_id = ? AND auth_type = ?';
+    const storedMail = "lower(trim(COALESCE(account_email, '')))";
+    let rows: Record<string, unknown>[];
+    if (externalId && mail) {
+      // An exact email match wins over a record that never had an email.
+      rows = this.db.prepare(
+        `${where} AND external_account_id = ? AND ${storedMail} IN (?, '')
+         ORDER BY ${storedMail} = '' ASC, created_at ASC LIMIT 1`
+      ).all(providerId, authType, externalId, mail);
+    } else if (externalId) {
+      rows = this.db.prepare(`${where} AND external_account_id = ? LIMIT 2`).all(providerId, authType, externalId);
+      if (rows.length > 1) {
+        throw new Error(
+          `Several accounts share account_id "${externalId}"; add "email" to this auth file so the right one is updated.`
+        );
+      }
+    } else {
+      rows = this.db.prepare(
+        `${where} AND COALESCE(external_account_id, '') = '' AND ${storedMail} = ?
+         ORDER BY created_at ASC LIMIT 1`
+      ).all(providerId, authType, mail);
+    }
+    return rows[0] ? this.getAccount(String(rows[0].id)) : null;
   }
 
   public getAccount(id: string): AccountRecord | null {
@@ -1257,8 +1295,29 @@ export class RouterDatabase {
   }
 
   public deleteAccount(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
+    return this.transaction(() => {
+      const res = this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
+      this.removeAccountReferences([id]);
+      return Number(res.changes) > 0;
+    });
+  }
+
+  private removeAccountReferences(accountIds: string[]): void {
+    const gone = new Set(accountIds);
+    for (const group of this.listSubscriptionGroups()) {
+      const kept = group.accountIds.filter((id) => !gone.has(id));
+      if (kept.length !== group.accountIds.length) {
+        this.updateSubscriptionGroup(group.id, { accountIds: kept });
+      }
+    }
+    for (const vapi of this.listVirtualApis()) {
+      const kept = vapi.targets.filter((t) => !gone.has(t.accountId));
+      if (kept.length === vapi.targets.length) continue;
+      // A route with no targets and no groups means "use every account". Disable it instead of
+      // silently widening a pinned route to accounts it was never allowed to use.
+      const wouldWiden = kept.length === 0 && !vapi.groupIds?.length;
+      this.updateVirtualApi(vapi.id, { targets: kept, ...(wouldWiden ? { enabled: false } : {}) });
+    }
   }
 
   // -------------------- Virtual APIs --------------------
@@ -1561,6 +1620,27 @@ export class RouterDatabase {
     return this.getSubscriptionGroup(id);
   }
 
+  /** Atomic append, so concurrent editors cannot overwrite each other's member list. */
+  public addSubscriptionGroupMember(groupId: string, accountId: string): SubscriptionGroup | null {
+    return this.transaction(() => {
+      const group = this.getSubscriptionGroup(groupId);
+      if (!group || !this.getAccount(accountId)) return null;
+      if (group.accountIds.includes(accountId)) return group;
+      return this.updateSubscriptionGroup(groupId, { accountIds: [...group.accountIds, accountId] });
+    });
+  }
+
+  public removeSubscriptionGroupMember(groupId: string, accountId: string): SubscriptionGroup | null {
+    return this.transaction(() => {
+      const group = this.getSubscriptionGroup(groupId);
+      if (!group) return null;
+      if (!group.accountIds.includes(accountId)) return group;
+      return this.updateSubscriptionGroup(groupId, {
+        accountIds: group.accountIds.filter((id) => id !== accountId),
+      });
+    });
+  }
+
   public deleteSubscriptionGroup(id: string): boolean {
     const res = this.db.prepare('DELETE FROM subscription_groups WHERE id = ?').run(id);
     return Number(res.changes) > 0;
@@ -1597,11 +1677,11 @@ export class RouterDatabase {
     };
   }
 
-  public nextAvailableSshLocalPort(): number {
+  public nextAvailableSshLocalPort(exclude: Iterable<number> = []): number {
     const rows = this.db
       .prepare('SELECT local_port FROM ssh_tunnels')
       .all() as Array<{ local_port: number }>;
-    const used = new Set(rows.map((r) => Number(r.local_port)));
+    const used = new Set([...exclude, ...rows.map((r) => Number(r.local_port))]);
     // Also avoid ports still referenced by existing SOCKS5 egress profiles
     const egressRows = this.db
       .prepare("SELECT proxy_url FROM egress_profiles WHERE proxy_url LIKE '%127.0.0.1:%'")

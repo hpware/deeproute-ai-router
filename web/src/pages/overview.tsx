@@ -2,7 +2,7 @@ import { memo, useMemo, useState, type ReactNode } from 'react';
 import type { AnalyticsOverview } from '@deeproute/shared';
 import { RequestChart, ShareChart, TokenChart } from '@/components/charts';
 import { EGRESS_KINDS } from '@/components/egress-dialog';
-import { matchesStatus } from '@/components/account-status';
+import { matchesStatus, useRoutingState } from '@/components/account-status';
 import { useRouterData } from '@/components/router-data';
 import { LoadState, PageHeader } from '@/components/shared';
 import { Card } from '@/components/ui/card';
@@ -15,6 +15,7 @@ import { cn } from '@/lib/utils';
 
 export default function OverviewPage() {
   const { overview, accounts } = useRouterData();
+  const routing = useRoutingState();
   // Counted here, with the rules behind the status badges, so it matches the page it links to.
   const cloud = accounts.data?.filter((a) => !a.isLocal) ?? [];
   // Health uptime changes every five seconds. Only refresh idle chart time slots once a minute.
@@ -23,8 +24,8 @@ export default function OverviewPage() {
       data={overview.data}
       error={overview.error}
       minute={Math.floor(Date.now() / 60_000)}
-      healthy={cloud.filter((a) => matchesStatus(a, 'healthy')).length}
-      attention={cloud.filter((a) => matchesStatus(a, 'attention')).length}
+      healthy={cloud.filter((a) => matchesStatus(a, 'healthy', routing)).length}
+      attention={cloud.filter((a) => matchesStatus(a, 'attention', routing)).length}
       accountCount={accounts.data ? cloud.length : null}
     />
   );
@@ -51,7 +52,9 @@ const OverviewContent = memo(function OverviewContent({ data, error, minute, ...
 
   if (!data) return <LoadState error={error} what="analytics" />;
 
-  const points = toPoints((range === '24h' ? data : ranged.data)?.buckets ?? [], range, minute * 60_000);
+  // Until a new range loads, `ranged` still holds the previous one.
+  const buckets = range === '24h' ? data.buckets : ranged.stale ? undefined : ranged.data?.buckets;
+  const points = toPoints(buckets ?? [], range, minute * 60_000);
   const daily = RANGES[range].daily;
 
   return (
@@ -73,8 +76,21 @@ const OverviewContent = memo(function OverviewContent({ data, error, minute, ...
         </Tabs>
       </div>
       <div className="grid gap-5 xl:grid-cols-2">
-        <TokenChart points={points} daily={daily} />
-        <RequestChart points={points} daily={daily} />
+        {buckets ? (
+          <>
+            <TokenChart points={points} daily={daily} />
+            <RequestChart points={points} daily={daily} />
+          </>
+        ) : (
+          <div className="xl:col-span-2">
+            <LoadState
+              error={ranged.stale ? null : ranged.error}
+              what={`traffic for the last ${RANGES[range].label}`}
+              onRetry={ranged.refresh}
+              className="h-[21rem]"
+            />
+          </div>
+        )}
         <ShareChart
           title="Tokens by provider"
           description="All time, largest first."

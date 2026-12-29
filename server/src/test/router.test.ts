@@ -855,10 +855,10 @@ describe('DeepRoute AI Router End-to-End', () => {
       category: 'deepseek-free',
       preset: 'openrouter',
       baseUrl: `${upstreamA.url}/v1`,
-      defaultModel: 'deepseek-v4.1-flash-train',
+      defaultModel: 'deepseek/deepseek-v4.1-flash-train:free',
       modelMap: {
-        'deepseek-v4.1-flash-train': 'deepseek/deepseek-v4.1-flash-train',
-        'deepseek-v4.1-flash': 'deepseek/deepseek-v4.1-flash-train',
+        'deepseek-v4.1-flash-train': 'deepseek/deepseek-v4.1-flash-train:free',
+        'deepseek-v4.1-flash': 'deepseek/deepseek-v4.1-flash-train:free',
       },
       limits: { rpm: 30, tpd: 200_000 },
       dataPolicy: {
@@ -951,7 +951,7 @@ describe('DeepRoute AI Router End-to-End', () => {
     });
     assert.equal(r1.status, 200);
     assert.equal(r1.headers.get('x-deeproute-account'), 'Train-Acct');
-    assert.equal(r1.headers.get('x-deeproute-model'), 'deepseek/deepseek-v4.1-flash-train');
+    assert.equal(r1.headers.get('x-deeproute-model'), 'deepseek/deepseek-v4.1-flash-train:free');
     assert.equal(r1.headers.get('x-deeproute-data-trains'), 'true');
     assert.equal(r1.headers.get('x-deeproute-data-stores'), 'true');
 
@@ -3867,7 +3867,8 @@ describe('Proxy admission, failover and streaming regressions', () => {
         signal: AbortSignal.timeout(3000),
       });
       assert.equal(response.status, 200);
-      assert.equal(await response.text(), chunk);
+      assert.equal(await response.text(), chunk +
+        'event: error\ndata: {"error":{"message":"Upstream stream aborted","type":"upstream_error"}}\n\n');
       assert.equal(upstream.hits.length, 1);
       assert.equal(limiter.getGlobalRuntime().activeConcurrency, 0);
       assert.equal(limiter.getGlobalRuntime().tpdUsed, 2);
@@ -4236,6 +4237,8 @@ it('rejects incompatible wildcard catalogs and hides models claimed by a specifi
   assert.deepEqual(router.selectCandidates(scoped, 'gpt-4o'), []);
   assert.deepEqual(await models(), [deepseek, 'deepseek-chat']);
   store.updateSubscriptionGroup(specific.id, { enabled: false });
+  assert.ok(!(await models()).includes('gpt-4o')); // Vultr free tier still excludes paid models.
+  store.updateProvider(accounts[0].providerId, { category: 'cloud-api' });
   assert.ok((await models()).includes('gpt-4o'));
   assert.equal(router.selectCandidates(scoped, 'gpt-4o')[0].account.id, accounts[0].id);
 });

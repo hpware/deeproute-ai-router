@@ -71,7 +71,11 @@ export class EgressManager {
     return `${profile.kind}|${profile.proxyUrl ?? ''}|${resolvedBind}`;
   }
 
-  private createAgents(profile: EgressProfile): AgentPair {
+  private createAgents(
+    profile: EgressProfile,
+    /** Probe-only: lets a hung proxy handshake be torn down. */
+    probe: { signal?: AbortSignal; timeout?: number } = {}
+  ): AgentPair {
     const sig = this.buildSignature(profile);
 
     if (profile.kind === 'direct') {
@@ -111,10 +115,12 @@ export class EgressManager {
       }
       return {
         http: new HttpProxyAgent(profile.proxyUrl, {
+          ...probe,
           keepAlive: true,
           maxSockets: MAX_SOCKETS_PER_EGRESS,
         }),
         https: new HttpsProxyAgent(profile.proxyUrl, {
+          ...probe,
           keepAlive: true,
           maxSockets: MAX_SOCKETS_PER_EGRESS,
         }),
@@ -127,6 +133,7 @@ export class EgressManager {
         throw new Error(`Egress profile "${profile.name}" requires proxyUrl`);
       }
       const socksAgent = new SocksProxyAgent(profile.proxyUrl, {
+        ...probe,
         keepAlive: true,
         maxSockets: MAX_SOCKETS_PER_EGRESS,
       });
@@ -208,13 +215,22 @@ export class EgressManager {
   public async probeProfile(
     store: RouterDatabase,
     profile: EgressProfile,
-    probeUrlOverride?: string
+    probeUrlOverride?: string,
+    timeoutMs = 10_000
   ): Promise<EgressProbeResult> {
     const probeUrlStr = probeUrlOverride || store.getGlobalConfig().ipProbeUrl;
     const started = Date.now();
+    const abort = new AbortController();
+    let probeAgents: AgentPair | null = null;
+    let wallClock: NodeJS.Timeout | undefined;
     try {
       const targetUrl = new URL(probeUrlStr);
-      const agent = this.getAgentForUrl(profile, targetUrl);
+      let agent = this.getAgentForUrl(profile, targetUrl); // also rejects disabled profiles
+      if (profile.kind === 'http-proxy' || profile.kind === 'socks5-proxy') {
+        // A private agent, so tearing down a stuck probe never touches live traffic.
+        probeAgents = this.createAgents(profile, { signal: abort.signal, timeout: timeoutMs });
+        agent = targetUrl.protocol === 'https:' ? probeAgents.https : probeAgents.http;
+      }
       const transport = targetUrl.protocol === 'https:' ? https : http;
 
       const body = await new Promise<string>((resolve, reject) => {
@@ -223,7 +239,6 @@ export class EgressManager {
           {
             method: 'GET',
             agent,
-            timeout: 10_000,
             headers: {
               Accept: 'application/json, text/plain',
               'User-Agent': 'DeepRoute-Probe/1.0',
@@ -242,9 +257,13 @@ export class EgressManager {
             });
           }
         );
-        req.on('timeout', () => {
-          req.destroy(new Error('Probe timed out after 10000ms'));
-        });
+        // Absolute deadline: a silent proxy never assigns a socket, so socket timeouts never fire.
+        wallClock = setTimeout(() => {
+          const err = new Error(`Probe timed out after ${timeoutMs}ms`);
+          reject(err);
+          abort.abort();
+          req.destroy(err);
+        }, timeoutMs);
         req.on('error', reject);
         req.end();
       });
@@ -291,6 +310,9 @@ export class EgressManager {
         latencyMs,
         error: errorMsg,
       };
+    } finally {
+      clearTimeout(wallClock);
+      if (probeAgents) this.destroyPair(probeAgents);
     }
   }
 }

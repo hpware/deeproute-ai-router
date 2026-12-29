@@ -40,6 +40,9 @@ import { FAMILY_META, detectAuthType } from '@/lib/provider-kinds';
 import { GROUP_STRATEGIES } from '@/lib/routing';
 import { cn } from '@/lib/utils';
 
+/** The router refuses larger imports. */
+const MAX_IMPORT = 50;
+
 export function SubscriptionGroupDialog({
   group,
   initialFamily = 'claude',
@@ -144,7 +147,12 @@ export function SubscriptionGroupDialog({
 
     const ok = await run(
       async () => {
-        if (group) await api.updateSubscriptionGroup(group.id, payload);
+        if (group) {
+          // Leave untouched members out, or this would undo accounts added since the dialog opened.
+          const { accountIds, ...settings } = payload;
+          const membersChanged = accountIds !== group.accountIds;
+          await api.updateSubscriptionGroup(group.id, membersChanged ? payload : settings);
+        }
         else await api.createSubscriptionGroup(payload);
         await subscriptionGroups.refresh();
       },
@@ -487,6 +495,10 @@ export function CliProxyImportDialog({
       toast.error('Select at least one CLIProxyAPI JSON file or paste JSON below.');
       return;
     }
+    if (items.length > MAX_IMPORT) {
+      toast.error(`That’s ${items.length} files. Import up to ${MAX_IMPORT} at a time.`);
+      return;
+    }
 
     setImportErrors([]);
     setSubmitting(true);
@@ -577,7 +589,7 @@ export function CliProxyImportDialog({
                 <FileJsonIcon className="size-5" />
                 Choose{' '}
                 {hint === 'claude' ? 'claude-*.json' : hint === 'gpt' ? 'codex-*.json / chatgpt-*.json' : '.json auth'}{' '}
-                files (you can pick several)
+                files (up to {MAX_IMPORT})
               </Button>
               {files.length > 0 && (
                 <ul className="grid grid-cols-1 gap-1.5">
@@ -814,6 +826,10 @@ export function BulkKeysImportDialog({
       );
       return;
     }
+    if (entries.length > MAX_IMPORT) {
+      toast.error(`That’s ${entries.length} accounts. Add up to ${MAX_IMPORT} at a time.`);
+      return;
+    }
 
     const ok = await run(async () => {
       const res = await api.importSubscriptionKeys({
@@ -908,8 +924,8 @@ export function BulkKeysImportDialog({
             <Field
               label={
                 isCloudflare
-                  ? 'Cloudflare Accounts (accountId | apiToken per line)'
-                  : 'API keys (one account per line)'
+                  ? `Cloudflare Accounts (accountId | apiToken per line, up to ${MAX_IMPORT})`
+                  : `API keys (one account per line, up to ${MAX_IMPORT})`
               }
               hint={
                 isCloudflare

@@ -13,7 +13,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { ApiError, sendChat, type ChatUsage, type ServedBy } from '@/lib/api';
 import { formatInt, formatMs, humanizeUpstreamError, plural } from '@/lib/format';
 import { buildRouteModels, defaultRouteModel, serverLabel, type RouteModels } from '@/lib/models';
-import { attachedGroups, isAccountRoutable, laneColor, resolveLanes, usesAccountPool } from '@/lib/routing';
+import { attachedGroups, enabledEgressIds, isAccountRoutable, laneColor, resolveLanes, usesAccountPool } from '@/lib/routing';
 
 const BURST = 4;
 const MAX_RUNS = 24;
@@ -55,6 +55,9 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
     return () => active.forEach((c) => c.abort());
   }, []);
 
+  // Token expiry and off-peak hours change who can serve without any data changing.
+  const minute = Math.floor(Date.now() / 60_000);
+
   // Every hook has to run before the early returns below, so these all cope with missing data.
   const route = virtualApis.data?.find((v) => v.slug === slug) ?? virtualApis.data?.[0];
   const routeModels = useMemo(
@@ -64,7 +67,7 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
             egress: egress.data,
           })
         : null,
-    [route, accounts.data, providers.data, subscriptionGroups.data, egress.data]
+    [route, accounts.data, providers.data, subscriptionGroups.data, egress.data, minute]
   );
   const models = useMemo(
     () => (routeModels ? [...routeModels.onRoute, ...routeModels.offRoute] : []),
@@ -104,9 +107,7 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   const patch = (id: number, change: (run: Run) => Partial<Run>) =>
     setRuns((all) => all.map((r) => (r.id === id ? { ...r, ...change(r) } : r)));
 
-  const start = async (id: number, target: VirtualApi, requested: string) => {
-    const controller = new AbortController();
-    controllers.current.set(id, controller);
+  const start = async (id: number, controller: AbortController, target: VirtualApi, requested: string) => {
     const startedAt = performance.now();
     const elapsed = () => performance.now() - startedAt;
     try {
@@ -166,7 +167,12 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
     }));
     setRuns((all) => [...all, ...fresh].slice(-MAX_RUNS));
     // A short stagger keeps arrival order equal to send order, so the map reads true.
-    fresh.forEach((run, i) => setTimeout(() => void start(run.id, route, model), i * 40));
+    fresh.forEach((run, i) => {
+      // Registered before the wait, so Stop also catches the ones that haven't been sent yet.
+      const controller = new AbortController();
+      controllers.current.set(run.id, controller);
+      setTimeout(() => void start(run.id, controller, route, model), i * 40);
+    });
   };
 
   const submit = (e: FormEvent) => {
@@ -182,9 +188,7 @@ export function Playground({ initialSlug }: { initialSlug: string | null }) {
   const groups = subscriptionGroups.data ?? [];
   const members = attachedGroups(route, groups).flatMap((g) => (g.enabled ? g.accountIds : []));
   const providerById = new Map((providers.data ?? []).map((p) => [p.id, p]));
-  const liveEgress = egress.data
-    ? new Set(egress.data.filter((e) => e.enabled).map((e) => e.id))
-    : null;
+  const liveEgress = enabledEgressIds(egress.data);
   const labels = [
     ...new Set([
       ...members.flatMap((id) => {

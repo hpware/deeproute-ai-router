@@ -29,6 +29,10 @@ export interface TelemetryEvent {
 }
 
 const BILLION_TOKENS = 1_000_000_000;
+/** Ceiling on unflushed events while the database is unwritable; the oldest are dropped first. */
+const MAX_BUFFERED_EVENTS = 10_000;
+/** After a failed flush, the hot path waits this long before trying again (each try can block on busy_timeout). */
+const RETRY_BACKOFF_MS = 1000;
 
 function toHourBucket(iso: string): string {
   // Truncate ISO timestamp to hourly bucket: YYYY-MM-DDTHH:00:00.000Z
@@ -44,6 +48,7 @@ export class TelemetryService {
   private readonly queue: TelemetryEvent[] = [];
   private timer: NodeJS.Timeout | null = null;
   private flushCount = 0;
+  private retryAfter = 0;
 
   constructor(
     private readonly store: RouterDatabase,
@@ -60,14 +65,33 @@ export class TelemetryService {
 
   public record(event: TelemetryEvent): void {
     this.queue.push(event);
-    if (this.queue.length >= 250) {
+    this.trimQueue();
+    if (this.queue.length >= 250 && Date.now() >= this.retryAfter) {
       this.flush();
     }
   }
 
+  private trimQueue(): void {
+    const excess = this.queue.length - MAX_BUFFERED_EVENTS;
+    if (excess > 0) this.queue.splice(0, excess);
+  }
+
+  /** Never throws: it runs from a timer, where an exception would crash the process. */
   public flush(): void {
     if (this.queue.length === 0) return;
     const batch = this.queue.splice(0, this.queue.length);
+    try {
+      this.writeBatch(batch);
+      this.retryAfter = 0;
+    } catch (err) {
+      this.queue.unshift(...batch);
+      this.trimQueue();
+      this.retryAfter = Date.now() + RETRY_BACKOFF_MS;
+      console.error(`Telemetry flush failed; ${this.queue.length} event(s) requeued:`, err);
+    }
+  }
+
+  private writeBatch(batch: TelemetryEvent[]): void {
     const db = this.store.db;
 
     const insertLog = db.prepare(
@@ -191,7 +215,12 @@ export class TelemetryService {
 
       db.exec('COMMIT');
     } catch (err) {
-      db.exec('ROLLBACK');
+      // SQLite may already have rolled back (e.g. disk full); keep the original error.
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // No transaction left to roll back
+      }
       throw err;
     }
   }

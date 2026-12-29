@@ -113,10 +113,7 @@ export function AccountDialog({
 
   const addToGroup = async (groupId: string, accountId: string) => {
     try {
-      // The shared list can be seconds old, and this replaces every member.
-      const current = (await api.subscriptionGroups()).find((g) => g.id === groupId);
-      if (!current) throw new Error('that group was deleted');
-      await api.updateSubscriptionGroup(groupId, { accountIds: [...current.accountIds, accountId] });
+      await api.addSubscriptionGroupMember(groupId, accountId);
     } catch (err) {
       // The account itself is saved, so don't fail the form and invite a duplicate.
       toast.warning(

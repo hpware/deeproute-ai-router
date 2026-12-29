@@ -113,19 +113,44 @@ export function isLockedByOffPeak(schedule: OffPeakSchedule | undefined, now = n
   return !inside;
 }
 
+/** Imported subscription tokens can't be renewed, so an expired one gets no traffic. */
+export function isTokenExpired({ tokenExpiresAt }: Account, now = Date.now()): boolean {
+  return Boolean(tokenExpiresAt) && Date.parse(tokenExpiresAt!) <= now;
+}
+
+/** IDs of the exits that are on. Null while they load, which blocks nothing. */
+export function enabledEgressIds(egress: EgressProfile[] | null | undefined): Set<string> | null {
+  return egress ? new Set(egress.filter((e) => e.enabled).map((e) => e.id)) : null;
+}
+
+export type RoutingBlock = 'expired' | 'provider-off' | 'exit-off' | 'off-peak';
+
+/** Why the router skips an account that is itself on, whatever the route. Null when it doesn't. */
+export function routingBlock(
+  account: Account,
+  provider: Provider,
+  liveEgress: Set<string> | null,
+  now = new Date()
+): RoutingBlock | null {
+  if (isTokenExpired(account, now.getTime())) return 'expired';
+  if (!provider.enabled) return 'provider-off';
+  if (!provider.isLocal && liveEgress) {
+    const pin = account.egressProfileId;
+    // Unpinned traffic can use any exit that is on. A pinned account never falls back to another.
+    const hasExit = pin && pin !== 'egress_direct' ? liveEgress.has(pin) : liveEgress.size > 0;
+    if (!hasExit) return 'exit-off';
+  }
+  return isLockedByOffPeak(provider.offPeak, now) ? 'off-peak' : null;
+}
+
 export function isAccountRoutable(
   account: Account,
   provider: Provider | undefined,
   liveEgress: Set<string> | null,
   now = new Date()
 ): boolean {
-  if (!account.enabled || !provider?.enabled) return false;
-  if (isLockedByOffPeak(provider.offPeak, now)) return false;
-  const pin = account.egressProfileId;
-  if (!provider.isLocal && pin && pin !== 'egress_direct' && liveEgress && !liveEgress.has(pin)) {
-    return false;
-  }
-  return true;
+  if (!account.enabled || !provider) return false;
+  return routingBlock(account, provider, liveEgress, now) === null;
 }
 
 /** Accounts in a route's own pool, in order. Mirrors RoutingEngine.selectCandidates. */
@@ -137,7 +162,7 @@ export function resolveLanes(
   now = new Date()
 ): RouteLane[] {
   const providerById = new Map(providers.map((p) => [p.id, p]));
-  const liveEgress = egress ? new Set(egress.filter((e) => e.enabled).map((e) => e.id)) : null;
+  const liveEgress = enabledEgressIds(egress);
   const usable = accounts.filter((a) =>
     isAccountRoutable(a, providerById.get(a.providerId), liveEgress, now)
   );

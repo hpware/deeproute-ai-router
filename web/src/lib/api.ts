@@ -109,6 +109,9 @@ export interface SshTunnelInput {
   connectNow?: boolean;
 }
 
+/** On an update, a null port picks a new automatic one, and leaving a secret out keeps it. */
+export type SshTunnelPatch = Partial<Omit<SshTunnelInput, 'localPort'>> & { localPort?: number | null };
+
 export interface GeneratedSshKeypair {
   algorithm: 'ed25519';
   privateKey: string;
@@ -247,8 +250,10 @@ export class ApiError extends Error {
 
 const ADMIN_TOKEN_KEY = 'deeproute-admin-token';
 
-type AuthListener = () => void;
+/** `background` is true for reads, which are mostly polls, and false for something the user did. */
+type AuthListener = (background: boolean) => void;
 const authListeners = new Set<AuthListener>();
+const unlockListeners = new Set<() => void>();
 
 export function getAdminToken(): string {
   try {
@@ -277,8 +282,14 @@ export function onAdminAuthRequired(listener: AuthListener): () => void {
   return () => authListeners.delete(listener);
 }
 
-function notifyAdminAuthRequired(): void {
-  for (const listener of authListeners) listener();
+/** For data that loads once and isn't polled, so it needs a nudge after the token is accepted. */
+export function onAdminUnlocked(listener: () => void): () => void {
+  unlockListeners.add(listener);
+  return () => unlockListeners.delete(listener);
+}
+
+export function notifyAdminUnlocked(): void {
+  for (const listener of unlockListeners) listener();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -345,8 +356,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (res.status === 401 && path.startsWith('/api/')) {
-    notifyAdminAuthRequired();
+  // A slow reply to an older token says nothing about the current one.
+  if (res.status === 401 && path.startsWith('/api/') && adminToken === getAdminToken()) {
+    for (const listener of authListeners) listener(method === 'GET');
   }
   if (!res.ok) throw await readError(res);
   return (await res.json()) as T;
@@ -423,7 +435,7 @@ export const api = {
     request<GeneratedSshKeypair>('POST', '/api/ssh-tunnels/generate-keypair', { comment }),
   createSshTunnel: (input: SshTunnelInput) =>
     request<SshTunnelProfile>('POST', '/api/ssh-tunnels', input),
-  updateSshTunnel: (id: string, patch: Partial<SshTunnelInput>) =>
+  updateSshTunnel: (id: string, patch: SshTunnelPatch) =>
     request<SshTunnelProfile>('PUT', `/api/ssh-tunnels/${seg(id)}`, patch),
   connectSshTunnel: (id: string) =>
     request<SshTunnelProfile>('POST', `/api/ssh-tunnels/${seg(id)}/connect`),
@@ -475,6 +487,14 @@ export const api = {
     request<SubscriptionGroup>('POST', '/api/subscription-groups', input),
   updateSubscriptionGroup: (id: string, patch: Partial<SubscriptionGroupInput>) =>
     request<SubscriptionGroup>('PUT', `/api/subscription-groups/${seg(id)}`, patch),
+  /** Adds one account without resending the others, so simultaneous edits can't drop members. */
+  addSubscriptionGroupMember: (groupId: string, accountId: string) =>
+    request<SubscriptionGroup>('POST', `/api/subscription-groups/${seg(groupId)}/members`, { accountId }),
+  removeSubscriptionGroupMember: (groupId: string, accountId: string) =>
+    request<SubscriptionGroup>(
+      'DELETE',
+      `/api/subscription-groups/${seg(groupId)}/members/${seg(accountId)}`
+    ),
   deleteSubscriptionGroup: (id: string) =>
     request<{ deleted: boolean }>('DELETE', `/api/subscription-groups/${seg(id)}`),
   importCliProxyAuth: (input: CliProxyImportInput) =>
@@ -518,9 +538,11 @@ interface ChatPiece {
 }
 
 interface ChatPayload {
-  choices?: Array<{ delta?: ChatPiece; message?: ChatPiece }>;
+  choices?: Array<{ delta?: ChatPiece; message?: ChatPiece; finish_reason?: string | null }>;
   usage?: ChatUsage | null;
-  error?: { message?: string };
+  error?: { message?: string } | string | null;
+  /** Some servers put the text here in an `event: error`. */
+  message?: string;
 }
 
 export interface ChatRequest {
@@ -565,6 +587,8 @@ function readServedBy(headers: Headers): ServedBy | null {
   };
 }
 
+const CUT_OFF = 'The reply was cut off: the stream ended before the model finished.';
+
 export async function sendChat(req: ChatRequest): Promise<void> {
   const endpoint = req.apiKey
     ? '/v1/chat/completions'
@@ -588,10 +612,12 @@ export async function sendChat(req: ChatRequest): Promise<void> {
   if (served) req.onServedBy(served);
   if (!res.ok) throw await readError(res);
 
+  const fail = ({ error, message }: ChatPayload): never => {
+    const text = typeof error === 'string' ? error : error?.message;
+    throw new ApiError(text || message || 'The upstream reported an error.', 502);
+  };
   const handle = (payload: ChatPayload) => {
-    if (payload.error) {
-      throw new ApiError(payload.error.message ?? 'The upstream reported an error.', 502);
-    }
+    if (payload.error) fail(payload);
     const piece = payload.choices?.[0]?.delta ?? payload.choices?.[0]?.message;
     const content = piece?.content ?? '';
     const reasoning = piece?.reasoning_content ?? piece?.reasoning ?? '';
@@ -607,24 +633,45 @@ export async function sendChat(req: ChatRequest): Promise<void> {
 
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let carry = '';
+  let event = '';
+  /** A stream can also just stop, which looks the same as a normal end unless this is checked. */
+  let finished = false;
   const handleLine = (line: string) => {
+    if (!line) event = ''; // a blank line ends the event
+    if (line.startsWith('event:')) event = line.slice(6).trim();
     if (!line.startsWith('data:')) return;
     const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') return;
+    if (!data) return;
+    if (data === '[DONE]') {
+      finished = true;
+      return;
+    }
     let payload: ChatPayload;
     try {
       payload = JSON.parse(data) as ChatPayload;
     } catch {
+      if (event === 'error') fail({ message: data });
       return; // keep-alive or malformed chunk
     }
+    if (event === 'error') fail(payload);
     handle(payload);
+    if (payload.choices?.some((c) => c.finish_reason)) finished = true;
   };
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const lines = (carry + value).split('\n');
-    carry = lines.pop() ?? '';
-    for (const line of lines) handleLine(line.trimEnd());
+  try {
+    for (;;) {
+      const { done, value } = await reader.read().catch((err: unknown) => {
+        if (req.signal.aborted) throw err;
+        throw new ApiError(CUT_OFF, 502);
+      });
+      if (done) break;
+      const lines = (carry + value).split('\n');
+      carry = lines.pop() ?? '';
+      for (const line of lines) handleLine(line.trimEnd());
+    }
+    handleLine(carry.trimEnd());
+  } finally {
+    // After an error event the upstream may keep the connection open.
+    void reader.cancel().catch(() => undefined);
   }
-  handleLine(carry);
+  if (!finished) throw new ApiError(CUT_OFF, 502);
 }

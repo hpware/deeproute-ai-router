@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { Account, LocalDiscoveryResult } from '@deeproute/shared';
@@ -15,10 +16,14 @@ import {
 } from '../engine/local.js';
 import {
   generateSshKeypair,
+  isLocalPortFree,
+  reservedAppPorts,
   validateSshTarget,
   type SshTunnelManager,
 } from '../engine/ssh-tunnel.js';
 import {
+  VpnTunnelIpConflictError,
+  assertUniqueTunnelIp,
   buildPolicyRoutedWgQuickConfig,
   generateGluetunServiceYaml,
   parseVpnConfig,
@@ -340,7 +345,45 @@ const sshTunnelCreateSchema = z.object({
   connectNow: z.boolean().optional(),
 });
 
-const sshTunnelUpdateSchema = sshTunnelCreateSchema.partial();
+const sshTunnelUpdateSchema = sshTunnelCreateSchema.partial().extend({
+  /** null = move to a fresh automatic port; 0 or omitted = keep the current one */
+  localPort: z.number().int().min(0).max(65_535).nullable().optional(),
+});
+
+const groupMemberSchema = z.object({ accountId: z.string().min(1) });
+
+/** The pathname as the router sees it: percent-decoded, without query, `//` or dot segments. */
+function normalizedPathname(url: string): string {
+  const raw = url.split(/[?#]/, 1)[0] ?? '';
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // Malformed escapes: judge the raw form
+  }
+  return path.posix.normalize(`/${decoded}`);
+}
+
+function needsAdminToken(pathname: string): boolean {
+  return (pathname === '/api' || pathname.startsWith('/api/')) && pathname !== '/api/health';
+}
+
+function egressFieldError(profile: {
+  kind: string;
+  bindIp?: string | null;
+  proxyUrl?: string | null;
+}): string | null {
+  if (profile.kind === 'bind-ip' && !profile.bindIp?.trim()) {
+    return 'An interface (bind-ip) egress profile requires bindIp: an IP address or interface name.';
+  }
+  if ((profile.kind === 'http-proxy' || profile.kind === 'socks5-proxy') && !profile.proxyUrl?.trim()) {
+    return `A ${profile.kind} egress profile requires proxyUrl.`;
+  }
+  return null;
+}
+
+/** Container and VM plumbing that is never a real IP exit. */
+const VIRTUAL_INTERFACE_REGEX = /^(lo\d*$|docker|br-|veth|virbr)/;
 
 const safetyConfigPatchSchema = z.object({
   globalKillSwitch: z.boolean().optional(),
@@ -415,7 +458,10 @@ export function registerAdminRoutes(
   app.addHook('onRequest', async (req, reply) => {
     const adminToken = process.env.DEEPROUTE_ADMIN_TOKEN?.trim();
     if (!adminToken) return;
-    if (!req.url.startsWith('/api/') || req.url === '/api/health') return;
+    // Check the matched route, not the raw URL: `/%61pi/...` reaches `/api/...` routes.
+    const route = req.routeOptions.url ?? '';
+    if (route === '/api/health') return;
+    if (!needsAdminToken(route) && !needsAdminToken(normalizedPathname(req.url))) return;
     const auth = req.headers.authorization;
     const bearer =
       typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')
@@ -602,6 +648,8 @@ export function registerAdminRoutes(
     if (!parsed.success) {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
+    const fieldErr = egressFieldError(parsed.data);
+    if (fieldErr) return reply.status(400).send({ error: fieldErr });
     const created = store.createEgressProfile(parsed.data);
     return reply.status(201).send(created);
   });
@@ -611,6 +659,14 @@ export function registerAdminRoutes(
     const parsed = egressCreateSchema.partial().safeParse(req.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    const existing = store.getEgressProfile(id);
+    if (!existing) return reply.status(404).send({ error: 'Egress profile not found' });
+    // Only when routing fields change, so an already-broken profile can still be renamed or disabled.
+    const { kind, bindIp, proxyUrl } = parsed.data;
+    if (kind !== undefined || bindIp !== undefined || proxyUrl !== undefined) {
+      const fieldErr = egressFieldError({ ...existing, ...parsed.data });
+      if (fieldErr) return reply.status(400).send({ error: fieldErr });
     }
     const updated = store.updateEgressProfile(id, parsed.data);
     if (!updated) return reply.status(404).send({ error: 'Egress profile not found' });
@@ -657,7 +713,7 @@ export function registerAdminRoutes(
   app.post('/api/egress/sync-interfaces', async () => {
     const ifaces = egress
       .listHostInterfaces()
-      .filter((i) => !i.internal && i.family === 'IPv4');
+      .filter((i) => !i.internal && i.family === 'IPv4' && !VIRTUAL_INTERFACE_REGEX.test(i.name));
     const existing = store.listEgressProfiles();
     const existingBinds = new Set(existing.map((e) => e.bindIp).filter(Boolean));
     const created = [];
@@ -699,6 +755,14 @@ export function registerAdminRoutes(
       parsed.data;
 
     const info = parseVpnConfig(protocol, rawConfig);
+    if (protocol === 'wireguard') {
+      try {
+        assertUniqueTunnelIp(store, info.sanitizedConfig);
+      } catch (err) {
+        if (!(err instanceof VpnTunnelIpConflictError)) throw err;
+        return reply.status(409).send({ error: err.message });
+      }
+    }
     const slot = store.allocateNextVpnSlot();
 
     let egressProfileId: string | null = null;
@@ -748,7 +812,7 @@ export function registerAdminRoutes(
     try {
       return await vpn.connectProfile(id);
     } catch (err) {
-      return reply.status(404).send({ error: err instanceof Error ? err.message : String(err) });
+      return reply.status(err instanceof VpnTunnelIpConflictError ? 409 : 404).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
@@ -779,6 +843,7 @@ export function registerAdminRoutes(
     const { id } = req.params as { id: string };
     const existing = store.getVpnProfileRecord(id);
     await vpn.disconnectProfile(id).catch(() => {});
+    if (existing) vpn.removeConfigFile(existing); // it holds the private key
     const ok = store.deleteVpnProfile(id);
     if (!ok) return reply.status(404).send({ error: 'VPN profile not found' });
     if (existing?.egressProfileId) {
@@ -789,6 +854,30 @@ export function registerAdminRoutes(
   });
 
   // -------------------- SSH Dynamic SOCKS5 Tunnels --------------------
+
+  const appPorts = (): Set<number> => {
+    const ports = reservedAppPorts();
+    for (const port of [endpointMeta?.publicPort, endpointMeta?.adminPort]) {
+      if (port) ports.add(port);
+    }
+    return ports;
+  };
+
+  const allocateSshLocalPort = async (): Promise<number> => {
+    const skip = appPorts();
+    for (;;) {
+      const port = store.nextAvailableSshLocalPort(skip); // throws once the range is exhausted
+      if (await isLocalPortFree(port)) return port;
+      skip.add(port);
+    }
+  };
+
+  const localPortError = (port: number | null | undefined): string | null => {
+    if (!port) return null;
+    if (port < 1024) return 'Local SOCKS5 port must be 0 (auto) or between 1024 and 65535.';
+    if (appPorts().has(port)) return `Local SOCKS5 port ${port} is used by DeepRoute itself; pick another port.`;
+    return null;
+  };
 
   app.get('/api/ssh-tunnels', async () => sshTunnels.listTunnels());
 
@@ -819,21 +908,15 @@ export function registerAdminRoutes(
     if (targetErr) {
       return reply.status(400).send({ error: targetErr });
     }
-    if (parsed.data.localPort !== undefined && parsed.data.localPort > 0 && parsed.data.localPort < 1024) {
-      return reply
-        .status(400)
-        .send({ error: 'Local SOCKS5 port must be 0 (auto) or between 1024 and 65535.' });
-    }
+    const portErr = localPortError(parsed.data.localPort);
+    if (portErr) return reply.status(400).send({ error: portErr });
     if ((parsed.data.authMethod ?? 'key') === 'key' && !parsed.data.privateKey?.trim()) {
       return reply.status(400).send({ error: 'A private key is required for SSH key authentication.' });
     }
-    if (parsed.data.authMethod === 'password' && !parsed.data.password) {
+    if (parsed.data.authMethod === 'password' && !parsed.data.password?.trim()) {
       return reply.status(400).send({ error: 'A password is required for SSH password authentication.' });
     }
-    const localPort =
-      parsed.data.localPort && parsed.data.localPort >= 1024
-        ? parsed.data.localPort
-        : store.nextAvailableSshLocalPort();
+    const localPort = parsed.data.localPort || (await allocateSshLocalPort());
 
     let egressProfileId: string | null = null;
     if (parsed.data.autoCreateEgress !== false) {
@@ -893,14 +976,15 @@ export function registerAdminRoutes(
       return reply.status(400).send({ error: targetErr });
     }
 
-    if (parsed.data.localPort !== undefined && parsed.data.localPort > 0 && parsed.data.localPort < 1024) {
-      return reply
-        .status(400)
-        .send({ error: 'Local SOCKS5 port must be 0 (keep/auto) or between 1024 and 65535.' });
+    const portErr = localPortError(parsed.data.localPort);
+    if (portErr) return reply.status(400).send({ error: portErr });
+    // "" means "keep the saved password"; blanks-only is a mistake.
+    if (parsed.data.password && !parsed.data.password.trim()) {
+      return reply.status(400).send({ error: 'SSH password cannot be only whitespace.' });
     }
     const nextAuthMethod = parsed.data.authMethod ?? existing.authMethod;
     const hasEffectiveKey = Boolean(parsed.data.privateKey?.trim() || existing.privateKey.trim());
-    const hasEffectivePassword = Boolean(parsed.data.password || existing.password);
+    const hasEffectivePassword = Boolean(parsed.data.password || existing.password.trim());
     if (nextAuthMethod === 'key' && !hasEffectiveKey) {
       return reply.status(400).send({ error: 'A private key is required for SSH key authentication.' });
     }
@@ -909,9 +993,9 @@ export function registerAdminRoutes(
     }
     const wasConnected = sshTunnels.getTunnel(id)?.status === 'connected';
     const nextLocalPort =
-      parsed.data.localPort && parsed.data.localPort >= 1024
-        ? parsed.data.localPort
-        : existing.localPort;
+      parsed.data.localPort === null
+        ? await allocateSshLocalPort()
+        : parsed.data.localPort || existing.localPort;
 
     const patch: Parameters<RouterDatabase['updateSshTunnel']>[1] = {
       ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
@@ -938,9 +1022,12 @@ export function registerAdminRoutes(
       const updated = store.updateSshTunnel(id, patch);
       if (!updated) return reply.status(404).send({ error: 'SSH tunnel not found' });
 
-      if (updated.egressProfileId && nextLocalPort !== existing.localPort) {
+      const portChanged = nextLocalPort !== existing.localPort;
+      const nameChanged = updated.name !== existing.name;
+      if (updated.egressProfileId && (portChanged || nameChanged)) {
         store.updateEgressProfile(updated.egressProfileId, {
-          proxyUrl: `socks5h://127.0.0.1:${nextLocalPort}`,
+          ...(portChanged ? { proxyUrl: `socks5h://127.0.0.1:${nextLocalPort}` } : {}),
+          ...(nameChanged ? { name: `SSH SOCKS5: ${updated.name}` } : {}),
         });
         egress.invalidate(updated.egressProfileId);
       }
@@ -993,6 +1080,11 @@ export function registerAdminRoutes(
 
   // -------------------- Providers & Local Models --------------------
 
+  const slugConflict = (slug: string | undefined, selfId?: string): string | null =>
+    slug && store.listProviders().some((p) => p.slug === slug && p.id !== selfId)
+      ? `A provider with slug "${slug}" already exists. Choose a different slug.`
+      : null;
+
   app.get('/api/providers', async () => store.listProviders());
 
   app.post('/api/providers', async (req, reply) => {
@@ -1000,6 +1092,8 @@ export function registerAdminRoutes(
     if (!parsed.success) {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
+    const conflict = slugConflict(parsed.data.slug);
+    if (conflict) return reply.status(409).send({ error: conflict });
     try {
       const created = store.createProvider(parsed.data);
       return reply.status(201).send(created);
@@ -1014,6 +1108,8 @@ export function registerAdminRoutes(
     if (!parsed.success) {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
+    const conflict = store.getProvider(id) ? slugConflict(parsed.data.slug, id) : null;
+    if (conflict) return reply.status(409).send({ error: conflict });
     const updated = store.updateProvider(id, parsed.data);
     if (!updated) return reply.status(404).send({ error: 'Provider not found' });
     return updated;
@@ -1226,6 +1322,27 @@ export function registerAdminRoutes(
     }
   });
 
+  app.post('/api/subscription-groups/:id/members', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = groupMemberSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    const updated = store.addSubscriptionGroupMember(id, parsed.data.accountId);
+    if (!updated) {
+      const missing = store.getSubscriptionGroup(id) ? 'Account' : 'Subscription group';
+      return reply.status(404).send({ error: `${missing} not found` });
+    }
+    return updated;
+  });
+
+  app.delete('/api/subscription-groups/:id/members/:accountId', async (req, reply) => {
+    const { id, accountId } = req.params as { id: string; accountId: string };
+    const updated = store.removeSubscriptionGroupMember(id, accountId);
+    if (!updated) return reply.status(404).send({ error: 'Subscription group not found' });
+    return updated;
+  });
+
   app.delete('/api/subscription-groups/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
     const ok = store.deleteSubscriptionGroup(id);
@@ -1351,6 +1468,11 @@ export function registerAdminRoutes(
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
 
+    const importEgressId = parsed.data.egressProfileId || null;
+    if (importEgressId && !store.getEgressProfile(importEgressId)) {
+      return reply.status(400).send({ error: 'Egress profile does not exist' });
+    }
+
     const imported: Array<{
       accountId: string;
       label: string;
@@ -1396,7 +1518,9 @@ export function registerAdminRoutes(
           continue;
         }
 
-        const detectedFamily: SubImportFamily =
+        // Never default to GPT: that would send e.g. a Gemini token to api.openai.com.
+        // The filename only counts as an OpenAI hint when the file declares no type.
+        const detectedFamily: SubImportFamily | null =
           parsed.data.familyOverride && parsed.data.familyOverride !== 'auto'
             ? parsed.data.familyOverride
             : rawType.includes('vercel') ||
@@ -1418,7 +1542,17 @@ export function registerAdminRoutes(
                         fnameLower.includes('claude') ||
                         accessToken.startsWith('sk-ant-')
                       ? 'claude'
-                      : 'gpt';
+                      : /codex|chatgpt|openai/.test(rawType || fnameLower)
+                        ? 'gpt'
+                        : null;
+
+        if (!detectedFamily) {
+          errors.push({
+            filename: fname,
+            error: `Unsupported provider type "${rawType || 'unknown'}". Supported: claude, codex/chatgpt/openai, opencode, opendesign, vercel, cloudflare (or choose a family override).`,
+          });
+          continue;
+        }
 
         const email =
           typeof raw.email === 'string' && raw.email.trim()
@@ -1441,9 +1575,6 @@ export function registerAdminRoutes(
             ? `${familyLabelPrefix[detectedFamily]} (${email})`
             : fname.replace(/\.json$/i, ''));
 
-        const providerId = ensureProviderForSubFamily(detectedFamily, parsed.data.providerId);
-        const group = ensureGroupForSubFamily(detectedFamily, parsed.data.groupId);
-
         const chatGptAccountId =
           typeof raw.account_id === 'string' && raw.account_id.trim()
             ? raw.account_id.trim()
@@ -1451,35 +1582,40 @@ export function registerAdminRoutes(
               ? raw.accountId.trim()
               : null;
 
-        const authType = detectedFamily === 'gpt' || detectedFamily === 'claude' ? 'oauth-sub' : 'api-key';
-        const existing = store.findImportAccount(providerId, authType, chatGptAccountId, email);
-        const credentials = {
-          apiKey: accessToken,
-          tokenExpiresAt,
-          externalAccountId: chatGptAccountId,
-          accountEmail: email ?? existing?.accountEmail ?? null,
-          customHeaders: {
-            ...existing?.customHeaders,
-            ...(detectedFamily === 'gpt' && chatGptAccountId ? { 'ChatGPT-Account-Id': chatGptAccountId } : {}),
-          },
-        };
-        const account = existing ? store.updateAccount(existing.id, credentials)! : store.createAccount({
-          ...credentials,
-          providerId,
-          label,
-          authType,
-          egressProfileId: parsed.data.egressProfileId ?? null,
-        });
+        // All or nothing per file, so a failure cannot leave an orphaned account behind.
+        const result = store.transaction(() => {
+          const providerId = ensureProviderForSubFamily(detectedFamily, parsed.data.providerId);
+          const group = ensureGroupForSubFamily(detectedFamily, parsed.data.groupId);
 
-        const nextAccountIds = Array.from(new Set([...group.accountIds, account.id]));
-        store.updateSubscriptionGroup(group.id, { accountIds: nextAccountIds });
+          const authType = detectedFamily === 'gpt' || detectedFamily === 'claude' ? 'oauth-sub' : 'api-key';
+          const existing = store.findImportAccount(providerId, authType, chatGptAccountId, email);
+          const credentials = {
+            apiKey: accessToken,
+            tokenExpiresAt,
+            externalAccountId: chatGptAccountId,
+            accountEmail: email ?? existing?.accountEmail ?? null,
+            customHeaders: {
+              ...existing?.customHeaders,
+              ...(detectedFamily === 'gpt' && chatGptAccountId ? { 'ChatGPT-Account-Id': chatGptAccountId } : {}),
+            },
+          };
+          const account = existing
+            ? store.updateAccount(existing.id, {
+                ...credentials,
+                ...(importEgressId ? { egressProfileId: importEgressId } : {}),
+              })!
+            : store.createAccount({
+                ...credentials,
+                providerId,
+                label,
+                authType,
+                egressProfileId: importEgressId,
+              });
+          store.addSubscriptionGroupMember(group.id, account.id);
 
-        imported.push({
-          accountId: account.id,
-          label: account.label,
-          family: detectedFamily,
-          groupId: group.id,
+          return { accountId: account.id, label: account.label, family: detectedFamily, groupId: group.id };
         });
+        imported.push(result);
       } catch (err) {
         errors.push({
           filename: fname,
@@ -1529,9 +1665,17 @@ export function registerAdminRoutes(
       }
     }
 
-    const resolvedProviderId = ensureProviderForSubFamily(family, providerId, baseUrlOverride);
-    const group = ensureGroupForSubFamily(family, groupId);
-    const existingCount = group.accountIds.length;
+    for (const [i, entry] of entries.entries()) {
+      const pin = entry.egressProfileId || egressProfileId;
+      if (pin && !store.getEgressProfile(pin)) {
+        return reply.status(400).send({ error: `Entry #${i + 1}: egress profile "${pin}" does not exist` });
+      }
+    }
+
+    // The same key pasted twice must not become two accounts with two quota budgets.
+    const identity = (apiKey: string, externalId: string | null | undefined) =>
+      JSON.stringify([apiKey, externalId?.trim() || null]);
+    const unique = [...new Map(entries.map((e) => [identity(e.apiKey, e.externalAccountId), e])).values()];
 
     const familyPrefix: Record<SubImportFamily, string> = {
       claude: 'Claude Sub',
@@ -1542,49 +1686,74 @@ export function registerAdminRoutes(
       cloudflare: 'CF Free',
     };
 
-    const imported: Array<{
-      accountId: string;
-      label: string;
-      family: SubImportFamily;
-      groupId: string;
-    }> = [];
-    const addedIds: string[] = [];
+    class InvalidEntry extends Error {}
 
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i]!;
-      const extId = entry.externalAccountId?.trim() || null;
-      const label = entry.label?.trim() || `${familyPrefix[family]} #${existingCount + i + 1}`;
-      const account = store.createAccount({
-        ...entry,
-        providerId: resolvedProviderId,
-        label,
-        accountEmail: entry.accountEmail?.trim() || null,
-        externalAccountId: extId,
-        egressProfileId: entry.egressProfileId ?? egressProfileId ?? null,
-        limits: {
-          ...(rpdLimit && rpdLimit > 0 ? { rpd: rpdLimit } : {}),
-          ...(tpdLimit && tpdLimit > 0 ? { tpd: tpdLimit } : {}),
-          ...entry.limits,
-        },
-      });
-      addedIds.push(account.id);
-      imported.push({
-        accountId: account.id,
-        label: account.label,
-        family,
+    const runImport = () => {
+      const resolvedProviderId = ensureProviderForSubFamily(family, providerId, baseUrlOverride);
+      const provider = store.getProvider(resolvedProviderId)!;
+      const group = ensureGroupForSubFamily(family, groupId);
+      const existingCount = group.accountIds.length;
+      const known = new Map(
+        store
+          .listAccounts()
+          .filter((a) => a.providerId === resolvedProviderId)
+          .map((a) => [identity(a.apiKey, a.externalAccountId), a.id])
+      );
+
+      const imported: Array<{
+        accountId: string;
+        label: string;
+        family: SubImportFamily;
+        groupId: string;
+      }> = [];
+      const memberIds: string[] = [];
+
+      for (const [i, entry] of unique.entries()) {
+        const extId = entry.externalAccountId?.trim() || null;
+        const extIdErr = validateExternalAccountId(provider, extId);
+        if (extIdErr) throw new InvalidEntry(`Entry #${i + 1}: ${extIdErr}`);
+
+        const knownId = known.get(identity(entry.apiKey, extId));
+        if (knownId) {
+          memberIds.push(knownId);
+          continue;
+        }
+        const label = entry.label?.trim() || `${familyPrefix[family]} #${existingCount + imported.length + 1}`;
+        const account = store.createAccount({
+          ...entry,
+          providerId: resolvedProviderId,
+          label,
+          accountEmail: entry.accountEmail?.trim() || null,
+          externalAccountId: extId,
+          egressProfileId: entry.egressProfileId || egressProfileId || null,
+          limits: {
+            ...(rpdLimit && rpdLimit > 0 ? { rpd: rpdLimit } : {}),
+            ...(tpdLimit && tpdLimit > 0 ? { tpd: tpdLimit } : {}),
+            ...entry.limits,
+          },
+        });
+        memberIds.push(account.id);
+        imported.push({ accountId: account.id, label: account.label, family, groupId: group.id });
+      }
+
+      const nextAccountIds = Array.from(new Set([...group.accountIds, ...memberIds]));
+      store.updateSubscriptionGroup(group.id, { accountIds: nextAccountIds });
+
+      return {
+        importedCount: imported.length,
+        duplicateCount: entries.length - imported.length,
         groupId: group.id,
-      });
+        providerId: resolvedProviderId,
+        imported,
+      };
+    };
+
+    try {
+      return reply.status(201).send(store.transaction(runImport));
+    } catch (err) {
+      if (!(err instanceof InvalidEntry)) throw err;
+      return reply.status(400).send({ error: err.message });
     }
-
-    const nextAccountIds = Array.from(new Set([...group.accountIds, ...addedIds]));
-    store.updateSubscriptionGroup(group.id, { accountIds: nextAccountIds });
-
-    return reply.status(201).send({
-      importedCount: imported.length,
-      groupId: group.id,
-      providerId: resolvedProviderId,
-      imported,
-    });
   });
 
   // -------------------- Global Safety Limits --------------------

@@ -8,6 +8,11 @@ import type { RouterDatabase, VpnProfileRecord } from '../db/database.js';
 
 const execFileAsync = promisify(execFile);
 
+/** Runs a host networking command (wg-quick / ip). Injectable so tests never touch the real network. */
+export type CommandRunner = (file: string, args: string[]) => Promise<{ stdout: string }>;
+
+const runCommand: CommandRunner = (file, args) => execFileAsync(file, args, { timeout: 15_000 });
+
 export interface ParsedVpnConfig {
   tunnelIp: string | null;
   endpoint: string | null;
@@ -51,8 +56,9 @@ export function parseWireGuardConf(raw: string): ParsedVpnConfig {
     const val = trimmed.slice(eqIdx + 1).trim();
     const keyLower = key.toLowerCase();
 
-    // Strip arbitrary shell hooks for safety
-    if (FORBIDDEN_WG_KEYS.has(keyLower) || keyLower === 'table') {
+    // Strip arbitrary shell hooks for safety. DNS is stripped too: wg-quick would call
+    // `resolvconf`, which is not installed in the container / on Alpine hosts.
+    if (FORBIDDEN_WG_KEYS.has(keyLower) || keyLower === 'table' || keyLower === 'dns') {
       continue;
     }
 
@@ -146,6 +152,46 @@ export function parseVpnConfig(protocol: VpnProtocol, raw: string): ParsedVpnCon
   };
 }
 
+/** Every tunnel address (IPv4 and IPv6) a WireGuard config assigns, in canonical form. */
+export function wireGuardTunnelIps(raw: string): string[] {
+  const ips: string[] = [];
+  for (const line of raw.split('\n')) {
+    const match = /^\s*address\s*=\s*([^#]*)/i.exec(line);
+    for (const cidr of match?.[1]?.split(',') ?? []) {
+      const ip = cidr.split('/')[0]!.trim();
+      if (net.isIP(ip) === 4) ips.push(ip);
+      else if (net.isIP(ip) === 6) ips.push(new URL(`http://[${ip.split('%')[0]}]`).hostname.slice(1, -1));
+    }
+  }
+  return ips;
+}
+
+export class VpnTunnelIpConflictError extends Error {}
+
+/**
+ * Two tunnels sharing a source IP cannot be told apart by `ip rule from <ip>`, so one
+ * profile's traffic would silently leave through the other one's exit.
+ */
+export function assertUniqueTunnelIp(store: RouterDatabase, rawConfig: string, selfId?: string): void {
+  const wanted = new Set(wireGuardTunnelIps(rawConfig));
+  for (const other of store.listVpnProfiles()) {
+    if (other.id === selfId || other.protocol !== 'wireguard') continue;
+    const record = store.getVpnProfileRecord(other.id)!;
+    const clash = wireGuardTunnelIps(record.rawConfig).find((ip) => wanted.has(ip));
+    if (clash) {
+      throw new VpnTunnelIpConflictError(
+        `Tunnel IP conflict: ${clash} is already used by VPN profile "${other.name}" (${other.interfaceName}). ` +
+          'Each WireGuard profile needs its own tunnel address; generate a config with a different one or delete the other profile.'
+      );
+    }
+  }
+}
+
+/** Must rank before the `main` table rule (32766), otherwise the source rule is never consulted. */
+export function vpnRulePriority(tableId: number): number {
+  return 10_000 + (tableId - 51_820);
+}
+
 /**
  * Generates a policy-routed wg-quick configuration so multiple WireGuard VPN
  * tunnels can run simultaneously without hijacking the host's default route.
@@ -155,6 +201,7 @@ export function buildPolicyRoutedWgQuickConfig(record: VpnProfileRecord): string
   const tableId = record.routingTable;
   const iface = record.interfaceName;
   const tunnelIp = record.tunnelIp || parsed.tunnelIp;
+  const priority = vpnRulePriority(tableId);
 
   const lines = parsed.sanitizedConfig.split('\n');
   const out: string[] = [];
@@ -166,9 +213,9 @@ export function buildPolicyRoutedWgQuickConfig(record: VpnProfileRecord): string
       insertedTable = true;
       out.push(`Table = ${tableId}`);
       if (tunnelIp && net.isIP(tunnelIp) === 4) {
-        out.push(`PostUp = ip rule add from ${tunnelIp}/32 table ${tableId} priority ${tableId}`);
+        out.push(`PostUp = ip rule add from ${tunnelIp}/32 table ${tableId} priority ${priority}`);
         out.push(`PostUp = ip route replace default dev ${iface} table ${tableId}`);
-        out.push(`PreDown = ip rule del from ${tunnelIp}/32 table ${tableId} priority ${tableId} || true`);
+        out.push(`PreDown = ip rule del from ${tunnelIp}/32 table ${tableId} priority ${priority} || true`);
       }
     }
   }
@@ -218,7 +265,10 @@ export function generateGluetunServiceYaml(record: VpnProfileRecord): string {
 export class VpnManager {
   private readonly vpnDir: string;
 
-  constructor(private readonly store: RouterDatabase) {
+  constructor(
+    private readonly store: RouterDatabase,
+    private readonly run: CommandRunner = runCommand
+  ) {
     const baseDir =
       store.dbPath === ':memory:' ? '/tmp/deeproute-vpn-test' : path.dirname(store.dbPath);
     this.vpnDir = path.join(baseDir, 'vpn');
@@ -229,6 +279,77 @@ export class VpnManager {
       throw new Error(`Invalid WireGuard interface name: ${name}`);
     }
     return name;
+  }
+
+  private confPath(iface: string): string {
+    return path.join(this.vpnDir, `${this.assertSafeInterfaceName(iface)}.conf`);
+  }
+
+  private async linkExists(iface: string): Promise<boolean> {
+    try {
+      await this.run('ip', ['link', 'show', 'dev', iface]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private ipv4TunnelIp(record: VpnProfileRecord): string | null {
+    const ip = record.tunnelIp || parseWireGuardConf(record.rawConfig).tunnelIp;
+    return ip && net.isIP(ip) === 4 ? ip : null;
+  }
+
+  /** Removes the interface and its source rules, including leftovers from a crash or restart. */
+  private async tearDown(record: VpnProfileRecord): Promise<void> {
+    const iface = record.interfaceName;
+    const confPath = this.confPath(iface);
+    if (fs.existsSync(confPath)) {
+      await this.run('wg-quick', ['down', confPath]).catch(() => {}); // already down
+    }
+    if (await this.linkExists(iface)) {
+      await this.run('ip', ['link', 'delete', 'dev', iface]).catch(() => {});
+    }
+    const ip = this.ipv4TunnelIp(record);
+    if (!ip) return;
+    // No priority given, so rules added with any earlier priority scheme are removed too.
+    for (let i = 0; i < 8; i++) {
+      try {
+        await this.run('ip', ['rule', 'del', 'from', `${ip}/32`, 'table', String(record.routingTable)]);
+      } catch {
+        break; // no matching rule left
+      }
+    }
+  }
+
+  private async isTunnelHealthy(record: VpnProfileRecord): Promise<boolean> {
+    if (!(await this.linkExists(record.interfaceName))) return false;
+    const ip = this.ipv4TunnelIp(record);
+    if (!ip) return true;
+    try {
+      const { stdout } = await this.run('ip', ['rule', 'show']);
+      const source = ip.replace(/\./g, '\\.');
+      const rule = `^${vpnRulePriority(record.routingTable)}:\\s+from ${source}(/32)? lookup ${record.routingTable}\\b`;
+      return new RegExp(rule, 'm').test(stdout);
+    } catch {
+      return false;
+    }
+  }
+
+  /** A restart can leave the DB saying "connected" while the interface or ip rule is gone. */
+  public async reconcileOnStartup(): Promise<void> {
+    for (const profile of this.store.listVpnProfiles()) {
+      if (profile.protocol !== 'wireguard' || profile.status !== 'connected') continue;
+      try {
+        if (await this.isTunnelHealthy(this.store.getVpnProfileRecord(profile.id)!)) continue;
+        await this.connectProfile(profile.id);
+      } catch (err) {
+        this.store.updateVpnProfileStatus(profile.id, 'error', err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  public removeConfigFile(record: VpnProfileRecord): void {
+    fs.rmSync(path.join(this.vpnDir, `${path.basename(record.interfaceName)}.conf`), { force: true });
   }
 
   public async connectProfile(id: string): Promise<VpnProfile> {
@@ -246,14 +367,15 @@ export class VpnManager {
       return updated;
     }
 
-    const iface = this.assertSafeInterfaceName(record.interfaceName);
+    assertUniqueTunnelIp(this.store, record.rawConfig, id);
+    const confPath = this.confPath(record.interfaceName);
     fs.mkdirSync(this.vpnDir, { recursive: true, mode: 0o700 });
-    const confPath = path.join(this.vpnDir, `${iface}.conf`);
-    const wgConfig = buildPolicyRoutedWgQuickConfig(record);
-    fs.writeFileSync(confPath, wgConfig, { mode: 0o600 });
+    fs.writeFileSync(confPath, buildPolicyRoutedWgQuickConfig(record), { mode: 0o600 });
 
     try {
-      await execFileAsync('wg-quick', ['up', confPath], { timeout: 15_000 });
+      // Host-network restarts keep the old interface around; `up` would fail with "already exists".
+      await this.tearDown(record);
+      await this.run('wg-quick', ['up', confPath]);
       return this.store.updateVpnProfileStatus(id, 'connected', null)!;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -271,15 +393,7 @@ export class VpnManager {
     }
 
     if (record.protocol === 'wireguard') {
-      const iface = this.assertSafeInterfaceName(record.interfaceName);
-      const confPath = path.join(this.vpnDir, `${iface}.conf`);
-      if (fs.existsSync(confPath)) {
-        try {
-          await execFileAsync('wg-quick', ['down', confPath], { timeout: 15_000 });
-        } catch {
-          // ignore if already down
-        }
-      }
+      await this.tearDown(record);
     }
 
     return this.store.updateVpnProfileStatus(id, 'disconnected', null)!;

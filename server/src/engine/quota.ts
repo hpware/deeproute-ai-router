@@ -55,7 +55,7 @@ const windowSchema = z
     resetsAt: w.resetsAt ?? null,
   }))
   .nullable()
-  .catch(null);
+  .default(null);
 
 const usageSchema = z.object({
   rolling: windowSchema,
