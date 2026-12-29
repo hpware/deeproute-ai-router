@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { ProviderPreset, ProviderPresetDefinition } from '@deeproute/shared';
+import type { ProviderPresetDefinition } from '@deeproute/shared';
 import { GiftIcon, LayersIcon, PlusIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon } from 'lucide-react';
 import { useRouterData } from '@/components/router-data';
 import { EmptyState, LoadState } from '@/components/shared';
@@ -17,6 +17,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { plural } from '@/lib/format';
+import { isSubscriptionProvider } from '@/lib/provider-kinds';
 import { presetLimitsSummary } from '@/lib/tiers';
 import { cn } from '@/lib/utils';
 
@@ -29,18 +30,9 @@ const TABS: Array<{ id: Tab; label: string; short?: string }> = [
   { id: 'paid', label: 'Paid cloud' },
 ];
 
-const SUBSCRIPTION_PRESETS = new Set<ProviderPreset>([
-  'vercel-token-pass',
-  'opencode-go',
-  'opendesign-go',
-  'anthropic',
-  'openai',
-  'cliproxyapi',
-  'synthetic',
-]);
-
 function tabOf(preset: ProviderPresetDefinition): Tab {
-  if (SUBSCRIPTION_PRESETS.has(preset.preset)) return 'subscriptions';
+  // Synthetic is sold as a subscription but is a single API, so it stays on the API providers page.
+  if (isSubscriptionProvider(preset) || preset.preset === 'synthetic') return 'subscriptions';
   return preset.category === 'deepseek-free' ? 'free' : 'paid';
 }
 
@@ -113,6 +105,19 @@ export function AddProviderDialog({
           </div>
           <DialogBody>
             <TabsContent value={tab} tabIndex={-1}>
+              {tab === 'subscriptions' && (
+                <p className="mb-3 text-[13px] text-pretty text-muted-foreground">
+                  Claude, GPT, OpenCode Go and other plan accounts are managed on{' '}
+                  <a
+                    href="#/subscriptions"
+                    className="text-foreground underline underline-offset-2"
+                    onClick={onClose}
+                  >
+                    Subscriptions
+                  </a>
+                  . Adding accounts there sets up the provider for you.
+                </p>
+              )}
               {!presets.data ? (
                 <LoadState error={presets.error} what="presets" />
               ) : shown.length > 0 ? (

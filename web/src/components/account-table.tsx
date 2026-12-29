@@ -3,6 +3,7 @@ import type { Account, Provider } from '@deeproute/shared';
 import { PencilIcon, RotateCcwIcon, Trash2Icon } from 'lucide-react';
 import { AccountDialog } from '@/components/account-dialog';
 import { AccountStatusBadge } from '@/components/account-status';
+import { OpenCodeQuotaPill, RefreshUsageButton, hasQuota } from '@/components/opencode-quota';
 import { useRouterData } from '@/components/router-data';
 import { ConfirmButton } from '@/components/shared';
 import { Button } from '@/components/ui/button';
@@ -76,6 +77,16 @@ export function AccountTable({ provider, accounts }: { provider: Provider; accou
                   </div>
                   {a.modelOverride && (
                     <div className="mt-0.5 font-mono text-xs text-muted-foreground">→ {a.modelOverride}</div>
+                  )}
+                  {hasQuota(a) && (
+                    <div className="mt-1 flex items-center gap-1">
+                      {runtime.upstreamQuota ? (
+                        <OpenCodeQuotaPill quota={runtime.upstreamQuota} />
+                      ) : (
+                        <span className="text-xs text-muted-foreground">Usage not checked yet</span>
+                      )}
+                      <RefreshUsageButton account={a} className="size-7" />
+                    </div>
                   )}
                 </TableCell>
                 <TableCell>

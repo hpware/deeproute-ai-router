@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountUpstreamQuota,
   AnalyticsOverview,
   EgressKind,
   EgressProbeResult,
@@ -141,6 +142,9 @@ export interface AccountInput {
   label: string;
   /** Leave undefined on update to keep the stored key. */
   apiKey?: string;
+  authType?: 'api-key' | 'oauth-sub';
+  accountEmail?: string | null;
+  tokenExpiresAt?: string | null;
   externalAccountId?: string | null;
   egressProfileId: string | null;
   customHeaders: Record<string, string>;
@@ -211,6 +215,7 @@ export interface BulkSubKeyImportInput {
   entries: Array<{
     label?: string;
     apiKey: string;
+    authType?: 'api-key' | 'oauth-sub';
     externalAccountId?: string | null;
     accountEmail?: string | null;
   }>;
@@ -444,6 +449,16 @@ export const api = {
     request<{ deleted: boolean }>('DELETE', `/api/accounts/${seg(id)}`),
   resetAccount: (id: string) => request<Account>('POST', `/api/accounts/${seg(id)}/reset`),
   resetAllAccounts: () => request<{ reset: boolean }>('POST', '/api/accounts/reset-all'),
+  refreshAccountUsage: (id: string) =>
+    request<{ supported: boolean; accountId: string; quota: AccountUpstreamQuota | null }>(
+      'POST',
+      `/api/accounts/${seg(id)}/usage`
+    ),
+  refreshAllUsage: () =>
+    request<{
+      refreshed: number;
+      results: Array<{ accountId: string; label: string; quota: AccountUpstreamQuota }>;
+    }>('POST', '/api/accounts/refresh-usage'),
 
   virtualApis: () => request<VirtualApi[]>('GET', '/api/virtual-apis'),
   createVirtualApi: (input: VirtualApiInput) =>

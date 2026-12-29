@@ -9,6 +9,7 @@ import type { TelemetryService } from '../db/telemetry.js';
 import type { EgressManager } from './egress.js';
 import type { SafetyLimiter } from './limiter.js';
 import { resolveProviderBaseUrl } from './local.js';
+import type { QuotaMonitor } from './quota.js';
 import type { RouteCandidate, RoutingEngine } from './router.js';
 
 interface UsageMetrics {
@@ -154,7 +155,8 @@ export class ProxyExecutor {
     private readonly limiter: SafetyLimiter,
     private readonly egress: EgressManager,
     private readonly router: RoutingEngine,
-    private readonly telemetry: TelemetryService
+    private readonly telemetry: TelemetryService,
+    private readonly quotaMonitor?: QuotaMonitor
   ) {}
 
   public async handleProxyRequest(
@@ -219,11 +221,15 @@ export class ProxyExecutor {
     const sessionKey = extractSessionKey(request, rawBody);
 
     // 4. Select ordered route candidates
-    const candidates = this.router.selectCandidates(vapi, requestedModel, Date.now(), sessionKey);
+    const skippedReasons: string[] = [];
+    const candidates = this.router.selectCandidates(vapi, requestedModel, Date.now(), sessionKey, skippedReasons);
     if (candidates.length === 0) {
       reply.status(503).send({
         error: {
-          message: `No enabled upstream accounts configured for Virtual API "${vapi.name}" (${vapi.slug}). Add an account in the DeepRoute dashboard.`,
+          message: skippedReasons.length
+            ? `No available upstream accounts for Virtual API "${vapi.name}" (${vapi.slug}).`
+            : `No enabled upstream accounts configured for Virtual API "${vapi.name}" (${vapi.slug}). Add an account in the DeepRoute dashboard.`,
+          ...(skippedReasons.length ? { details: skippedReasons } : {}),
           type: 'service_unavailable',
           code: 'no_upstreams',
         },
@@ -232,7 +238,6 @@ export class ProxyExecutor {
     }
 
     const maxAttempts = Math.min(candidates.length, Math.max(1, vapi.maxRetries + 1));
-    const skippedReasons: string[] = [];
     let attemptsMade = 0;
     let lastError = 'All upstream candidates failed or were rate-limited';
     let lastStatus = 503;
@@ -570,6 +575,9 @@ export class ProxyExecutor {
         (upstreamRes) => {
           clearTimeout(ttftTimer);
           const statusCode = upstreamRes.statusCode ?? 502;
+          if (statusCode === 429 && isOpenCodeGo) {
+            this.quotaMonitor?.notifyRateLimited(candidate.account.id);
+          }
           const retryAfterHeader =
             typeof upstreamRes.headers['retry-after'] === 'string'
               ? upstreamRes.headers['retry-after']

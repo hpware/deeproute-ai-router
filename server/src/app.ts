@@ -8,6 +8,7 @@ import { TelemetryService } from './db/telemetry.js';
 import { EgressManager } from './engine/egress.js';
 import { SafetyLimiter } from './engine/limiter.js';
 import { ProxyExecutor } from './engine/proxy.js';
+import { QuotaMonitor } from './engine/quota.js';
 import { RoutingEngine } from './engine/router.js';
 import { SshTunnelManager } from './engine/ssh-tunnel.js';
 import { VpnManager } from './engine/vpn.js';
@@ -27,6 +28,7 @@ export interface RouterAppContext {
   router: RoutingEngine;
   telemetry: TelemetryService;
   proxy: ProxyExecutor;
+  quota: QuotaMonitor;
   close: () => Promise<void>;
 }
 
@@ -76,6 +78,7 @@ export async function createRouterApp(options?: {
   dbPath?: string;
   seedDefaults?: boolean;
   telemetryFlushMs?: number;
+  quotaPollMs?: number;
   webDistPath?: string;
   logger?: boolean;
   /** When true, `app` serves ONLY OpenAI proxy routes (/v1, /r, /health) and `adminApp` serves the private dashboard & /api/* */
@@ -94,11 +97,15 @@ export async function createRouterApp(options?: {
   const egress = new EgressManager();
   const vpn = new VpnManager(store);
   const sshTunnels = new SshTunnelManager(store);
-  const router = new RoutingEngine(store, limiter);
+  const quota = new QuotaMonitor(store, egress);
+  const router = new RoutingEngine(store, limiter, quota);
   const telemetry = new TelemetryService(store, limiter, options?.telemetryFlushMs ?? 1000);
-  const proxy = new ProxyExecutor(store, limiter, egress, router, telemetry);
+  const proxy = new ProxyExecutor(store, limiter, egress, router, telemetry, quota);
   const logger = options?.logger ?? false;
   sshTunnels.startAutoConnect();
+  const testing = dbPath === ':memory:' || process.env.NODE_ENV === 'test' || process.env.NODE_TEST_CONTEXT;
+  const quotaPollMs = options?.quotaPollMs ?? (testing ? 0 : 120_000);
+  if (quotaPollMs > 0) quota.startBackgroundPolling(quotaPollMs);
 
   const endpointMeta = {
     splitMode: Boolean(options?.splitServers),
@@ -132,6 +139,7 @@ export async function createRouterApp(options?: {
     });
     registerAdminRoutes(adminApp, {
       store,
+      quota,
       limiter,
       egress,
       vpn,
@@ -153,7 +161,9 @@ export async function createRouterApp(options?: {
       router,
       telemetry,
       proxy,
+      quota,
       close: async () => {
+        quota.stop();
         router.stop();
         telemetry.stop();
         await sshTunnels.stopAll();
@@ -174,6 +184,7 @@ export async function createRouterApp(options?: {
   app.get('/health', async () => ({ status: 'ok' }));
   registerAdminRoutes(app, {
     store,
+    quota,
     limiter,
     egress,
     vpn,
@@ -195,7 +206,9 @@ export async function createRouterApp(options?: {
     router,
     telemetry,
     proxy,
+    quota,
     close: async () => {
+      quota.stop();
       router.stop();
       telemetry.stop();
       await sshTunnels.stopAll();

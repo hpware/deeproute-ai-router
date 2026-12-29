@@ -516,7 +516,7 @@ function TargetEditor({
       ) : (
         targets.length === 0 && (
           <p className="text-[13px] text-muted-foreground">
-            There are no accounts yet. Add one under Providers &amp; accounts first.
+            There are no accounts yet. Add one under Subscriptions or API providers first.
           </p>
         )
       )}
@@ -538,8 +538,8 @@ function SubscriptionGroupPicker({
     return (
       <p className="text-[13px] text-muted-foreground">
         No subscription groups created yet. Add Claude Subs or GPT/Codex Subs under{' '}
-        <a href="#/subscriptions" className="underline underline-offset-2">
-          Subscription groups
+        <a href="#/subscriptions?tab=groups" className="underline underline-offset-2">
+          Subscriptions
         </a>
         .
       </p>

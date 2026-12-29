@@ -30,12 +30,12 @@ import { cn } from '@/lib/utils';
 const NAV: Array<{ path: string; label: string; icon: LucideIcon; also?: string }> = [
   { path: 'overview', label: 'Overview', icon: ChartColumnIcon },
   { path: 'virtual-apis', label: 'Virtual APIs', icon: SplitIcon },
-  { path: 'subscriptions', label: 'Subscription groups', icon: LayersIcon },
-  { path: 'providers', label: 'Providers & accounts', icon: KeyRoundIcon },
-  { path: 'egress', label: 'Egress, IPs & VPNs', icon: GlobeIcon },
+  { path: 'subscriptions', label: 'Subscriptions', icon: LayersIcon },
+  { path: 'providers', label: 'API providers', icon: KeyRoundIcon },
+  { path: 'egress', label: 'Egress & VPN', icon: GlobeIcon },
   { path: 'local', label: 'Local models', icon: CpuIcon },
-  { path: 'safety', label: 'Safety limits', icon: ShieldIcon },
-  { path: 'playground', label: 'Playground & logs', icon: SquareTerminalIcon, also: 'logs' },
+  { path: 'safety', label: 'Safety', icon: ShieldIcon },
+  { path: 'playground', label: 'Playground', icon: SquareTerminalIcon, also: 'logs' },
 ];
 
 const COLLAPSE_KEY = 'deeproute-sidebar';

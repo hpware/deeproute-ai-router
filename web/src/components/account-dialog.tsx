@@ -21,9 +21,13 @@ import { useAction } from '@/hooks/use-action';
 import { useActiveTier } from '@/hooks/use-active-tier';
 import { api } from '@/lib/api';
 import { upstreamModelIds } from '@/lib/models';
+import { detectAuthType, type AuthType } from '@/lib/provider-kinds';
 import { formatLimits } from '@/lib/tiers';
 
 const NO_PIN = 'none';
+const CHATGPT_ID_HEADER = 'ChatGPT-Account-Id';
+
+const PLAN_NAMES: Partial<Record<Provider['preset'], string>> = { anthropic: 'Claude', openai: 'GPT' };
 
 export function AccountDialog({
   provider,
@@ -42,10 +46,16 @@ export function AccountDialog({
   const liveProvider = providers.data?.find((p) => p.id === provider.id) ?? provider;
   const models = useMemo(() => upstreamModelIds(liveProvider), [liveProvider]);
   const siblings = accounts.data?.filter((a) => a.providerId === provider.id).length ?? 0;
-  const [label, setLabel] = useState(account?.label ?? `${provider.name} #${siblings + 1}`);
+  const [label, setLabel] = useState(
+    account?.label ?? `${PLAN_NAMES[provider.preset] ?? provider.name} #${siblings + 1}`
+  );
   const [apiKey, setApiKey] = useState('');
   const [externalAccountId, setExternalAccountId] = useState(account?.externalAccountId ?? '');
   const [clearApiKey, setClearApiKey] = useState(false);
+  const isPlanAccount = provider.preset in PLAN_NAMES || account?.authType === 'oauth-sub';
+  const [accountEmail, setAccountEmail] = useState(account?.accountEmail ?? '');
+  const [authType, setAuthType] = useState<AuthType>(account?.authType ?? 'api-key');
+  const needsChatGptId = provider.preset === 'openai' && authType === 'oauth-sub';
   const needsExternalAccountId =
     provider.preset === 'cloudflare' || provider.baseUrl.includes('{accountId}');
   const [egressId, setEgressId] = useState(account?.egressProfileId ?? NO_PIN);
@@ -64,18 +74,30 @@ export function AccountDialog({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    const newKey = apiKey.trim();
+    const customHeaders = fromPairs(headers);
+    const externalId = externalAccountId.trim() || null;
+    // ChatGPT tokens only work with this header, so it follows the field above.
+    if (needsChatGptId && externalId !== (account?.externalAccountId ?? null)) {
+      for (const name of Object.keys(customHeaders)) {
+        if (name.toLowerCase() === CHATGPT_ID_HEADER.toLowerCase()) delete customHeaders[name];
+      }
+      if (externalId) customHeaders[CHATGPT_ID_HEADER] = externalId;
+    }
     const input = {
       providerId: provider.id,
       label: label.trim(),
-      externalAccountId: externalAccountId.trim() || null,
+      externalAccountId: externalId,
       egressProfileId: egressId === NO_PIN ? null : egressId,
-      customHeaders: fromPairs(headers),
+      customHeaders,
       modelOverride: modelOverride.trim() || null,
       priority,
       weight,
       enabled,
       limits,
-      ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+      ...(isPlanAccount ? { authType, accountEmail: accountEmail.trim() || null } : {}),
+      // A stored expiry belongs to the old token.
+      ...(newKey ? { apiKey: newKey, tokenExpiresAt: null } : {}),
     };
     const ok = await run(
       async () => {
@@ -114,8 +136,37 @@ export function AccountDialog({
                     />
                   )}
                 </Field>
+                {isPlanAccount && (
+                  <>
+                    <Field label="Account email (optional)" hint="Tells your accounts apart. Never sent upstream.">
+                      {(id) => (
+                        <Input
+                          id={id}
+                          maxLength={160}
+                          autoComplete="off"
+                          placeholder="alice@example.com"
+                          value={accountEmail}
+                          onChange={(e) => setAccountEmail(e.target.value)}
+                        />
+                      )}
+                    </Field>
+                    <Field label="Credential type" hint="Picked for you when you paste a key it recognizes.">
+                      {(id) => (
+                        <Select value={authType} onValueChange={(v) => setAuthType(v as AuthType)}>
+                          <SelectTrigger id={id}>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="api-key">API key</SelectItem>
+                            <SelectItem value="oauth-sub">OAuth / Subscription token</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      )}
+                    </Field>
+                  </>
+                )}
                 <Field
-                  label="API key"
+                  label={isPlanAccount && authType === 'oauth-sub' ? 'Access token' : 'API key'}
                   hint={
                     account?.hasApiKey ? (
                       <>
@@ -135,7 +186,11 @@ export function AccountDialog({
                       placeholder={account?.hasApiKey ? 'Paste a new key to replace it' : 'Paste the key'}
                       disabled={clearApiKey}
                       value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
+                      onChange={(e) => {
+                        setApiKey(e.target.value);
+                        const detected = isPlanAccount && detectAuthType(e.target.value.trim());
+                        if (detected) setAuthType(detected);
+                      }}
                     />
                   )}
                 </Field>
@@ -158,6 +213,30 @@ export function AccountDialog({
                         }
                         className="font-mono text-[13px]"
                         placeholder="e.g. 023e105f4ecef8ad9ca31a8372d0c353"
+                        value={externalAccountId}
+                        onChange={(e) => setExternalAccountId(e.target.value)}
+                      />
+                    )}
+                  </Field>
+                )}
+                {needsChatGptId && (
+                  <Field
+                    label="ChatGPT account ID (optional)"
+                    hint={
+                      <>
+                        Sent as <span className="font-mono">{CHATGPT_ID_HEADER}</span>. It’s{' '}
+                        <span className="font-mono">account_id</span> in your Codex auth file.
+                      </>
+                    }
+                    className="sm:col-span-2"
+                  >
+                    {(id) => (
+                      <Input
+                        id={id}
+                        maxLength={120}
+                        pattern="[A-Za-z0-9_\-]+"
+                        title="Letters, numbers, hyphens, and underscores only"
+                        className="font-mono text-[13px]"
                         value={externalAccountId}
                         onChange={(e) => setExternalAccountId(e.target.value)}
                       />

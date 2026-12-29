@@ -50,6 +50,24 @@ export function formatAgo(iso: string | null): string {
   return `${formatDuration(sec)} ago`;
 }
 
+/** "resets in 2h 14m", or a local date once it is more than a day out. */
+export function formatReset(iso: string, now = Date.now()): string {
+  const at = Date.parse(iso);
+  const sec = (at - now) / 1000;
+  if (Number.isNaN(at)) return 'reset time unknown';
+  if (sec <= 0) return 'reset due';
+  if (sec < 86_400) return `resets in ${formatDuration(sec)}`;
+  const when = new Date(at).toLocaleString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  return `resets ${when}`;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Number((bytes / 1024).toFixed(1))} KB`;
   return `${Number((bytes / 1024 / 1024).toFixed(2))} MB`;

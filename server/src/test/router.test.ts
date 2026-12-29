@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { after, before, describe, it } from 'node:test';
-import type { LocalDiscoveryResult, ProviderPreset, ProviderPresetDefinition } from '@deeproute/shared';
+import { after, before, describe, it, type TestContext } from 'node:test';
+import type {
+  Account, AccountUpstreamQuota, LocalDiscoveryResult, ProviderPreset, ProviderPresetDefinition,
+} from '@deeproute/shared';
 import { createRouterApp, type RouterAppContext } from '../app.js';
 import { isOffPeakActive } from '../engine/limiter.js';
 
@@ -1696,6 +1698,10 @@ describe('DeepRoute AI Router End-to-End', () => {
     let ocKey1RateLimited = false;
 
     const goServer = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/zen/go/v1/usage') {
+        res.end(JSON.stringify({ usage: { rolling: { status: 'rate-limited', percent: 100 } } }));
+        return;
+      }
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
@@ -3460,4 +3466,295 @@ describe('DeepRoute AI Router End-to-End', () => {
       await new Promise<void>((resolve) => numesMock.close(() => resolve()));
     }
   });
+});
+
+describe('OpenCode Go usage and quota-aware routing', () => {
+  async function setup(t: TestContext) {
+    const ctx = await createRouterApp({ dbPath: ':memory:', seedDefaults: false });
+    const upstream = await startMockUpstream('go');
+    t.after(async () => {
+      await ctx.close();
+      await upstream.close();
+    });
+    const { store, app } = ctx;
+    const provider = store.createProvider({
+      name: 'Go', slug: 'go', category: 'cloud-api', preset: 'opencode-go',
+      baseUrl: `${upstream.url}/zen/go/v1/`, defaultModel: 'glm-5',
+      defaultHeaders: { 'X-Provider': 'go' },
+    });
+    const first = store.createAccount({
+      providerId: provider.id, label: 'First', apiKey: 'key-1', customHeaders: { 'X-Tenant': 'first' },
+    });
+    const second = store.createAccount({ providerId: provider.id, label: 'Second', apiKey: 'key-2' });
+    const refresh = (id: string) => app.inject({ method: 'POST', url: `/api/accounts/${id}/usage` });
+    const refreshAll = () => app.inject({ method: 'POST', url: '/api/accounts/refresh-usage' });
+    return { ...ctx, upstream, provider, first, second, refresh, refreshAll };
+  }
+
+  it('fetches all windows, deduplicates requests and publishes the same snapshots to accounts', async t => {
+    const { app, store, quota, upstream, first, second, provider, refresh, refreshAll } = await setup(t);
+    const rolling = { status: 'ok', percent: 30, resetsAt: new Date(Date.now() + 60_000).toISOString() };
+    const weekly = { status: 'ok', percent: 45, resetsAt: new Date(Date.now() + 120_000).toISOString() };
+    const monthly = { status: 'ok', percent: 50, resetsAt: new Date(Date.now() + 240_000).toISOString() };
+    let headers: http.IncomingHttpHeaders | undefined;
+    upstream.setBehavior((req, _body, res) => {
+      if (req.headers.authorization === 'Bearer key-1') {
+        headers = req.headers;
+        res.end(JSON.stringify({ usage: { rolling, weekly, monthly } }));
+      } else {
+        res.end(JSON.stringify({
+          rolling: { status: 'unexpected', percent: -5, resetsAt: 'invalid' },
+          weekly: { ...weekly, percent: 110 },
+          monthly: { ...monthly, status: 'rate-limited' },
+        }));
+      }
+    });
+    const disabled = store.createAccount({ providerId: provider.id, label: 'Off', apiKey: 'off', enabled: false });
+    const empty = store.createAccount({ providerId: provider.id, label: 'Empty', apiKey: '  ' });
+    assert.equal((await refresh('missing')).statusCode, 404);
+    assert.deepEqual((await refresh(empty.id)).json(), { supported: false, accountId: empty.id, quota: null });
+    const single = await refresh(first.id);
+    assert.equal(single.statusCode, 200);
+    const snapshot = single.json<{ quota: AccountUpstreamQuota }>().quota;
+    assert.ok(Number.isFinite(Date.parse(snapshot.fetchedAt)));
+    assert.deepEqual(single.json(), {
+      supported: true, accountId: first.id,
+      quota: {
+        source: 'opencode-go', rolling, weekly, monthly, maxPercent: 50,
+        exhausted: false, nextResetAt: null, fetchedAt: snapshot.fetchedAt, error: null,
+      },
+    });
+    assert.equal(headers?.accept, 'application/json');
+    assert.equal(headers?.['x-provider'], 'go');
+    assert.equal(headers?.['x-tenant'], 'first');
+    assert.deepEqual(upstream.hits.map(h => h.path), ['/zen/go/v1/usage']);
+
+    const all = await refreshAll();
+    assert.equal(all.statusCode, 200);
+    const { refreshed, results } = all.json<{
+      refreshed: number; results: Array<{ accountId: string; label: string; quota: AccountUpstreamQuota }>;
+    }>();
+    assert.equal(refreshed, 2);
+    const other = results.find(r => r.accountId === second.id);
+    assert.equal(other?.label, 'Second');
+    assert.deepEqual(other.quota.rolling, { status: 'unknown', percent: 0, resetsAt: null });
+    assert.equal(other.quota.maxPercent, 100);
+    assert.equal(other.quota.exhausted, true);
+    assert.equal(other.quota.nextResetAt, weekly.resetsAt);
+    assert.equal(quota.getQuota(second.id, Date.parse(weekly.resetsAt))?.nextResetAt, monthly.resetsAt);
+    assert.equal(quota.getQuota(second.id, Date.parse(monthly.resetsAt))?.exhausted, false);
+    const accounts = (await app.inject('/api/accounts')).json<Account[]>();
+    for (const result of results) {
+      assert.deepEqual(accounts.find(a => a.id === result.accountId)?.runtime.upstreamQuota, result.quota);
+    }
+    assert.equal(accounts.find(a => a.id === disabled.id)?.runtime.upstreamQuota, null);
+    assert.equal(upstream.hits.length, 3);
+    await Promise.all([quota.refreshAccount(first.id), quota.refreshAccount(first.id)]);
+    assert.equal(upstream.hits.length, 4);
+    store.updateAccount(first.id, { apiKey: 'rotated' });
+    assert.equal(quota.getQuota(first.id), null);
+    store.deleteAccount(second.id);
+    assert.equal(quota.getQuota(second.id), null);
+  });
+
+  it('tries official URLs in order only on 404 and deduplicates the zen fallback', async t => {
+    const { store, provider, first, egress, upstream, quota } = await setup(t);
+    const urls: string[] = [];
+    const localAgent = egress.getAgentForUrl(null, new URL(upstream.url));
+    // Record the resolved destinations and redirect the transport to loopback before connecting.
+    t.mock.method(egress, 'getAgentForUrl', (_profile: unknown, url: URL) => {
+      urls.push(url.href);
+      url.href = upstream.url + url.pathname;
+      return localAgent;
+    });
+    store.updateProvider(provider.id, { preset: 'custom', baseUrl: 'https://api.opencode.ai/custom/v1' });
+    upstream.setBehavior((req, _body, res) => {
+      if (req.url === '/zen/go/v1/usage') res.end(JSON.stringify({ rolling: { status: 'ok', percent: 17 } }));
+      else res.writeHead(404).end();
+    });
+    assert.equal((await quota.refreshAccount(first.id))?.maxPercent, 17);
+    assert.deepEqual(urls, [
+      'https://opencode.ai/inference/go/v1/usage',
+      'https://api.opencode.ai/custom/v1/usage',
+      'https://api.opencode.ai/zen/go/v1/usage',
+    ]);
+    urls.length = 0;
+    store.updateProvider(provider.id, { baseUrl: 'https://opencode.ai/zen/go/v1' });
+    upstream.setBehavior((_req, _body, res) => res.writeHead(404).end());
+    assert.match((await quota.refreshAccount(first.id))?.error ?? '', /404/);
+    assert.equal(urls.length, 2);
+    urls.length = 0;
+    upstream.setBehavior((_req, _body, res) => res.writeHead(401).end());
+    assert.match((await quota.refreshAccount(first.id))?.error ?? '', /401/);
+    assert.equal(urls.length, 1);
+  });
+
+  it('blocks usage without a direct request when pinned egress is disabled', async t => {
+    const { store, upstream, refresh, first, quota } = await setup(t);
+    const pin = store.createEgressProfile({ name: 'Offline', kind: 'bind-ip', bindIp: '127.0.0.1', enabled: false });
+    store.updateAccount(first.id, { egressProfileId: pin.id });
+    const response = await refresh(first.id);
+    assert.equal(response.statusCode, 200);
+    const cached = quota.getQuota(first.id);
+    assert.equal(cached?.error, 'Pinned egress profile is disabled or missing — usage check blocked (fail-closed).');
+    assert.equal(cached.exhausted, false);
+    assert.equal(cached.rolling, null);
+    assert.deepEqual(response.json(), { supported: true, accountId: first.id, quota: cached });
+    assert.equal(upstream.hits.length, 0);
+  });
+
+  it('polls stale accounts only and stops background traffic on shutdown', async t => {
+    const { quota, first, second, upstream } = await setup(t);
+    upstream.setBehavior((_req, _body, res) => res.end(JSON.stringify({ weekly: { percent: 22 } })));
+    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+    await quota.refreshAccount(first.id);
+    const refresh = t.mock.method(quota, 'refreshAll');
+    quota.startBackgroundPolling(1_000);
+    const initial = await refresh.mock.calls[0]!.result;
+    assert.deepEqual(initial?.map(r => r.accountId), [second.id]);
+    t.mock.timers.tick(500);
+    await quota.refreshAccount(second.id);
+    t.mock.timers.tick(500);
+    const next = await refresh.mock.calls[1]!.result;
+    assert.deepEqual(next?.map(r => r.accountId), [first.id]);
+    quota.stop();
+    t.mock.timers.tick(3_000);
+    assert.equal(refresh.mock.callCount(), 2);
+  });
+
+  for (const groupMode of [true, false]) {
+    it(`skips exhausted accounts before attempts, restores them at reset and ranks headroom in ${groupMode ? 'groups' : 'pools'}`, async t => {
+      const { store, app, quota, router, telemetry, upstream, first, second } = await setup(t);
+      const ids = [first.id, second.id];
+      const group = groupMode ? store.createSubscriptionGroup({
+        name: 'Go', slug: 'go', family: 'opencode-go', accountIds: ids, sessionAffinity: false,
+      }) : null;
+      const route = store.createVirtualApi({
+        name: 'Go', slug: 'go', strategy: 'fill-first', maxRetries: 0,
+        groupIds: group ? [group.id] : [],
+        targets: group ? [] : ids.map((accountId, order) => ({ accountId, weight: 1, order })),
+      });
+      const reset = Date.now() + 60_000;
+      let usage: Record<string, unknown> = {
+        rolling: { status: 'rate-limited', percent: 100, resetsAt: new Date(reset).toISOString() },
+      };
+      const chats: string[] = [];
+      upstream.setBehavior((req, _body, res) => {
+        const auth = req.headers.authorization ?? '';
+        if (req.method === 'GET') {
+          res.end(JSON.stringify(auth === 'Bearer key-1' ? usage : { monthly: { status: 'ok', percent: 15 } }));
+        } else {
+          chats.push(auth);
+          res.end(JSON.stringify({ choices: [], usage: { total_tokens: 2 } }));
+        }
+      });
+      const chat = async (expected: string) => {
+        const result = await app.inject({
+          method: 'POST', url: '/r/go/v1/chat/completions',
+          headers: { authorization: `Bearer ${route.apiKey}` },
+          payload: { model: 'glm-5', messages: [{ role: 'user', content: 'hello' }] },
+        });
+        assert.equal(result.statusCode, 200);
+        assert.equal(result.headers['x-deeproute-attempts'], '1');
+        assert.equal(result.headers['x-deeproute-account'], expected);
+      };
+      await quota.refreshAll();
+      await chat('Second');
+      assert.deepEqual(chats, ['Bearer key-2']);
+      telemetry.flush();
+      assert.match(store.listRequestLogs()[0]?.failoverReason ?? '', /First.*quota exhausted.*5h rolling 100%/);
+      assert.equal(router.selectCandidates(route, 'glm-5', reset)[0]?.account.id, first.id);
+      usage = { weekly: { status: 'rate-limited', percent: 90 } };
+      const undated = await quota.refreshAccount(first.id);
+      assert.ok(undated);
+      assert.equal(router.selectCandidates(route, 'glm-5')[0]?.account.id, second.id);
+      assert.equal(router.selectCandidates(route, 'glm-5', Date.parse(undated.fetchedAt) + 300_000)[0]?.account.id, first.id);
+      usage = { rolling: { status: 'ok', percent: 10 }, weekly: { status: 'ok', percent: 85 } };
+      await quota.refreshAccount(first.id);
+      await chat('First');
+      if (group) store.updateSubscriptionGroup(group.id, { strategy: 'least-loaded' });
+      else store.updateVirtualApi(route.id, { strategy: 'least-loaded' });
+      await chat('Second');
+      assert.deepEqual(chats, ['Bearer key-2', 'Bearer key-1', 'Bearer key-2']);
+    });
+  }
+
+  it('fails over on 429 while refreshing usage once in the background', async t => {
+    const { app, store, upstream, quota, first, second } = await setup(t);
+    const route = store.createVirtualApi({
+      name: 'Go', slug: 'go', strategy: 'fill-first', maxRetries: 1,
+      targets: [first, second].map(({ id: accountId }, order) => ({ accountId, weight: 1, order })),
+    });
+    const refresh = t.mock.method(quota, 'refreshAccount');
+    upstream.setBehavior((req, _body, res) => {
+      if (req.method === 'GET') {
+        res.end(JSON.stringify({ usage: { rolling: { status: 'rate-limited', percent: 100 } } }));
+      } else if (req.headers.authorization === 'Bearer key-1') {
+        res.writeHead(429).end();
+      } else {
+        res.end(JSON.stringify({ choices: [] }));
+      }
+    });
+    const result = await app.inject({
+      method: 'POST', url: '/r/go/v1/chat/completions',
+      headers: { authorization: `Bearer ${route.apiKey}` },
+      payload: { model: 'glm-5', messages: [] },
+    });
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.headers['x-deeproute-attempts'], '2');
+    assert.equal(result.headers['x-deeproute-account'], 'Second');
+    assert.equal(refresh.mock.callCount(), 1);
+    await refresh.mock.calls[0]!.result;
+    assert.equal(quota.getQuota(first.id)?.exhausted, true);
+    quota.notifyRateLimited(first.id);
+    assert.equal(refresh.mock.callCount(), 1);
+  });
+});
+
+it('keeps Claude and GPT credentials separate and preserves account metadata across imports and edits', async t => {
+  const { app, store, close } = await createRouterApp({ dbPath: ':memory:', seedDefaults: false });
+  t.after(close);
+  for (const [family, preset] of [['claude', 'anthropic'], ['gpt', 'openai']] as const) {
+    const entry = {
+      label: family, apiKey: 'mock-secret', accountEmail: `${family}@example.com`,
+      authType: 'oauth-sub', externalAccountId: `tenant-${family}`,
+      tokenExpiresAt: '2028-02-01T00:00:00.000Z', customHeaders: { 'X-Tenant': family },
+    };
+    const imported = await app.inject({
+      method: 'POST', url: '/api/subscription-groups/import-keys', payload: { family, entries: [entry] },
+    });
+    assert.equal(imported.statusCode, 201);
+    const { groupId, providerId } = imported.json<{ groupId: string; providerId: string }>();
+    const group = store.getSubscriptionGroup(groupId);
+    assert.equal(group?.family, family);
+    assert.equal(group.accountIds.length, 1);
+    assert.equal(store.getProvider(providerId)?.preset, preset);
+    const bulk = store.getAccount(group.accountIds[0]!);
+    assert.ok(bulk);
+    const created = await app.inject({
+      method: 'POST', url: '/api/accounts', payload: { providerId, ...entry, label: 'Manual' },
+    });
+    assert.equal(created.statusCode, 201);
+    const manual = created.json<Account>();
+    for (const account of [bulk, manual]) {
+      assert.equal(account.providerPreset, preset);
+      assert.equal(account.accountEmail, entry.accountEmail);
+      assert.equal(account.authType, entry.authType);
+      assert.equal(account.externalAccountId, entry.externalAccountId);
+      assert.equal(account.tokenExpiresAt, entry.tokenExpiresAt);
+      assert.deepEqual(account.customHeaders, entry.customHeaders);
+    }
+    const url = `/api/accounts/${manual.id}`;
+    const renamed = await app.inject({ method: 'PUT', url, payload: { label: 'Renamed' } });
+    assert.equal(renamed.json<Account>().accountEmail, entry.accountEmail);
+    assert.equal(renamed.json<Account>().authType, 'oauth-sub');
+    const changed = await app.inject({
+      method: 'PUT', url, payload: { authType: 'api-key', accountEmail: null },
+    });
+    assert.equal(changed.json<Account>().accountEmail, null);
+    assert.equal(changed.json<Account>().authType, 'api-key');
+    const usage = await app.inject({ method: 'POST', url: `${url}/usage` });
+    assert.equal(usage.statusCode, 200);
+    assert.deepEqual(usage.json(), { supported: false, accountId: manual.id, quota: null });
+  }
 });

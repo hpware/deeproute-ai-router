@@ -164,6 +164,35 @@ export interface RateLimitConfig {
 
 export type CircuitState = 'closed' | 'open' | 'half-open';
 
+export interface QuotaWindowStatus {
+  status: 'ok' | 'rate-limited' | 'unknown';
+  /** Percentage of this window's allowance already used (0..100) */
+  percent: number;
+  /** ISO-8601 timestamp when this window resets, if reported by upstream */
+  resetsAt: string | null;
+}
+
+export interface AccountUpstreamQuota {
+  /** Upstream quota source (currently 'opencode-go') */
+  source: 'opencode-go';
+  /** 5-hour rolling usage window */
+  rolling: QuotaWindowStatus | null;
+  /** Rolling weekly usage window */
+  weekly: QuotaWindowStatus | null;
+  /** Billing-cycle monthly usage window */
+  monthly: QuotaWindowStatus | null;
+  /** Highest used percentage across active windows (0..100) */
+  maxPercent: number;
+  /** True when any active window is rate-limited or >= 100% used */
+  exhausted: boolean;
+  /** Earliest ISO reset timestamp among exhausted windows */
+  nextResetAt: string | null;
+  /** ISO-8601 timestamp when this quota snapshot was fetched */
+  fetchedAt: string;
+  /** Non-null if the latest refresh failed */
+  error: string | null;
+}
+
 export interface AccountRuntimeState {
   activeConcurrency: number;
   circuitState: CircuitState;
@@ -177,6 +206,8 @@ export interface AccountRuntimeState {
   totalRequests: number;
   totalTokens: number;
   emaLatencyMs: number | null;
+  /** Live upstream quota snapshot when supported (e.g. OpenCode Go 5h/weekly/monthly usage) */
+  upstreamQuota?: AccountUpstreamQuota | null;
 }
 
 export interface Account {

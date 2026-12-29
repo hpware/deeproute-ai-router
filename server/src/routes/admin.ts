@@ -6,6 +6,7 @@ import { PROVIDER_PRESETS } from '../db/presets.js';
 import type { TelemetryService } from '../db/telemetry.js';
 import type { EgressManager } from '../engine/egress.js';
 import type { SafetyLimiter } from '../engine/limiter.js';
+import type { QuotaMonitor } from '../engine/quota.js';
 import {
   CLOUDFLARE_ACCOUNT_ID_REGEX,
   SAFE_EXTERNAL_ACCOUNT_ID,
@@ -283,11 +284,8 @@ const bulkSubKeyImportSchema = z.object({
   ]),
   entries: z
     .array(
-      z.object({
-        label: z.string().min(1).max(120).optional(),
-        apiKey: z.string().min(1).max(4096),
-        externalAccountId: z.string().max(120).nullable().optional(),
-        accountEmail: z.string().max(160).nullable().optional(),
+      accountCreateSchema.omit({ providerId: true }).partial({ label: true }).extend({
+        apiKey: z.string().trim().min(1).max(4096),
       })
     )
     .min(1)
@@ -361,7 +359,7 @@ const safetyConfigPatchSchema = z.object({
   ipProbeUrl: z.string().url().optional(),
 });
 
-function toPublicAccount(rec: AccountRecord, limiter: SafetyLimiter): Account {
+function toPublicAccount(rec: AccountRecord, limiter: SafetyLimiter, quota: QuotaMonitor): Account {
   return {
     id: rec.id,
     providerId: rec.providerId,
@@ -383,7 +381,10 @@ function toPublicAccount(rec: AccountRecord, limiter: SafetyLimiter): Account {
     weight: rec.weight,
     enabled: rec.enabled,
     limits: rec.limits,
-    runtime: limiter.getAccountRuntime(rec.id, rec.totalRequests, rec.totalTokens),
+    runtime: {
+      ...limiter.getAccountRuntime(rec.id, rec.totalRequests, rec.totalTokens),
+      upstreamQuota: quota.getQuota(rec.id, Date.now(), rec),
+    },
     createdAt: rec.createdAt,
     updatedAt: rec.updatedAt,
   };
@@ -394,6 +395,7 @@ export function registerAdminRoutes(
   deps: {
     store: RouterDatabase;
     limiter: SafetyLimiter;
+    quota: QuotaMonitor;
     egress: EgressManager;
     vpn: VpnManager;
     sshTunnels: SshTunnelManager;
@@ -406,7 +408,7 @@ export function registerAdminRoutes(
     };
   }
 ): void {
-  const { store, limiter, egress, vpn, sshTunnels, telemetry, endpointMeta } = deps;
+  const { store, limiter, quota, egress, vpn, sshTunnels, telemetry, endpointMeta } = deps;
 
   // Optional Admin API token protection when DEEPROUTE_ADMIN_TOKEN is set
   app.addHook('onRequest', async (req, reply) => {
@@ -1013,8 +1015,20 @@ export function registerAdminRoutes(
   // -------------------- Accounts --------------------
 
   app.get('/api/accounts', async () =>
-    store.listAccounts().map((a) => toPublicAccount(a, limiter))
+    store.listAccounts().map((a) => toPublicAccount(a, limiter, quota))
   );
+
+  app.post('/api/accounts/:id/usage', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!store.getAccount(id)) return reply.status(404).send({ error: 'Account not found' });
+    const snapshot = await quota.refreshAccount(id);
+    return { supported: snapshot !== null, accountId: id, quota: snapshot };
+  });
+
+  app.post('/api/accounts/refresh-usage', async () => {
+    const results = await quota.refreshAll();
+    return { refreshed: results.length, results };
+  });
 
   const validateExternalAccountId = (
     provider: { preset: string; baseUrl: string },
@@ -1054,7 +1068,7 @@ export function registerAdminRoutes(
       ...parsed.data,
       externalAccountId: parsed.data.externalAccountId?.trim() || null,
     });
-    return reply.status(201).send(toPublicAccount(created, limiter));
+    return reply.status(201).send(toPublicAccount(created, limiter, quota));
   });
 
   app.put('/api/accounts/:id', async (req, reply) => {
@@ -1090,7 +1104,7 @@ export function registerAdminRoutes(
     }
     const updated = store.updateAccount(id, patch);
     if (!updated) return reply.status(404).send({ error: 'Account not found' });
-    return toPublicAccount(updated, limiter);
+    return toPublicAccount(updated, limiter, quota);
   });
 
   app.delete('/api/accounts/:id', async (req, reply) => {
@@ -1105,7 +1119,7 @@ export function registerAdminRoutes(
     const acc = store.getAccount(id);
     if (!acc) return reply.status(404).send({ error: 'Account not found' });
     limiter.resetAccount(id);
-    return toPublicAccount(acc, limiter);
+    return toPublicAccount(acc, limiter, quota);
   });
 
   app.post('/api/accounts/reset-all', async () => {
@@ -1597,18 +1611,17 @@ export function registerAdminRoutes(
       const extId = entry.externalAccountId?.trim() || null;
       const label = entry.label?.trim() || `${familyPrefix[family]} #${existingCount + i + 1}`;
       const account = store.createAccount({
+        ...entry,
         providerId: resolvedProviderId,
         label,
-        apiKey: entry.apiKey.trim(),
-        authType: 'api-key',
         accountEmail: entry.accountEmail?.trim() || null,
         externalAccountId: extId,
-        egressProfileId: egressProfileId ?? null,
+        egressProfileId: entry.egressProfileId ?? egressProfileId ?? null,
         limits: {
           ...(rpdLimit && rpdLimit > 0 ? { rpd: rpdLimit } : {}),
           ...(tpdLimit && tpdLimit > 0 ? { tpd: tpdLimit } : {}),
+          ...entry.limits,
         },
-        enabled: true,
       });
       addedIds.push(account.id);
       imported.push({

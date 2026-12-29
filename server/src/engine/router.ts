@@ -8,6 +8,7 @@ import type {
 } from '@deeproute/shared';
 import type { AccountRecord, RouterDatabase } from '../db/database.js';
 import { isOffPeakActive, type SafetyLimiter } from './limiter.js';
+import { quotaSkipReason, type QuotaMonitor } from './quota.js';
 
 export interface RouteCandidate {
   account: AccountRecord;
@@ -18,6 +19,7 @@ export interface RouteCandidate {
   upstreamModel: string;
   isFallback: boolean;
   offPeakActive: boolean;
+  quotaPercent?: number;
   groupId?: string | null;
   groupName?: string | null;
   groupSessionAffinity?: boolean;
@@ -131,7 +133,8 @@ export class RoutingEngine {
 
   constructor(
     private readonly store: RouterDatabase,
-    private readonly limiter: SafetyLimiter
+    private readonly limiter: SafetyLimiter,
+    private readonly quotaMonitor?: QuotaMonitor
   ) {
     // total_changes covers this connection (including cascades), data_version covers other writers.
     this.readVersion = store.db.prepare(
@@ -315,6 +318,17 @@ export class RoutingEngine {
     return current;
   }
 
+  private leastLoaded(candidates: RouteCandidate[]): RouteCandidate[] {
+    const scored = candidates.map(candidate => {
+      const runtime = this.limiter.getAccountRuntime(candidate.account.id);
+      const capacity = Math.max(1, candidate.account.limits.maxConcurrency || 16);
+      const load = runtime.activeConcurrency / capacity + (candidate.quotaPercent ?? 0) / 100;
+      return { candidate, load, latency: runtime.emaLatencyMs ?? 500 };
+    });
+    scored.sort((a, b) => a.load - b.load || a.latency - b.latency);
+    return scored.map(s => s.candidate);
+  }
+
   /**
    * Builds an ordered list of candidate upstreams for the current request,
    * applying Subscription Groups (Claude subs / GPT subs with fill-first &
@@ -325,7 +339,8 @@ export class RoutingEngine {
     vapi: VirtualApi,
     requestedModel: string,
     nowMs = Date.now(),
-    sessionKey?: string | null
+    sessionKey?: string | null,
+    skippedReasons?: string[]
   ): RouteCandidate[] {
     const { providers, accounts, egressMap, groups } = this.routingSnapshot();
 
@@ -410,9 +425,19 @@ export class RoutingEngine {
         }
       }
 
+      const quota = this.quotaMonitor?.getQuota(account.id, nowMs, account, provider);
+      if (quota?.exhausted) {
+        const reason = quotaSkipReason(quota, nowMs);
+        if (reason) {
+          skippedReasons?.push(`Account "${account.label}" skipped: ${reason}`);
+          return null;
+        }
+      }
+
       return {
         account,
         provider,
+        quotaPercent: quota?.maxPercent,
         egressProfile,
         useEgressPool,
         upstreamModel: this.resolveUpstreamModel(requestedModel, target, account, provider),
@@ -472,13 +497,7 @@ export class RoutingEngine {
             break;
           }
           case 'least-loaded': {
-            const scored = members.map((candidate, idx) => {
-              const rt = this.limiter.getAccountRuntime(candidate.account.id);
-              const cap = Math.max(1, candidate.account.limits.maxConcurrency || 16);
-              return { candidate, load: rt.activeConcurrency / cap, latency: rt.emaLatencyMs ?? 500, idx };
-            });
-            scored.sort((a, b) => a.load - b.load || a.latency - b.latency || a.idx - b.idx);
-            orderedMembers = scored.map((s) => s.candidate);
+            orderedMembers = this.leastLoaded(members);
             break;
           }
           case 'fill-first':
@@ -638,18 +657,7 @@ export class RoutingEngine {
         }
         case 'least-loaded': {
           if (!counterAdvanced) advanceRouteCounterOnce();
-          const scored = activePrimaryItems.map((item, idx) => {
-            const rt = this.limiter.getAccountRuntime(item.candidate.account.id);
-            const cap = Math.max(1, item.candidate.account.limits.maxConcurrency || 16);
-            return {
-              candidate: item.candidate,
-              load: rt.activeConcurrency / cap,
-              latency: rt.emaLatencyMs ?? 500,
-              idx,
-            };
-          });
-          scored.sort((a, b) => a.load - b.load || a.latency - b.latency || a.idx - b.idx);
-          orderedPrimary = scored.map((s) => s.candidate);
+          orderedPrimary = this.leastLoaded(activePrimaryItems.map(item => item.candidate));
           break;
         }
         case 'local-first': {
