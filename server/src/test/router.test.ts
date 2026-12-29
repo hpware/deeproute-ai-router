@@ -2962,7 +2962,7 @@ describe('DeepRoute AI Router End-to-End', () => {
     assert.deepEqual(tier('orcarouter', 'free').limits, { rpm: 10, rpd: 50 });
     assert.deepEqual(tier('beatapi', 'free').limits, { rpm: 1 });
     for (const provider of [
-      'supertoken', 'amd-radeon', 'modelscope', 'pollinations', 'scaleway',
+      'supertoken', 'amd-radeon', 'modelscope', 'scaleway',
       'zhipu', 'chutes', 'synthetic', 'cheapllm',
     ] as const) {
       assert.ok(byId.get(provider)?.tierPresets?.length, `Missing tiers for ${provider}`);
@@ -2987,7 +2987,6 @@ describe('DeepRoute AI Router End-to-End', () => {
       'ovh-ai',
       'modelscope',
       'amd-radeon',
-      'pollinations',
       'orcarouter',
       'cheapllm',
       'supertoken',

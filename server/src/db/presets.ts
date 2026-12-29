@@ -772,44 +772,6 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
       'AMD Radeon developer API (20 RPM free tier). Maps deepseek-v4.1-flash -> DeepSeek-V4.1-Flash.',
   },
   {
-    preset: 'pollinations',
-    name: 'Pollinations',
-    category: 'cloud-api',
-    baseUrl: 'https://gen.pollinations.ai/v1',
-    defaultModel: 'deepseek/deepseek-v4.1-flash-1017',
-    modelMap: {
-      'deepseek-v4.1-flash': 'deepseek/deepseek-v4.1-flash-1017',
-    },
-    defaultHeaders: {},
-    isLocal: false,
-    limits: { rpm: 20, rpd: 2_000, maxConcurrency: 5 },
-    // https://enter.pollinations.ai/help
-    tierPresets: [
-      {
-        id: 'quest-balance',
-        label: 'Quest credits (no paid top-up)',
-        summary: 'Requires grinding $0.25–$1 Quests (no standing free quota); 20 RPM, 2,000 RPD, 5 concurrent max. Cannot pay for paid-only models.',
-        category: 'cloud-api',
-        limits: { rpm: 20, rpd: 2_000, maxConcurrency: 5 },
-      },
-      {
-        id: 'paid',
-        label: 'Paid balance ($2+ credit pack)',
-        summary: 'Removes the 5-concurrent cap and unlocks paid-only models from your topped-up balance.',
-        category: 'cloud-api',
-        limits: {},
-      },
-    ],
-    dataPolicy: {
-      storesData: true,
-      trainsOnData: false,
-      zeroDataRetention: false,
-      notes: 'Pollinations requires Quest credits or a $2+ paid balance (no standing free tier); treat as non-ZDR.',
-    },
-    notes:
-      'Pollinations gateway — requires Quest credits ($0.25–$1 tasks) or a $2+ paid pack (no standing free quota).',
-  },
-  {
     preset: 'orcarouter',
     name: 'OrcaRouter',
     category: 'deepseek-free',
