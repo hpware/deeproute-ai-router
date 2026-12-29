@@ -25,6 +25,15 @@ export type AccountHealth =
 
 const AUTH_REJECTED = /\b(401|403|unauthorized|invalid.*key|rejected)\b/i;
 
+/** Request errors are the raw upstream body, which may name the problem without a status code. */
+const AUTH_ERROR_BODY =
+  /\b(401|403|unauthorized|forbidden|authentication|(invalid|incorrect).{0,20}(api.?key|token))\b/i;
+
+/** Whether the last request or quota check on this account was turned away over its key. */
+export function hasRejectedKey({ runtime: { lastError, upstreamQuota } }: Account): boolean {
+  return AUTH_ERROR_BODY.test(lastError ?? '') || AUTH_REJECTED.test(upstreamQuota?.error ?? '');
+}
+
 export function accountHealth(account: Account, now = Date.now()): AccountHealth {
   const { circuitState, cooldownUntil, upstreamQuota } = account.runtime;
   if (!account.enabled) return 'disabled';

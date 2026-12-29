@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { once } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,7 @@ import type {
   Account, AccountUpstreamQuota, LocalDiscoveryResult, ProviderPreset, ProviderPresetDefinition,
 } from '@deeproute/shared';
 import { createRouterApp, type RouterAppContext } from '../app.js';
+import { RouterDatabase } from '../db/database.js';
 import { PROVIDER_PRESETS } from '../db/presets.js';
 import { isOffPeakActive } from '../engine/limiter.js';
 
@@ -255,6 +257,7 @@ describe('DeepRoute AI Router End-to-End', () => {
       preset: 'ollama',
       baseUrl: `${localOllama.url}/v1`,
       defaultModel: 'deepseek-r1:32b',
+      modelMap: { 'deepseek-r1': 'deepseek-r1:32b' },
       isLocal: true,
     });
     ctx.store.createAccount({
@@ -1324,6 +1327,7 @@ describe('DeepRoute AI Router End-to-End', () => {
         preset: 'cloudflare',
         baseUrl: `http://127.0.0.1:${port}/client/v4/accounts/{accountId}/ai/v1`,
         defaultModel: '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b',
+        modelMap: { 'deepseek-r1': '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b' },
       });
 
       // Validation: reject missing, malformed, and path-traversal Cloudflare Account IDs
@@ -2311,7 +2315,9 @@ describe('DeepRoute AI Router End-to-End', () => {
     assert.equal(r1.headers.get('x-deeproute-account'), 'NVIDIA-Match');
     assert.equal(r1.headers.get('x-deeproute-attempts'), '1');
 
-    // 2. Requesting an unmapped model tries Groq -> gets 400 model_decommissioned -> fails over to NVIDIA!
+    // 2. Both providers claim the alias. Groq's decommissioned model must fail over to NVIDIA.
+    ctx.store.updateProvider(provGroq.id, { modelMap: { 'some-other-model': provGroq.defaultModel } });
+    ctx.store.updateProvider(provNvidia.id, { modelMap: { 'some-other-model': 'moonshotai/kimi-k3.1-pro' } });
     const r2 = await fetch(`${routerUrl}/r/smart-mixed-pool/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiSmart.apiKey}` },
@@ -2737,6 +2743,8 @@ describe('DeepRoute AI Router End-to-End', () => {
           name: 'Delete Disables Egress Tunnel',
           host: '203.0.113.100',
           username: 'relay',
+          authMethod: 'password',
+          password: 'test-only',
           autoConnect: false,
           autoCreateEgress: true,
         }),
@@ -3106,10 +3114,11 @@ describe('DeepRoute AI Router End-to-End', () => {
         })
       );
     });
+    ctx.store.updateProvider(provOvh.id, { modelMap: { 'deepseek-v4.1-flash': provOvh.defaultModel } });
     const vapiUnincluded = ctx.store.createVirtualApi({
       name: 'Unincluded 400 Failover Route',
       slug: 'unincluded-400-route',
-      strategy: 'priority-failover',
+      strategy: 'fill-first',
       targets: [
         { accountId: accOc.id, weight: 1, order: 0 },
         { accountId: accOvh.id, weight: 1, order: 1 },
@@ -3120,9 +3129,10 @@ describe('DeepRoute AI Router End-to-End', () => {
     const resUninc = await fetch(`${routerUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiUnincluded.apiKey}` },
-      body: JSON.stringify({ model: 'totally-unknown-model', messages: [{ role: 'user', content: 'hi' }] }),
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
     });
     assert.equal(resUninc.status, 200);
+    assert.equal(resUninc.headers.get('x-deeproute-attempts'), '2');
     assert.equal(resUninc.headers.get('x-deeproute-account'), 'OVH-Cat-Acct');
   });
 
@@ -3567,6 +3577,7 @@ describe('OpenCode Go usage and quota-aware routing', () => {
 
   it('preserves exhausted windows on refresh failure and removes reset windows from least-loaded scores', async t => {
     const { store, router, quota, upstream, first, second } = await setup(t);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const reset = Date.now() + 60_000;
     const route = store.createVirtualApi({ name: 'Go', slug: 'go', strategy: 'least-loaded' });
     upstream.setBehavior((req, _body, res) => {
@@ -3577,9 +3588,20 @@ describe('OpenCode Go usage and quota-aware routing', () => {
       }));
     });
     await quota.refreshAll();
+    const original = quota.getQuota(first.id)!;
+    t.mock.timers.tick(1_000);
+    for (const body of ['{}', '{"usage":{"rolling":null,"weekly":null,"monthly":null}}']) {
+      upstream.setBehavior((_req, _body, res) => res.writeHead(200).end(body));
+      const malformed = await quota.refreshAccount(first.id);
+      assert.match(malformed?.error ?? '', /invalid/i);
+      assert.deepEqual(malformed, { ...original, error: malformed?.error });
+      assert.equal(malformed?.exhausted, true);
+      assert.deepEqual(router.selectCandidates(route, 'glm-5').map(c => c.account.id), [second.id]);
+    }
     upstream.setBehavior((_req, _body, res) => res.writeHead(503).end());
     const failed = await quota.refreshAccount(first.id);
     assert.match(failed?.error ?? '', /503/);
+    assert.equal(failed?.fetchedAt, original.fetchedAt);
     assert.equal(failed?.exhausted, true);
     assert.equal(failed?.nextResetAt, new Date(reset).toISOString());
     assert.deepEqual(router.selectCandidates(route, 'glm-5').map(c => c.account.id), [second.id]);
@@ -3858,6 +3880,44 @@ describe('Proxy admission, failover and streaming regressions', () => {
     });
   }
 
+  it('logs cancelled streams as 499 without opening the circuit or leaking reservations', async t => {
+    const { app, store, upstream, first, limiter, telemetry } = await setup(t);
+    const url = await app.listen({ port: 0, host: '127.0.0.1' });
+    const chunk = 'data: {"choices":[{"delta":{"content":"abcd"}}]}\n\n';
+    let closed: Promise<unknown>;
+    upstream.setBehavior((_req, _body, res) => {
+      closed = once(res, 'close', { signal: AbortSignal.timeout(3000) });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(chunk);
+      if (upstream.hits.length === 6) res.end('data: [DONE]\n\n');
+    });
+    const stream = () => fetch(url + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'chat', prompt: 'abcd', stream: true }),
+      signal: AbortSignal.timeout(3000),
+    });
+    for (let i = 0; i < 5; i++) {
+      const response = await stream();
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('x-deeproute-account'), first.label);
+      await response.body!.cancel();
+      await closed!;
+    }
+    const state = limiter.getAccountRuntime(first.id);
+    assert.equal(state.consecutiveFailures, 0);
+    assert.equal(state.circuitState, 'closed');
+    assert.equal(limiter.failureGeneration(first.id), 0);
+    assert.equal(limiter.getGlobalRuntime().activeConcurrency, 0);
+    assert.equal(limiter.getGlobalRuntime().tpdUsed, 10);
+    telemetry.flush();
+    assert.deepEqual(store.listRequestLogs().map(log => log.statusCode), [499, 499, 499, 499, 499]);
+    const sixth = await stream();
+    assert.equal(sixth.status, 200);
+    assert.equal(sixth.headers.get('x-deeproute-account'), first.label);
+    assert.equal(await sixth.text(), chunk + 'data: [DONE]\n\n');
+    assert.equal(upstream.hits.length, 6);
+  });
+
   it('keeps provider TTFT active after headers and fails over before committing SSE', async t => {
     const { store, provider, route, upstream, post, limiter, first } = await setup(t);
     store.updateVirtualApi(route.id, { limits: { ttftTimeoutMs: 1000 } });
@@ -3917,6 +3977,69 @@ describe('Proxy admission, failover and streaming regressions', () => {
     assert.equal(limiter.getAccountRuntime(first.id).tpdUsed, 200_000);
     assert.equal(limiter.getGlobalRuntime().activeConcurrency, 0);
     assert.equal((await post({ max_tokens: 1 })).statusCode, 429);
+  });
+
+  it('reserves all completions for 250 simultaneous n=2 requests under a 200,000 TPD cap', async t => {
+    const { store, route, upstream, post, limiter } = await setup(t);
+    store.updateVirtualApi(route.id, { limits: { tpd: 200_000 } });
+    upstream.setBehavior((_req, body, res) => {
+      const total = 1 + Number(body.n) * Number(body.max_tokens);
+      res.end(JSON.stringify({ usage: { total_tokens: total } }));
+    });
+    const results = await Promise.all(Array.from({ length: 250 }, () => post({ n: 2, max_tokens: 999 })));
+    assert.equal(results.filter(r => r.statusCode === 200).length, 100);
+    assert.equal(results.filter(r => r.statusCode === 429).length, 150);
+    assert.equal(upstream.hits.length, 100);
+    assert.equal(limiter.getGlobalRuntime().tpdUsed, 199_900);
+    assert.equal(limiter.getGlobalRuntime().activeConcurrency, 0);
+  });
+
+  it('caps omitted output limits to the remaining Groq TPM and smaller route, global and account budgets', async t => {
+    const { store, provider, first, route, post, upstream } = await setup(t);
+    const groq = PROVIDER_PRESETS.find(p => p.preset === 'groq')!;
+    store.updateProvider(provider.id, { preset: groq.preset, limits: groq.limits });
+    const check = async (expected: number, n?: number) => {
+      const response = await post({ n });
+      assert.equal(response.statusCode, 200, response.payload);
+      assert.equal(upstream.hits.at(-1)?.body.max_tokens, expected);
+    };
+    // Each successful mock response consumes 150 tokens. The prompt estimate is 1.
+    await check(7999);
+    await check(3924, 2);
+    store.updateVirtualApi(route.id, { limits: { tpd: 3000 } });
+    await check(2699);
+    store.updateGlobalConfig({ globalTpm: 2000 });
+    await check(1549);
+    store.updateAccount(first.id, { limits: { tpd: 1000 } });
+    await check(399);
+  });
+
+  it('preserves longer active cooldowns after shorter 429 and authorization failures', async t => {
+    const { limiter, store, first } = await setup(t);
+    const config = store.getGlobalConfig();
+    const fail = (statusCode: number, retryAfterHeader?: string) =>
+      limiter.recordFailure(first.id, config, { statusCode, retryAfterHeader, errorMessage: 'locked' });
+    fail(429, '600');
+    const deadline = limiter.getAccountRuntime(first.id).cooldownUntil;
+    assert.ok(deadline);
+    fail(429, '1');
+    assert.equal(limiter.getAccountRuntime(first.id).cooldownUntil, deadline);
+    fail(401);
+    assert.equal(limiter.getAccountRuntime(first.id).cooldownUntil, deadline);
+  });
+
+  it('explains privacy exclusions without suggesting a missing account', async t => {
+    const { store, route, provider, upstream, post } = await setup(t);
+    store.updateProvider(provider.id, { dataPolicy: { trainsOnData: true, zeroDataRetention: false } });
+    for (const privacyMode of ['zdr-only', 'no-training'] as const) {
+      store.updateVirtualApi(route.id, { privacyMode });
+      const response = await post();
+      assert.equal(response.statusCode, 503);
+      const { error } = response.json<{ error: { message: string } }>();
+      assert.match(error.message, new RegExp('privacy.*' + privacyMode, 'i'));
+      assert.doesNotMatch(error.message, /add an account/i);
+    }
+    assert.equal(upstream.hits.length, 0);
   });
 
   it('reserves TPM and TPD in all four scopes, then refunds unused tokens and failed attempts', async t => {
@@ -4078,6 +4201,45 @@ it('routes exact catalog IDs and aliases before namespace guesses across pools a
   assert.deepEqual(router.selectCandidates(groupOnly, model).map(c => c.provider.preset), ['openrouter']);
 });
 
+it('rejects incompatible wildcard catalogs and hides models claimed by a specific group', async t => {
+  const { app, store, router, close } = await createRouterApp({ dbPath: ':memory:', seedDefaults: false });
+  t.after(close);
+  const deepseek = 'deepseek-v4.1-flash:free';
+  const accounts = (['vultr', 'numes'] as const).map(preset => {
+    const provider = store.createProvider({
+      name: preset, slug: preset, preset, category: 'deepseek-free', baseUrl: 'http://127.0.0.1',
+      defaultModel: deepseek, discoveredModels: [deepseek], modelMap: { 'deepseek-chat': deepseek },
+    });
+    return store.createAccount({ providerId: provider.id, label: preset });
+  });
+  const wildcard = store.createSubscriptionGroup({
+    name: 'All', slug: 'all', family: 'mixed', modelPatterns: ['*'], accountIds: accounts.map(a => a.id),
+  });
+  const route = store.createVirtualApi({
+    name: 'All', slug: 'all', groupIds: [wildcard.id], fallbackToLocal: false, requireAuth: false,
+  });
+  for (const model of ['gpt-4o', 'claude-sonnet-4']) {
+    assert.deepEqual(router.selectCandidates(route, model), []);
+    const result = await app.inject({ method: 'POST', url: '/v1/chat/completions', payload: { model } });
+    assert.equal(result.statusCode, 503);
+  }
+  assert.equal(router.selectCandidates(route, 'deepseek-chat')[0].upstreamModel, deepseek);
+  store.updateAccount(accounts[0].id, { modelOverride: deepseek });
+  assert.deepEqual(router.selectCandidates(route, 'gpt-4o').map(c => c.account.id), [accounts[0].id]);
+  store.updateAccount(accounts[0].id, { modelOverride: null });
+  store.updateProvider(accounts[0].providerId, { discoveredModels: [deepseek, 'gpt-4o'] });
+  const specific = store.createSubscriptionGroup({
+    name: 'GPT', slug: 'gpt', family: 'gpt', modelPatterns: ['gpt-*'], accountIds: [accounts[1].id],
+  });
+  const scoped = store.updateVirtualApi(route.id, { groupIds: [wildcard.id, specific.id] })!;
+  const models = async () => (await app.inject('/v1/models')).json<{ data: { id: string }[] }>().data.map(m => m.id);
+  assert.deepEqual(router.selectCandidates(scoped, 'gpt-4o'), []);
+  assert.deepEqual(await models(), [deepseek, 'deepseek-chat']);
+  store.updateSubscriptionGroup(specific.id, { enabled: false });
+  assert.ok((await models()).includes('gpt-4o'));
+  assert.equal(router.selectCandidates(scoped, 'gpt-4o')[0].account.id, accounts[0].id);
+});
+
 it('advertises only eligible account models and enforces explicit ZDR for cloud providers', async t => {
   const { store, app, router, close } = await createRouterApp({ dbPath: ':memory:' });
   t.after(close);
@@ -4108,6 +4270,45 @@ it('advertises only eligible account models and enforces explicit ZDR for cloud 
   assert.ok(!selected().includes(account.id));
   store.updateProvider(cloud.id, { dataPolicy: { storesData: false, trainsOnData: true } });
   assert.ok(!selected().includes(account.id));
+});
+
+it('migrates legacy preset ZDR defaults once and preserves operator opt-ins', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'deeproute-zdr-'));
+  const path = join(dir, 'legacy.sqlite');
+  const open = () => new RouterDatabase(path, { seedDefaults: false });
+  let store = open();
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  // Recreate a pre-migration database with both historical NVIDIA default notes.
+  store.db.exec('DROP TABLE migrations');
+  const create = (preset: ProviderPreset, notes: string | null, slug: string = preset) =>
+    store.createProvider({
+      name: slug, slug, preset, category: 'cloud-api', baseUrl: 'http://127.0.0.1', defaultModel: '',
+      dataPolicy: { storesData: false, trainsOnData: false, zeroDataRetention: true, notes },
+    });
+  const defaults = [
+    create('anthropic', 'Anthropic Messages API (/v1/messages). Group multiple Claude subscriptions with fill-first + sticky sessions.'),
+    create('openai', 'OpenAI Chat Completions (/v1/chat/completions) & Responses API (/v1/responses). Group multiple GPT/Codex accounts.'),
+    create('nvidia-nim', 'NVIDIA developer API — no model training on prompts.'),
+    create('nvidia-nim', 'NVIDIA Build API developer tier — verify current enterprise/developer retention terms.', 'nim'),
+    ...(['groq', 'together', 'fireworks', 'deepinfra', 'hyperbolic', 'vultr', 'scaleway'] as const)
+      .map(preset => create(preset, null)),
+  ];
+  const custom = create('openai', 'ZDR verified by our operator', 'custom-opt-in');
+  const unrelated = create('custom', null);
+  store.close();
+  store = open();
+  for (const row of defaults) {
+    const current = PROVIDER_PRESETS.find(p => p.preset === row.preset)!;
+    assert.deepEqual(store.getProvider(row.id)?.dataPolicy, current.dataPolicy, row.slug);
+  }
+  for (const row of [custom, unrelated]) assert.deepEqual(store.getProvider(row.id)?.dataPolicy, row.dataPolicy);
+  const optIn = create('anthropic', null, 'manual-opt-in');
+  store.close();
+  store = open();
+  assert.deepEqual(store.getProvider(optIn.id)?.dataPolicy, optIn.dataPolicy);
 });
 
 it('limits default ZDR claims to documented policies and classifies RunComputer as paid', () => {
@@ -4155,14 +4356,46 @@ it('upserts CLIProxyAPI by provider and external ID or email, inheriting subscri
     assert.equal(byId.accountId, accountId);
     const updated = store.getAccount(accountId)!;
     assert.equal(updated.apiKey, 'new');
-    assert.equal(updated.enabled, true);
+    assert.equal(updated.enabled, false);
     assert.equal(updated.tokenExpiresAt, expires);
+    const other = await submit(family, { access_token: 'other', account_id: 'id2', email });
+    assert.notEqual(other.accountId, accountId);
+    const emailOnly = await submit(family, { access_token: 'email', email });
+    assert.equal(store.getAccount(emailOnly.accountId)?.externalAccountId, null);
     const byEmail = await submit(family, { access_token: 'final', email: email.toUpperCase() });
-    assert.equal(byEmail.accountId, accountId);
-    assert.equal(store.getAccount(accountId)?.apiKey, 'final');
-    assert.deepEqual(store.getSubscriptionGroup(groupId)?.accountIds, [accountId]);
+    assert.equal(byEmail.accountId, emailOnly.accountId);
+    assert.equal(store.getAccount(byEmail.accountId)?.apiKey, 'final');
+    assert.equal(store.getAccount(accountId)?.apiKey, 'new');
+    assert.equal(store.getAccount(other.accountId)?.apiKey, 'other');
+    assert.deepEqual(store.getSubscriptionGroup(groupId)?.accountIds, [accountId, other.accountId, emailOnly.accountId]);
+    if (family !== 'gpt') continue;
+    for (const externalAccountId of [null, 'id3']) {
+      const accountEmail = 'key@example.org';
+      const key = store.createAccount({
+        label: 'API key', providerId: provider.id, authType: 'api-key', accountEmail, externalAccountId, apiKey: 'keep',
+      });
+      const oauth = await submit(family, { access_token: 'oauth', account_id: externalAccountId, email: accountEmail });
+      assert.notEqual(oauth.accountId, key.id);
+      assert.equal(store.getAccount(oauth.accountId)?.authType, 'oauth-sub');
+      assert.equal(store.getAccount(oauth.accountId)?.externalAccountId, externalAccountId);
+      assert.equal(store.getAccount(key.id)?.apiKey, 'keep');
+    }
   }
-  assert.equal(store.listAccounts().length, 6);
+});
+
+it('rejects missing or blank SSH private keys before creating a tunnel or egress', async t => {
+  const { app, store, close } = await createRouterApp({ dbPath: ':memory:', seedDefaults: false });
+  t.after(close);
+  for (const auth of [{}, { privateKey: '' }, { authMethod: 'key', privateKey: '  \n ' }]) {
+    const result = await app.inject({
+      method: 'POST', url: '/api/ssh-tunnels',
+      payload: { name: 'Test', host: '203.0.113.7', username: 'relay', ...auth },
+    });
+    assert.equal(result.statusCode, 400);
+    assert.match(result.payload, /private key/i);
+  }
+  assert.equal(store.listSshTunnelRecords().length, 0);
+  assert.equal(store.listEgressProfiles().length, 0);
 });
 
 it('cleans up failed serialized SSH operations without unhandled rejections', async t => {

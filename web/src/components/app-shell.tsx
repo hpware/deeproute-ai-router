@@ -15,6 +15,7 @@ import {
   SplitIcon,
   SquareTerminalIcon,
   SunIcon,
+  TriangleAlertIcon,
   UnplugIcon,
   type LucideIcon,
 } from 'lucide-react';
@@ -23,8 +24,9 @@ import { useRouterData } from '@/components/router-data';
 import { Button } from '@/components/ui/button';
 import { DialogOverlay } from '@/components/ui/dialog';
 import { Hint } from '@/components/ui/tooltip';
+import { discardSafetyDraft, useSafetyDraft } from '@/hooks/use-safety-draft';
 import type { Theme } from '@/hooks/use-theme';
-import { formatDuration } from '@/lib/format';
+import { formatDuration, plural } from '@/lib/format';
 import { cn } from '@/lib/utils';
 
 const NAV: Array<{ path: string; label: string; icon: LucideIcon; also?: string }> = [
@@ -52,6 +54,7 @@ export function AppShell({
   children: ReactNode;
 }) {
   const { health, overview } = useRouterData();
+  const unsavedLimits = useSafetyDraft().changed.length;
   const [collapsed, setCollapsed] = useState(() => {
     try {
       return localStorage.getItem(COLLAPSE_KEY) === 'collapsed';
@@ -62,6 +65,14 @@ export function AppShell({
   const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => setMenuOpen(false), [path]);
+
+  // Moving between pages keeps the draft, closing the tab doesn't.
+  useEffect(() => {
+    if (unsavedLimits === 0) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsavedLimits]);
 
   const toggleCollapsed = () => {
     setCollapsed(!collapsed);
@@ -127,6 +138,25 @@ export function AppShell({
             Every new request gets a 503.
           </Banner>
         )}
+        {unsavedLimits > 0 && path !== 'safety' && (
+          <Banner
+            tone="warning"
+            icon={TriangleAlertIcon}
+            title="Your safety limits aren’t saved."
+            action={
+              <div className="flex gap-2">
+                <Button variant="outline" size="sm" onClick={discardSafetyDraft}>
+                  Discard
+                </Button>
+                <Button size="sm" asChild>
+                  <a href="#/safety">Review</a>
+                </Button>
+              </div>
+            }
+          >
+            {plural(unsavedLimits, 'change')} kept. The old limits apply until you save.
+          </Banner>
+        )}
 
         <main className="mx-auto grid w-full max-w-[88rem] min-w-0 content-start gap-5 p-4 sm:p-6 lg:p-8 [&>*]:min-w-0">
           {children}
@@ -139,20 +169,25 @@ export function AppShell({
 function Banner({
   icon: Icon,
   title,
+  tone = 'critical',
   action,
   children,
 }: {
   icon: LucideIcon;
   title: string;
+  tone?: 'critical' | 'warning';
   action?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <div
       role="alert"
-      className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-critical/40 bg-critical/12 px-4 py-2.5 text-sm sm:px-6 lg:px-8"
+      className={cn(
+        'flex flex-wrap items-center gap-x-3 gap-y-2 border-b px-4 py-2.5 text-sm sm:px-6 lg:px-8',
+        tone === 'critical' ? 'border-critical/40 bg-critical/12' : 'border-warning/40 bg-warning/12'
+      )}
     >
-      <Icon className="size-4 shrink-0 text-critical" />
+      <Icon className={cn('size-4 shrink-0', tone === 'critical' ? 'text-critical' : 'text-warning')} />
       <p className="mr-auto">
         <span className="font-medium">{title}</span> {children}
       </p>

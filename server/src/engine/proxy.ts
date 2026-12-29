@@ -18,6 +18,10 @@ interface UsageMetrics {
   totalTokens: number;
 }
 
+type AttemptOutcome =
+  | { handled: true; ok: boolean }
+  | { handled: false; statusCode: number; errorMessage: string; retryAfterHeader?: string };
+
 function estimateTokensFromText(text: string): number {
   if (!text) return 0;
   return Math.max(1, Math.ceil(text.length / 4));
@@ -227,11 +231,13 @@ export class ProxyExecutor {
     const skippedReasons: string[] = [];
     const candidates = this.router.selectCandidates(vapi, requestedModel, Date.now(), sessionKey, skippedReasons);
     if (candidates.length === 0) {
+      const routeName = `Virtual API "${vapi.name}" (${vapi.slug})`;
+      const message = skippedReasons.length
+        ? `No available upstream accounts for ${routeName}.`
+        : `No enabled upstream accounts configured for ${routeName}. Add an account in the DeepRoute dashboard.`;
       reply.status(503).send({
         error: {
-          message: skippedReasons.length
-            ? `No available upstream accounts for Virtual API "${vapi.name}" (${vapi.slug}).`
-            : `No enabled upstream accounts configured for Virtual API "${vapi.name}" (${vapi.slug}). Add an account in the DeepRoute dashboard.`,
+          message: skippedReasons.length === 1 ? `${message} ${skippedReasons[0]}` : message,
           ...(skippedReasons.length ? { details: skippedReasons } : {}),
           type: 'service_unavailable',
           code: 'no_upstreams',
@@ -252,6 +258,7 @@ export class ProxyExecutor {
         ? 'max_completion_tokens' : 'max_tokens';
     const requested = rawBody[limitField];
     const requestedMax = typeof requested === 'number' && requested > 0 ? requested : 0;
+    const n = Math.max(1, Math.min(128, Math.floor(Number(rawBody.n) || 1)));
 
     for (const candidate of candidates) {
       if (reply.raw.destroyed || reply.raw.headersSent) return;
@@ -263,12 +270,20 @@ export class ProxyExecutor {
         vapi.limits.maxTokensPerRequest,
         globalConfig.maxTokensClamp,
       ].filter(n => n > 0);
-      const effectiveClamp = clamps.length ? Math.min(...clamps) : 0;
-      const outputEstimate = endpointPath === '/embeddings' ? 0
-        : Math.min(requestedMax || effectiveClamp || 512, effectiveClamp || 2048);
-      const tokens = Math.max(1, promptEstimate + Math.ceil(outputEstimate));
-      const retry = attemptsMade > 0;
       const now = Date.now();
+      const effectiveClamp = clamps.length ? Math.min(...clamps) : Infinity;
+      let outputLimit = 0;
+      if (endpointPath !== '/embeddings') {
+        if (requestedMax) {
+          outputLimit = Math.min(requestedMax, effectiveClamp);
+        } else {
+          const budget = this.limiter.remainingTokenBudget(globalConfig, vapi, candidate.provider, candidate.account, now);
+          const feasible = Math.max(1, Math.floor((budget - promptEstimate) / n));
+          outputLimit = Math.min(feasible, Number.isFinite(effectiveClamp) ? effectiveClamp : 512);
+        }
+      }
+      const tokens = Math.max(1, promptEstimate + Math.ceil(outputLimit) * n);
+      const retry = attemptsMade > 0;
       // Check and reserve synchronously, before yielding to any other admission.
       const clientChecks = [
         this.limiter.checkGlobal(globalConfig, now, tokens, retry),
@@ -329,10 +344,11 @@ export class ProxyExecutor {
           requestId,
           vapi,
           candidate: activeCandidate,
-          effectiveClamp,
+          outputLimit,
+          n,
           limitField,
           endpointPath,
-          incomingHeaders: request.headers,
+          request,
           sessionKey,
           rawBody,
           serialized,
@@ -446,10 +462,11 @@ export class ProxyExecutor {
     requestId: string;
     vapi: VirtualApi;
     candidate: RouteCandidate;
-    effectiveClamp: number;
+    outputLimit: number;
+    n: number;
     limitField: string;
     endpointPath: string;
-    incomingHeaders: FastifyRequest['headers'];
+    request: FastifyRequest;
     sessionKey: string | null;
     rawBody: Record<string, unknown>;
     serialized?: string;
@@ -460,16 +477,13 @@ export class ProxyExecutor {
     reply: FastifyReply;
     globalConfig: ReturnType<RouterDatabase['getGlobalConfig']>;
     startedAt: number;
-  }): Promise<
-    | { handled: true; ok: boolean }
-    | { handled: false; statusCode: number; errorMessage: string; retryAfterHeader?: string }
-  > {
+  }): Promise<AttemptOutcome> {
     const {
       requestId,
       vapi,
       candidate,
       endpointPath,
-      incomingHeaders,
+      request,
       sessionKey,
       rawBody,
       requestedModel,
@@ -487,15 +501,14 @@ export class ProxyExecutor {
       model: candidate.upstreamModel,
     };
 
-    const { effectiveClamp, limitField } = params;
-    if (effectiveClamp > 0 && endpointPath !== '/embeddings') {
-      const limit = upstreamBody[limitField];
-      if (typeof limit !== 'number' || limit > effectiveClamp || limit <= 0) {
-        upstreamBody[limitField] = effectiveClamp;
-      }
+    const incomingHeaders = request.headers;
+    const { outputLimit, limitField, n } = params;
+    if (outputLimit > 0) {
+      upstreamBody[limitField] = outputLimit;
+      if (rawBody.n !== undefined) upstreamBody.n = n;
       // Some clients send both chat limit fields.
-      if (typeof upstreamBody.max_tokens === 'number' && upstreamBody.max_tokens > effectiveClamp) {
-        upstreamBody.max_tokens = effectiveClamp;
+      if (typeof upstreamBody.max_tokens === 'number' && upstreamBody.max_tokens > outputLimit) {
+        upstreamBody.max_tokens = outputLimit;
       }
     }
 
@@ -513,6 +526,7 @@ export class ProxyExecutor {
     // Only reuse the size-check serialization when this attempt changed nothing.
     const unchanged =
       upstreamBody.model === rawBody.model &&
+      upstreamBody.n === rawBody.n &&
       upstreamBody.max_tokens === rawBody.max_tokens &&
       upstreamBody.max_completion_tokens === rawBody.max_completion_tokens &&
       upstreamBody.max_output_tokens === rawBody.max_output_tokens &&
@@ -600,25 +614,61 @@ export class ProxyExecutor {
     const attemptStart = Date.now();
     const failureGen = this.limiter.failureGeneration(candidate.account.id);
 
-    return new Promise((resolve, reject) => {
+    return new Promise<AttemptOutcome>((resolve, reject) => {
+      let detachClientListeners: (() => void) | undefined;
+      let clientAborted = false;
+      let ttftMs: number | null = null;
+      const logStream = (statusCode: number, usage: UsageMetrics, error?: Error) => {
+        this.telemetry.record({
+          requestId,
+          timestamp: new Date().toISOString(),
+          virtualApiId: vapi.id,
+          virtualApiSlug: vapi.slug,
+          providerId: candidate.provider.id,
+          providerName: candidate.provider.name,
+          accountId: candidate.account.id,
+          accountLabel: candidate.account.label,
+          egressProfileId: candidate.egressProfile?.id ?? 'egress_direct',
+          egressName: candidate.egressProfile?.name ?? 'Direct (Host IP)',
+          requestedModel,
+          upstreamModel: candidate.upstreamModel,
+          statusCode,
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          totalTokens: usage.totalTokens,
+          latencyMs: Date.now() - startedAt,
+          ttftMs,
+          stream: true,
+          attempts: attemptsMade,
+          failoverReason: skippedReasons.length > 0 ? skippedReasons.join(', ') : null,
+          errorMessage: error?.message ?? null,
+          isLocal: candidate.provider.isLocal,
+        });
+      };
       let settled = false;
       let responseCommitted = false;
       let finishStream: (error?: Error) => void;
-      const fail = (error: Error) => {
-        if (settled) return;
+      const settle = () => {
+        if (settled) return false;
         settled = true;
         clearTimeout(ttftTimer);
         clearTimeout(totalTimer);
+        detachClientListeners?.();
+        return true;
+      };
+      const fail = (error: Error) => {
+        if (!settle()) return;
         req.destroy();
         if (responseCommitted) {
           finishStream(error);
+          resolve({ handled: true, ok: false });
+        } else if (clientAborted) {
+          logStream(499, { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, error);
           resolve({ handled: true, ok: false });
         } else {
           reject(error);
         }
       };
-      let ttftMs: number | null = null;
-
       const req = transport.request(
         targetUrl,
         {
@@ -637,7 +687,6 @@ export class ProxyExecutor {
           });
           upstreamRes.on('error', fail);
           upstreamRes.once('aborted', () => fail(new Error('Upstream response aborted')));
-          upstreamRes.once('end', () => clearTimeout(ttftTimer));
           const statusCode = upstreamRes.statusCode ?? 502;
           if (statusCode === 429 && isOpenCodeGo) {
             this.quotaMonitor?.notifyRateLimited(candidate.account.id);
@@ -660,8 +709,7 @@ export class ProxyExecutor {
               }
             });
             upstreamRes.on('end', () => {
-              if (settled) return;
-              clearTimeout(totalTimer);
+              if (!settle()) return;
               const fullBuf = Buffer.concat(errChunks);
               const errText = fullBuf.toString('utf8');
               if (statusCode === 400 && !isModelUnavailable400(errText)) {
@@ -708,21 +756,15 @@ export class ProxyExecutor {
                 reply.header('x-deeproute-attempts', String(attemptsMade));
                 reply.header('x-deeproute-model', safeHeaderValue(candidate.upstreamModel));
                 reply.send(fullBuf);
-                if (!settled) {
-                  settled = true;
-                  resolve({ handled: true, ok: false });
-                }
+                resolve({ handled: true, ok: false });
                 return;
               }
-              if (!settled) {
-                settled = true;
-                resolve({
-                  handled: false,
-                  statusCode,
-                  retryAfterHeader,
-                  errorMessage: errText.slice(0, 500) || `Upstream returned HTTP ${statusCode}`,
-                });
-              }
+              resolve({
+                handled: false,
+                statusCode,
+                retryAfterHeader,
+                errorMessage: errText.slice(0, 500) || `Upstream returned HTTP ${statusCode}`,
+              });
             });
             return;
           }
@@ -759,10 +801,6 @@ export class ProxyExecutor {
                 ...responseHeaders,
               });
               responseCommitted = true;
-              reply.raw.once('error', fail);
-              reply.raw.once('close', () => {
-                if (!settled) fail(new Error('Client closed SSE stream'));
-              });
             };
             const resume = () => upstreamRes.resume();
 
@@ -829,12 +867,11 @@ export class ProxyExecutor {
                       totalTokens: Number(parsed.response.usage.total_tokens ?? pt + ct),
                     };
                   }
-                  const choice = parsed.choices?.[0];
-                  if (choice?.delta?.content) streamedChars += choice.delta.content.length;
-                  if (choice?.delta?.reasoning_content) {
-                    streamedChars += choice.delta.reasoning_content.length;
+                  for (const choice of parsed.choices ?? []) {
+                    if (choice.delta?.content) streamedChars += choice.delta.content.length;
+                    if (choice.delta?.reasoning_content) streamedChars += choice.delta.reasoning_content.length;
+                    if (choice.text) streamedChars += choice.text.length;
                   }
-                  if (choice?.text) streamedChars += choice.text.length;
                   if (parsed.delta?.text) streamedChars += parsed.delta.text.length;
                   if (parsed.delta?.thinking) streamedChars += parsed.delta.thinking.length;
                 } catch {
@@ -856,42 +893,18 @@ export class ProxyExecutor {
               }
               if (error) {
                 this.limiter.recordUsage(vapi.id, candidate.account.id, usage.totalTokens, candidate.provider.id);
-                this.limiter.recordFailure(candidate.account.id, globalConfig, { errorMessage: error.message });
+                if (!clientAborted) {
+                  this.limiter.recordFailure(candidate.account.id, globalConfig, { errorMessage: error.message });
+                }
               } else {
                 this.limiter.recordSuccess(
                   vapi.id, candidate.account.id, usage.totalTokens, totalLatency, candidate.provider.id, failureGen
                 );
               }
-              this.telemetry.record({
-                requestId,
-                timestamp: new Date().toISOString(),
-                virtualApiId: vapi.id,
-                virtualApiSlug: vapi.slug,
-                providerId: candidate.provider.id,
-                providerName: candidate.provider.name,
-                accountId: candidate.account.id,
-                accountLabel: candidate.account.label,
-                egressProfileId: candidate.egressProfile?.id ?? 'egress_direct',
-                egressName,
-                requestedModel,
-                upstreamModel: candidate.upstreamModel,
-                statusCode: error ? 502 : statusCode,
-                promptTokens: usage.promptTokens,
-                completionTokens: usage.completionTokens,
-                totalTokens: usage.totalTokens,
-                latencyMs: totalLatency,
-                ttftMs,
-                stream: true,
-                attempts: attemptsMade,
-                failoverReason: skippedReasons.length > 0 ? skippedReasons.join(', ') : null,
-                errorMessage: error?.message ?? null,
-                isLocal: candidate.provider.isLocal,
-              });
+              logStream(clientAborted ? 499 : error ? 502 : statusCode, usage, error);
             };
             upstreamRes.on('end', () => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(totalTimer);
+              if (!settle()) return;
               commit();
               finishStream();
               resolve({ handled: true, ok: true });
@@ -906,8 +919,7 @@ export class ProxyExecutor {
           });
 
           upstreamRes.on('end', () => {
-            if (settled) return;
-            clearTimeout(totalTimer);
+            if (!settle()) return;
             const rawText = (chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)).toString('utf8');
             const totalLatency = Date.now() - startedAt;
 
@@ -947,9 +959,8 @@ export class ProxyExecutor {
                 } else {
                   const pt = estimatePromptTokens(rawBody);
                   const contentText =
-                    (parsed.choices?.[0]?.message?.content ?? '') +
-                    (parsed.choices?.[0]?.message?.reasoning_content ?? '') +
-                    (parsed.choices?.[0]?.text ?? '') +
+                    (parsed.choices?.map(choice => (choice.message?.content ?? '') +
+                      (choice.message?.reasoning_content ?? '') + (choice.text ?? '')).join('') ?? '') +
                     (parsed.content?.map((c) => c.text ?? '').join('') ?? '') +
                     (parsed.output_text ?? '');
                   const ct = estimateTokensFromText(contentText);
@@ -1007,10 +1018,7 @@ export class ProxyExecutor {
               .header('content-type', upstreamRes.headers['content-type'] || 'application/json')
               .send(rawText);
 
-            if (!settled) {
-              settled = true;
-              resolve({ handled: true, ok: statusCode >= 200 && statusCode < 300 });
-            }
+            resolve({ handled: true, ok: statusCode >= 200 && statusCode < 300 });
           });
         }
       );
@@ -1024,6 +1032,23 @@ export class ProxyExecutor {
       }, totalTimeoutMs);
       totalTimer.unref();
       req.on('error', fail);
+      if (isStream) {
+        const abort = () => {
+          if (settled || reply.raw.writableEnded) return;
+          clientAborted = true;
+          fail(new Error('Client closed SSE stream'));
+        };
+        // IncomingMessage also closes after a normally completed POST body.
+        const onRequestClose = () => { if (!request.raw.complete) abort(); };
+        request.raw.once('close', onRequestClose);
+        reply.raw.once('close', abort);
+        reply.raw.once('error', abort);
+        detachClientListeners = () => {
+          request.raw.off('close', onRequestClose);
+          reply.raw.off('close', abort);
+          reply.raw.off('error', abort);
+        };
+      }
       req.end(body);
     });
   }

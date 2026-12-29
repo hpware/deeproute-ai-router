@@ -18,7 +18,7 @@ import {
   WifiOffIcon,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { accountHealth } from '@/components/account-status';
+import { hasRejectedKey } from '@/components/account-status';
 import { AccountTable } from '@/components/account-table';
 import { MODEL_WINDOW } from '@/components/model-picker';
 import { CATEGORY_LABELS } from '@/components/provider-dialog';
@@ -228,6 +228,29 @@ function ProviderBadges({ provider }: { provider: Provider }) {
 
 const hasUsableKey = (accounts: Account[]) => accounts.some((a) => a.enabled && a.hasApiKey);
 
+const rejectedKeyId = (provider: Provider) => `deeproute-key-rejected:${provider.id}`;
+
+/** The router only stores "offline", so keep which sync was refused over its key across reloads. */
+function rememberRejectedSync(provider: Provider): void {
+  try {
+    localStorage.setItem(rejectedKeyId(provider), provider.lastHealthCheckAt ?? '');
+  } catch {
+    // Private mode: it reads "Offline" after a reload.
+  }
+}
+
+/** Tied to the sync's timestamp, so any later sync makes it void. */
+function wasRejectedSync(provider: Provider): boolean {
+  try {
+    return (
+      Boolean(provider.lastHealthCheckAt) &&
+      localStorage.getItem(rejectedKeyId(provider)) === provider.lastHealthCheckAt
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Why the last sync failed, when it did. A key problem is not the provider being down. */
 function connectionProblem(
   provider: Provider,
@@ -236,8 +259,11 @@ function connectionProblem(
 ): 'needs-key' | 'key-rejected' | 'offline' | null {
   if (provider.lastHealthStatus !== 'offline' && state?.phase !== 'failed') return null;
   if (!hasUsableKey(accounts)) return 'needs-key';
-  if (isAuthFailure(state) || accounts.some((a) => accountHealth(a) === 'auth-error')) return 'key-rejected';
-  return 'offline';
+  const rejected =
+    state?.phase === 'failed'
+      ? isAuthFailure(state)
+      : wasRejectedSync(provider) || accounts.some((a) => a.enabled && hasRejectedKey(a));
+  return rejected ? 'key-rejected' : 'offline';
 }
 
 const PROBLEM_BADGE = {
@@ -264,6 +290,11 @@ function SyncStatus({
   const count = provider.discoveredModels.length;
   const checked = provider.lastHealthCheckAt;
   const problem = connectionProblem(provider, accounts, state);
+
+  useEffect(() => {
+    if (isAuthFailure(state)) rememberRejectedSync(provider);
+  }, [state, provider]);
+
   const link = 'rounded-sm text-foreground underline decoration-dotted underline-offset-2 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50';
 
   return (

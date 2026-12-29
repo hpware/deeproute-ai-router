@@ -824,6 +824,9 @@ export function registerAdminRoutes(
         .status(400)
         .send({ error: 'Local SOCKS5 port must be 0 (auto) or between 1024 and 65535.' });
     }
+    if ((parsed.data.authMethod ?? 'key') === 'key' && !parsed.data.privateKey?.trim()) {
+      return reply.status(400).send({ error: 'A private key is required for SSH key authentication.' });
+    }
     const localPort =
       parsed.data.localPort && parsed.data.localPort >= 1024
         ? parsed.data.localPort
@@ -1436,12 +1439,12 @@ export function registerAdminRoutes(
               ? raw.accountId.trim()
               : null;
 
-        const existing = store.findImportAccount(providerId, chatGptAccountId, email);
+        const authType = detectedFamily === 'gpt' || detectedFamily === 'claude' ? 'oauth-sub' : 'api-key';
+        const existing = store.findImportAccount(providerId, authType, chatGptAccountId, email);
         const credentials = {
           apiKey: accessToken,
           tokenExpiresAt,
-          enabled: true,
-          externalAccountId: chatGptAccountId ?? existing?.externalAccountId ?? null,
+          externalAccountId: chatGptAccountId,
           accountEmail: email ?? existing?.accountEmail ?? null,
           customHeaders: {
             ...existing?.customHeaders,
@@ -1452,13 +1455,7 @@ export function registerAdminRoutes(
           ...credentials,
           providerId,
           label,
-          authType:
-            detectedFamily === 'opencode-go' ||
-            detectedFamily === 'opendesign-go' ||
-            detectedFamily === 'vercel-token-pass' ||
-            detectedFamily === 'cloudflare'
-              ? 'api-key'
-              : 'oauth-sub',
+          authType,
           egressProfileId: parsed.data.egressProfileId ?? null,
         });
 

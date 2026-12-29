@@ -357,6 +357,51 @@ export class RouterDatabase {
     this.ensureColumn('virtual_apis', 'privacy_mode', "TEXT NOT NULL DEFAULT 'any'");
     this.ensureColumn('virtual_apis', 'group_ids_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('ssh_tunnels', 'public_key', 'TEXT');
+    this.migrateLegacyZdrDefaults();
+  }
+
+  private migrateLegacyZdrDefaults(): void {
+    this.db.exec('CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY)');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const marker = this.db.prepare('INSERT OR IGNORE INTO migrations (name) VALUES (?)')
+        .run('conservative-zdr-defaults');
+      if (marker.changes) {
+        // Match only the original preset notes (including the separately seeded NVIDIA row).
+        const legacyNotes = new Map<ProviderPreset, string[]>([
+          ['anthropic', ['Anthropic Messages API (/v1/messages). Group multiple Claude subscriptions with fill-first + sticky sessions.']],
+          ['openai', ['OpenAI Chat Completions (/v1/chat/completions) & Responses API (/v1/responses). Group multiple GPT/Codex accounts.']],
+          ['nvidia-nim', [
+            'NVIDIA Build API developer tier — verify current enterprise/developer retention terms.',
+            'NVIDIA developer API — no model training on prompts.',
+          ]],
+          ['groq', ['Groq states it does not train on API customer data.']],
+          ['together', ['Together API does not train on customer prompts by default.']],
+          ['fireworks', ['Fireworks API does not train on customer prompts; low-cost paid DeepSeek spillover.']],
+          ['deepinfra', ['DeepInfra does not log or train on API prompts; pay-as-you-go DeepSeek spillover.']],
+          ['hyperbolic', ['Hyperbolic serverless open-weight inference with free starter trial credit.']],
+          ['vultr', ['Vultr Serverless Inference (OpenAI-compatible); verify current retention terms for free promotional models.']],
+          ['scaleway', ['EU-hosted GDPR serverless inference with 1M free starter tokens; does not train on API traffic.']],
+        ]);
+        const rows = this.db.prepare('SELECT id, data_policy_json FROM providers WHERE preset = ?');
+        const update = this.db.prepare('UPDATE providers SET data_policy_json = ?, updated_at = ? WHERE id = ?');
+        const now = new Date().toISOString();
+        for (const { preset, dataPolicy } of PROVIDER_PRESETS) {
+          const notes = legacyNotes.get(preset);
+          if (!notes) continue;
+          for (const row of rows.all(preset)) {
+            const policy = safeJsonParse<Partial<ProviderDataPolicy>>(row.data_policy_json, {});
+            if (policy?.zeroDataRetention !== true) continue;
+            if (policy.notes != null && !notes.includes(policy.notes)) continue;
+            update.run(JSON.stringify(dataPolicy), now, row.id);
+          }
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -1045,13 +1090,18 @@ export class RouterDatabase {
     return rows.map((r) => this.mapAccountRow(r));
   }
 
-  public findImportAccount(providerId: string, externalId: string | null, email: string | null): AccountRecord | null {
+  public findImportAccount(
+    providerId: string, authType: NonNullable<Account['authType']>, externalId: string | null, email: string | null
+  ): AccountRecord | null {
     if (!externalId && !email) return null;
+    const identity = externalId
+      ? 'external_account_id = ?'
+      : "COALESCE(external_account_id, '') = '' AND account_email = ? COLLATE NOCASE";
     const row = this.db.prepare(
       `SELECT id FROM accounts
-       WHERE provider_id = ? AND (external_account_id = ? OR account_email = ? COLLATE NOCASE)
-       ORDER BY external_account_id = ? DESC, created_at ASC LIMIT 1`
-    ).get(providerId, externalId, email, externalId);
+       WHERE provider_id = ? AND auth_type = ? AND ${identity}
+       ORDER BY created_at ASC LIMIT 1`
+    ).get(providerId, authType, externalId || email);
     return row ? this.getAccount(String(row.id)) : null;
   }
 

@@ -54,7 +54,9 @@ function parseUsage(body: string): UsageWindows {
   }
   const data = payload && typeof payload === 'object' && 'usage' in payload ? payload.usage : payload;
   const parsed = usageSchema.safeParse(data);
-  if (!parsed.success) throw new Error('Invalid OpenCode Go usage response.');
+  if (!parsed.success || windows.every(key => parsed.data[key] === null)) {
+    throw new Error('Invalid OpenCode Go usage response.');
+  }
   return parsed.data;
 }
 
@@ -181,11 +183,13 @@ export class QuotaMonitor {
 
   private async refresh(account: AccountRecord, provider: Provider): Promise<AccountUpstreamQuota | null> {
     let usage: UsageWindows;
+    let previousFetchedAt: string | undefined;
     let error: string | null = null;
     try {
       usage = await this.fetchUsage(account, provider);
     } catch (err) {
       const previous = this.getQuota(account.id, Date.now(), account, provider);
+      previousFetchedAt = previous?.fetchedAt;
       usage = {
         rolling: previous?.rolling ?? null,
         weekly: previous?.weekly ?? null,
@@ -199,7 +203,7 @@ export class QuotaMonitor {
       source: 'opencode-go',
       ...usage,
       ...quotaState(usage, now),
-      fetchedAt: new Date(now).toISOString(),
+      fetchedAt: previousFetchedAt ?? new Date(now).toISOString(),
       error,
     };
     this.cache.set(account.id, { account, baseUrl: provider.baseUrl, quota });

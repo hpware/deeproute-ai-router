@@ -113,6 +113,22 @@ export function matchesGroupModelPatterns(model: string, patterns: string[]): bo
   return patterns.some((pat) => matchesGlobPattern(model, pat));
 }
 
+function groupMatcher(vapi: VirtualApi, groups: Map<string, SubscriptionGroup>) {
+  const specific: SubscriptionGroup[] = [];
+  const catchAll: SubscriptionGroup[] = [];
+  for (const id of vapi.groupIds ?? []) {
+    const group = groups.get(id);
+    if (!group?.enabled) continue;
+    const wildcard = group.modelPatterns.every(p => !p.trim() || p.trim() === '*');
+    (wildcard ? catchAll : specific).push(group);
+  }
+  const matching = (model: string) => {
+    const matches = specific.filter(group => matchesGroupModelPatterns(model, group.modelPatterns));
+    return matches.length ? matches : catchAll;
+  };
+  return { attached: [...specific, ...catchAll], matching };
+}
+
 export class RoutingEngine {
   private readonly readVersion;
   private snapshot?: {
@@ -253,7 +269,7 @@ export class RoutingEngine {
     target: VirtualApiTarget | null,
     account: AccountRecord,
     provider: Provider
-  ): string {
+  ): string | null {
     if (target?.modelOverride) return target.modelOverride;
     if (account.modelOverride) return account.modelOverride;
     if (requestedModel && provider.modelMap[requestedModel]) {
@@ -271,6 +287,9 @@ export class RoutingEngine {
     if (stripped && provider.discoveredModels.includes(stripped)) {
       return stripped;
     }
+    // Catalog enumeration passes an empty request. Omit stale defaults there and
+    // reject real requests that neither the catalog nor an explicit alias covers.
+    if (provider.discoveredModels.length) return requestedModel ? null : '';
     if (isStrictlyNamespacedModel(stripped)) return stripped;
     return provider.defaultModel || stripped || requestedModel;
   }
@@ -369,9 +388,15 @@ export class RoutingEngine {
       if (!account.enabled || (account.tokenExpiresAt && Date.parse(account.tokenExpiresAt) <= nowMs)) return null;
       const provider = providers.get(account.providerId);
       if (!provider || !provider.enabled) return null;
+      const upstreamModel = this.resolveUpstreamModel(requestedModel, target, account, provider);
+      if (upstreamModel === null) return null;
 
       // Enforce data privacy & training lock
       if (!this.providerAllowedByPrivacy(provider, effectivePrivacy)) {
+        const reason = effectivePrivacy === 'zdr-only'
+          ? 'Privacy mode zdr-only requires a local provider or confirmed zero data retention (ZDR) without storage or training.'
+          : 'Privacy mode no-training requires a provider that does not train on your data.';
+        if (skippedReasons && !skippedReasons.includes(reason)) skippedReasons.push(reason);
         return null;
       }
 
@@ -445,7 +470,7 @@ export class RoutingEngine {
         quotaPercent: quota?.maxPercent,
         egressProfile,
         useEgressPool,
-        upstreamModel: this.resolveUpstreamModel(requestedModel, target, account, provider),
+        upstreamModel,
         isFallback,
         offPeakActive,
         groupId: group?.id ?? null,
@@ -463,20 +488,18 @@ export class RoutingEngine {
     const { groups, accounts } = snapshot;
     const build = this.candidateBuilder(snapshot, vapi, '', nowMs);
     const models = new Set<string>();
-    const add = (candidate: RouteCandidate, patterns?: string[]) => {
+    const { attached, matching } = groupMatcher(vapi, groups);
+    const add = (candidate: RouteCandidate, group?: SubscriptionGroup) => {
       const p = candidate.provider;
-      const override = candidate.upstreamModel;
-      for (const id of [override, ...p.discoveredModels, ...Object.keys(p.modelMap), p.defaultModel]) {
-        if (id && (!patterns || matchesGroupModelPatterns(id, patterns))) models.add(id);
+      for (const id of [candidate.upstreamModel, ...p.discoveredModels, ...Object.keys(p.modelMap)]) {
+        if (id && (!group || matching(id).includes(group))) models.add(id);
       }
     };
-    for (const id of vapi.groupIds ?? []) {
-      const group = groups.get(id);
-      if (!group?.enabled) continue;
+    for (const group of attached) {
       for (const member of group.accountIds) {
         const account = accounts.get(member);
         const candidate = account && build(account, null, false);
-        if (candidate) add(candidate, group.modelPatterns);
+        if (candidate) add(candidate, group);
       }
     }
     for (const target of vapi.targets) {
@@ -516,9 +539,7 @@ export class RoutingEngine {
     // 1. Resolve attached Subscription Groups (Claude Subs, GPT Subs, etc.) matching requestedModel
     const groupCandidates: RouteCandidate[] = [];
     const configuredGroupIds = vapi.groupIds ?? [];
-    const attachedGroups = configuredGroupIds
-      .map((id) => groups.get(id))
-      .filter((g): g is SubscriptionGroup => Boolean(g && g.enabled));
+    const matchedGroups = groupMatcher(vapi, groups).matching(requestedModel);
 
     let counterAdvanced = false;
     const advanceRouteCounterOnce = (): number => {
@@ -526,20 +547,7 @@ export class RoutingEngine {
       return this.nextCounter(vapi);
     };
 
-    const isCatchAllGroup = (g: SubscriptionGroup): boolean =>
-      g.modelPatterns.length === 0 ||
-      g.modelPatterns.every((p) => {
-        const t = p.trim();
-        return !t || t === '*';
-      });
-
-    if (attachedGroups.length > 0) {
-      const specificMatches = attachedGroups.filter(
-        (g) => !isCatchAllGroup(g) && matchesGroupModelPatterns(requestedModel, g.modelPatterns)
-      );
-      const catchAllMatches = attachedGroups.filter((g) => isCatchAllGroup(g));
-      const matchedGroups = specificMatches.length > 0 ? specificMatches : catchAllMatches;
-
+    if (matchedGroups.length > 0) {
       for (const grp of matchedGroups) {
         const members: RouteCandidate[] = [];
         for (const accId of grp.accountIds) {

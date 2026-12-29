@@ -1,8 +1,11 @@
 import type {
+  Account,
   AccountRuntimeState,
   CircuitState,
   OffPeakSchedule,
+  Provider,
   RateLimitConfig,
+  VirtualApi,
 } from '@deeproute/shared';
 import type { GlobalSafetyConfig } from '../db/database.js';
 
@@ -43,6 +46,11 @@ interface SecondSlot {
   epochSec: number;
   requests: number;
   tokens: number;
+}
+
+function providerMultiplier(offPeak: OffPeakSchedule | undefined, nowMs: number): number {
+  return offPeak && isOffPeakActive(offPeak, nowMs) && offPeak.offPeakLimitMultiplier > 1
+    ? offPeak.offPeakLimitMultiplier : 1;
 }
 
 class SlidingWindowCounter {
@@ -92,6 +100,12 @@ class SlidingWindowCounter {
     }
     slot.tokens += tokens;
     this.dayTokens += tokens;
+  }
+
+  public remainingTokens(tpm: number, tpd: number, nowMs: number): number {
+    if (!tpm && !tpd) return Infinity;
+    const used = this.snapshot(nowMs);
+    return Math.min(tpm > 0 ? tpm - used.tpm : Infinity, tpd > 0 ? tpd - used.tpd : Infinity);
   }
 
   public snapshot(nowMs = Date.now()): {
@@ -184,6 +198,21 @@ export class SafetyLimiter {
     return h;
   }
 
+  public remainingTokenBudget(
+    config: GlobalSafetyConfig, route: VirtualApi, provider: Provider,
+    account: Pick<Account, 'id' | 'limits'>, nowMs: number
+  ): number {
+    const mult = providerMultiplier(provider.offPeak, nowMs);
+    return Math.min(
+      this.globalCounter.remainingTokens(config.globalTpm, config.globalTpd, nowMs),
+      this.getOrCreateVapiCounter(route.id).remainingTokens(route.limits.tpm, route.limits.tpd, nowMs),
+      this.getOrCreateProviderCounter(provider.id).remainingTokens(
+        Math.floor(provider.limits.tpm * mult), Math.floor(provider.limits.tpd * mult), nowMs
+      ),
+      this.getOrCreateAccountHealth(account.id).counter.remainingTokens(account.limits.tpm, account.limits.tpd, nowMs)
+    );
+  }
+
   public checkGlobal(config: GlobalSafetyConfig, nowMs = Date.now(), tokens = 1, retry = false): LimitCheckResult {
     if (config.globalKillSwitch) {
       return { allowed: false, reason: 'global_kill_switch_enabled' };
@@ -241,10 +270,7 @@ export class SafetyLimiter {
     tokens = 1
   ): LimitCheckResult {
     const snap = this.getOrCreateProviderCounter(providerId).snapshot(nowMs);
-    const mult =
-      offPeak && isOffPeakActive(offPeak, nowMs) && offPeak.offPeakLimitMultiplier > 1
-        ? offPeak.offPeakLimitMultiplier
-        : 1;
+    const mult = providerMultiplier(offPeak, nowMs);
     const scale = (cap: number) => (cap > 0 ? Math.floor(cap * mult) : 0);
 
     if (limits.maxConcurrency > 0 && snap.activeConcurrency >= limits.maxConcurrency) {
@@ -417,13 +443,14 @@ export class SafetyLimiter {
 
     if (opts.statusCode === 429) {
       const retryMs = parseRetryAfterMs(opts.retryAfterHeader) ?? config.rateLimitCooldownMs;
-      h.cooldownUntil = nowMs + Math.max(1000, retryMs);
+      h.cooldownUntil = Math.max(h.cooldownUntil ?? 0, nowMs + Math.max(1000, retryMs));
       return;
     }
 
     // Auth / quota exhaustion: apply longer cooldown so router skips immediately
     if (opts.statusCode === 401 || opts.statusCode === 402 || opts.statusCode === 403) {
-      h.cooldownUntil = nowMs + Math.max(config.rateLimitCooldownMs * 2, 120_000);
+      const cooldownMs = Math.max(config.rateLimitCooldownMs * 2, 120_000);
+      h.cooldownUntil = Math.max(h.cooldownUntil ?? 0, nowMs + cooldownMs);
     }
 
     h.consecutiveFailures += 1;

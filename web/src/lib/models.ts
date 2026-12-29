@@ -6,7 +6,7 @@ import type {
   SubscriptionGroup,
   VirtualApi,
 } from '@deeproute/shared';
-import { attachedGroups, isLockedByOffPeak, resolveLanes, usesAccountPool } from '@/lib/routing';
+import { attachedGroups, isLockedByOffPeak, usesAccountPool } from '@/lib/routing';
 
 /** One group/provider pairing that a request for a model would reach. */
 export interface ModelServer {
@@ -63,7 +63,7 @@ function allowedByPrivacy(provider: Provider, mode: PrivacyMode): boolean {
 
 /** Vendor prefixes the router ties to certain providers even without a fetched model list. */
 function matchesNamespace(id: string, { preset }: Provider): boolean {
-  const lower = id.toLowerCase();
+  const lower = id.toLowerCase().replace(PRIVACY_SUFFIX, '');
   if (lower.startsWith('@cf/')) return preset === 'cloudflare';
   if (lower.startsWith('openrouter/')) return preset === 'openrouter';
   if (lower.endsWith(':free')) {
@@ -76,26 +76,22 @@ function matchesNamespace(id: string, { preset }: Provider): boolean {
   return false;
 }
 
-const isStrictNamespace = (id: string) => /^(@cf\/|openrouter\/)|:free$/i.test(id);
+const isStrictNamespace = (id: string) =>
+  /^(@cf\/|openrouter\/)|:free$/i.test(id.replace(PRIVACY_SUFFIX, ''));
 
-function canServeAsUnmatchedFallback(provider: Provider): boolean {
-  if (provider.discoveredModels.length > 0) return false;
-  return (
-    provider.preset !== 'openai' &&
-    provider.preset !== 'anthropic' &&
-    provider.preset !== 'cloudflare' &&
-    provider.preset !== 'deepseek'
-  );
-}
+/** Stand-ins tried after the providers that do have the model. Single-vendor APIs never are. */
+const canStandIn = ({ preset }: Provider) =>
+  preset !== 'openai' && preset !== 'anthropic' && preset !== 'cloudflare' && preset !== 'deepseek';
 
 interface ProviderCatalog {
   provider: Provider;
   discovered: Set<string>;
 }
 
-/** Whether the provider knows this ID as an alias, its default or a fetched model. */
+/** Whether the provider knows this ID as an alias or a fetched model, or its default if never fetched. */
 function listsModel({ provider, discovered }: ProviderCatalog, id: string): boolean {
-  return Boolean(provider.modelMap[id]) || provider.defaultModel === id || discovered.has(id);
+  if (provider.modelMap[id] || discovered.has(id)) return true;
+  return discovered.size === 0 && provider.defaultModel === id;
 }
 
 function upstreamFor(catalog: ProviderCatalog, id: string, override: string | null): string {
@@ -107,6 +103,7 @@ function upstreamFor(catalog: ProviderCatalog, id: string, override: string | nu
     provider.modelMap[stripped] ||
     (discovered.has(id) && id) ||
     (discovered.has(stripped) && stripped) ||
+    (isStrictNamespace(stripped) && stripped) ||
     provider.defaultModel ||
     stripped ||
     id
@@ -123,12 +120,11 @@ interface Candidate {
   fallbackOnly: boolean;
 }
 
-/** Every ID a client can ask this provider for: fetched models, its default and alias names. */
-function requestableIds(provider: Provider): string[] {
+/** Every ID a client can ask this provider for: alias names, plus fetched models or else its default. */
+function requestableIds({ discoveredModels, defaultModel, modelMap }: Provider): string[] {
   return [
-    ...provider.discoveredModels,
-    ...(provider.defaultModel ? [provider.defaultModel] : []),
-    ...Object.keys(provider.modelMap),
+    ...(discoveredModels.length > 0 ? discoveredModels : [defaultModel]),
+    ...Object.keys(modelMap),
   ];
 }
 
@@ -203,34 +199,39 @@ export function buildRouteModels(
   const liveGroups = attachedGroups(route, groups)
     .filter((g) => g.enabled)
     .map((group) => {
-      const specificPatterns = group.modelPatterns
-        .map((p) => p.trim())
-        .filter((p) => p.length > 0 && p !== '*');
-      const isCatchAll =
-        group.modelPatterns.length === 0 || group.modelPatterns.some((p) => p.trim() === '*');
       return {
         group,
-        specificPatterns: specificPatterns.map(globToRegExp),
-        isCatchAll,
+        patterns: group.modelPatterns.map(globToRegExp),
+        isCatchAll: group.modelPatterns.every((p) => !p.trim() || p.trim() === '*'),
         members: group.accountIds.flatMap((id) => toCandidate(accountById.get(id), { group })),
       };
     });
 
-  const targetByAccount = new Map(route.targets.map((t) => [t.accountId, t]));
-  const pool = usesAccountPool(route, groups)
-    ? resolveLanes(route.targets, accounts, providers, egress, now).flatMap((lane) =>
-        toCandidate(lane.account, {
-          fallbackOnly: lane.fallbackOnly,
-          override: targetByAccount.get(lane.account.id)?.modelOverride,
-        })
-      )
-    : [];
+  // With no targets and no groups, every cloud account is in, or the local ones when no cloud one fits.
+  const implicit = usesAccountPool(route, groups) && route.targets.length === 0;
+  const cloudFirst = (list: Candidate[]): Candidate[] => {
+    const cloud = implicit ? list.filter((c) => !c.catalog.provider.isLocal) : [];
+    return cloud.length > 0 ? cloud : list;
+  };
+  const pool = implicit
+    ? accounts.flatMap((a) => toCandidate(a))
+    : [...route.targets]
+        .sort((a, b) => a.order - b.order)
+        .flatMap(({ accountId, fallbackOnly, modelOverride }) =>
+          toCandidate(accountById.get(accountId), { fallbackOnly, override: modelOverride })
+        );
   const primary = pool.filter((c) => !c.fallbackOnly);
-  if (route.strategy === 'priority-failover') {
-    primary.sort((a, b) => a.account.priority - b.account.priority);
-  } else if (route.strategy === 'local-first') {
-    primary.sort((a, b) => Number(b.catalog.provider.isLocal) - Number(a.catalog.provider.isLocal));
-  }
+  const inStrategyOrder = (list: Candidate[]): Candidate[] => {
+    if (route.strategy === 'priority-failover') {
+      return [...list].sort((a, b) => a.account.priority - b.account.priority);
+    }
+    if (route.strategy === 'local-first') {
+      return [...list].sort(
+        (a, b) => Number(b.catalog.provider.isLocal) - Number(a.catalog.provider.isLocal)
+      );
+    }
+    return list;
+  };
   const spill = [
     ...pool.filter((c) => c.fallbackOnly),
     ...(route.fallbackToLocal
@@ -246,30 +247,31 @@ export function buildRouteModels(
     const stripped = id.replace(PRIVACY_SUFFIX, '');
     const mode: PrivacyMode =
       route.privacyMode === 'any' && /-(no-train|private)$/i.test(id) ? 'no-training' : route.privacyMode;
-    const allowed = (c: Candidate) => allowedByPrivacy(c.catalog.provider, mode);
-
     const lower = id.toLowerCase();
-    const specific = liveGroups.filter((g) => g.specificPatterns.some((p) => p.test(lower)));
+    const specific = liveGroups.filter((g) => !g.isCatchAll && g.patterns.some((p) => p.test(lower)));
     const matchedGroups = specific.length > 0 ? specific : liveGroups.filter((g) => g.isCatchAll);
 
     const lists = (c: Candidate) => listsModel(c.catalog, id) || listsModel(c.catalog, stripped);
-    let active = primary.filter(allowed);
-    let unmatched: Candidate[] = [];
-    if (active.length > 0) {
-      const matched = active.filter(
-        (c) => c.override !== null || lists(c) || matchesNamespace(id, c.catalog.provider)
-      );
-      if (matched.length > 0 && matched.length < active.length) {
-        if (!isStrictNamespace(id)) {
-          unmatched = active.filter(
-            (c) => !matched.includes(c) && canServeAsUnmatchedFallback(c.catalog.provider)
-          );
-        }
-        active = matched;
-      } else if (matched.length === 0 && isStrictNamespace(id)) {
-        active = [];
-      }
-    }
+    const knows = (c: Candidate) => c.override !== null || lists(c);
+    // A fetched list without the model rules the provider out, even as a stand-in.
+    const allowed = (c: Candidate) =>
+      allowedByPrivacy(c.catalog.provider, mode) && (knows(c) || c.catalog.discovered.size === 0);
+    const strict = isStrictNamespace(id);
+
+    // Whoever knows the exact ID beats a vendor prefix guess, across the groups and the pool alike.
+    // Only when nobody matches either way does everyone get it, unless the prefix names its vendor.
+    const grouped = matchedGroups.flatMap((g) => g.members).filter(allowed);
+    const pooled = cloudFirst(primary.filter(allowed));
+    const everyone = [...grouped, ...pooled];
+    const matches = everyone.some(knows)
+      ? knows
+      : (c: Candidate) => matchesNamespace(id, c.catalog.provider);
+    const anyMatch = everyone.some(matches);
+    const takes = (c: Candidate) => matches(c) || (!anyMatch && !strict);
+    const standIns = strict
+      ? []
+      : everyone.filter((c) => !takes(c) && canStandIn(c.catalog.provider));
+    const lastResort = spill.filter((c) => allowed(c) && (!strict || knows(c)));
 
     const servers = new Map<string, ModelServer>();
     const seen = new Set<string>();
@@ -302,15 +304,16 @@ export function buildRouteModels(
         });
       }
     };
-    for (const g of matchedGroups) for (const c of g.members) if (allowed(c)) add(c, false);
-    for (const c of active) add(c, false);
-    for (const c of [...unmatched, ...spill]) if (allowed(c)) add(c, true);
+    for (const c of [...grouped.filter(takes), ...inStrategyOrder(pooled.filter(takes))]) add(c, false);
+    for (const c of [...standIns, ...lastResort]) add(c, true);
     return [...servers.values()];
   };
 
-  const inRotation = [...liveGroups.flatMap((g) => g.members), ...primary].filter((c) =>
-    allowedByPrivacy(c.catalog.provider, route.privacyMode)
-  );
+  const privateEnough = (c: Candidate) => allowedByPrivacy(c.catalog.provider, route.privacyMode);
+  const inRotation = [
+    ...liveGroups.flatMap((g) => g.members).filter(privateEnough),
+    ...cloudFirst(primary.filter(privateEnough)),
+  ];
   const firstOverride = inRotation[0]?.override ?? null;
   const forcedOverride = inRotation.every((c) => c.override === firstOverride) ? firstOverride : null;
 
