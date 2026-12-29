@@ -774,7 +774,7 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
   {
     preset: 'pollinations',
     name: 'Pollinations',
-    category: 'deepseek-free',
+    category: 'cloud-api',
     baseUrl: 'https://gen.pollinations.ai/v1',
     defaultModel: 'deepseek/deepseek-v4.1-flash-1017',
     modelMap: {
@@ -782,20 +782,20 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
     },
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 20, rpd: 2_000 },
+    limits: { rpm: 20, rpd: 2_000, maxConcurrency: 5 },
     // https://enter.pollinations.ai/help
     tierPresets: [
       {
-        id: 'free',
-        label: 'Free models (Quest / Paid balance)',
-        summary: '20 RPM and 2,000 requests per rolling 24 hours across keys. Requires an eligible positive balance.',
-        category: 'deepseek-free',
-        limits: { rpm: 20, rpd: 2_000 },
+        id: 'quest-balance',
+        label: 'Quest credits (no paid top-up)',
+        summary: 'Requires grinding $0.25–$1 Quests (no standing free quota); 20 RPM, 2,000 RPD, 5 concurrent max. Cannot pay for paid-only models.',
+        category: 'cloud-api',
+        limits: { rpm: 20, rpd: 2_000, maxConcurrency: 5 },
       },
       {
         id: 'paid',
-        label: 'Paid models',
-        summary: 'Usage draws from your balance at model-specific rates.',
+        label: 'Paid balance ($2+ credit pack)',
+        summary: 'Removes the 5-concurrent cap and unlocks paid-only models from your topped-up balance.',
         category: 'cloud-api',
         limits: {},
       },
@@ -804,10 +804,10 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
       storesData: true,
       trainsOnData: false,
       zeroDataRetention: false,
-      notes: 'Pollinations Quest Pollen tier; treat community gateway as non-ZDR.',
+      notes: 'Pollinations requires Quest credits or a $2+ paid balance (no standing free tier); treat as non-ZDR.',
     },
     notes:
-      'Pollinations AI gateway (Quest Pollen). Maps deepseek-v4.1-flash -> deepseek/deepseek-v4.1-flash-1017.',
+      'Pollinations gateway — requires Quest credits ($0.25–$1 tasks) or a $2+ paid pack (no standing free quota).',
   },
   {
     preset: 'orcarouter',
@@ -1240,28 +1240,28 @@ export const PROVIDER_PRESETS: ProviderPresetDefinition[] = [
   {
     preset: 'sambanova',
     name: 'SambaNova Cloud',
-    category: 'deepseek-free',
+    category: 'cloud-api',
     baseUrl: 'https://api.sambanova.ai/v1',
     defaultModel: '',
     modelMap: {},
     defaultHeaders: {},
     isLocal: false,
-    limits: { rpm: 20, rpd: 20, tpd: 200_000 },
+    limits: { rpm: 60, tpd: 20_000_000 },
     // https://docs.sambanova.ai/docs/en/models/rate-limits
     tierPresets: [
-      {
-        id: 'free',
-        label: 'Free tier',
-        summary: 'Legacy limits only. SambaCloud now requires a linked payment method and purchased credits.',
-        category: 'deepseek-free',
-        limits: { rpm: 20, rpd: 20, tpd: 200_000 },
-      },
       {
         id: 'developer',
         label: 'Developer tier (card linked)',
         summary: '60 RPM per model and 20M tokens/day across models. Requires a card and credits. Daily request limits also apply.',
         category: 'cloud-api',
         limits: { rpm: 60, tpd: 20_000_000 },
+      },
+      {
+        id: 'free',
+        label: 'Legacy free tier (retired)',
+        summary: 'Legacy limits only (20 RPM · 20 RPD · 200k TPD). SambaCloud now requires a linked payment method and purchased credits.',
+        category: 'cloud-api',
+        limits: { rpm: 20, rpd: 20, tpd: 200_000 },
       },
     ],
     dataPolicy: {
