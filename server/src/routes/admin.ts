@@ -560,6 +560,7 @@ export function registerAdminRoutes(
 
   app.post('/api/models/refresh', async (req, reply) => {
     const { signal, cleanup } = withClientAbort(req, reply);
+    const opSignal = AbortSignal.any([signal, egress.signal]);
     try {
       const providers = store.listProviders().filter((p) => p.enabled);
       const results: LocalDiscoveryResult[] = [];
@@ -567,9 +568,9 @@ export function registerAdminRoutes(
       const concurrency = 4;
       let idx = 0;
       const workers = Array.from({ length: Math.min(concurrency, providers.length) }, async () => {
-        while (idx < providers.length && !signal.aborted) {
+        while (idx < providers.length && !opSignal.aborted) {
           const prov = providers[idx++]!;
-          results.push(await discoverLocalModels(store, prov, egress, signal));
+          results.push(await discoverLocalModels(store, prov, egress, opSignal));
         }
       });
       await Promise.all(workers);

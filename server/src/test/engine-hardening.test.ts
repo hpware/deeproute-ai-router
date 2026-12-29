@@ -914,3 +914,72 @@ it('leads 503 with cooldown when a skipped provider lists the model, and returns
   assert.equal(log?.statusCode, 429);
   assert.equal(log?.failoverReason, null);
 });
+
+it('stops bulk quota polling and bulk model refresh immediately on egress teardown without scheduling a 5th item', async t => {
+  const { app, store, egress, provider, first, quota } = await fixture(t);
+  const sockets = new Set<net.Socket>();
+  let totalConnections = 0;
+  let onFourth: (() => void) | null = null;
+  const proxy = net.createServer(socket => {
+    totalConnections++;
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    socket.resume();
+    if (totalConnections === 4 && onFourth) {
+      onFourth();
+      onFourth = null;
+    }
+  });
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    proxy.close();
+  });
+  const port = (proxy.address() as net.AddressInfo).port;
+  const exit = store.createEgressProfile({
+    name: 'bulk-silent-proxy',
+    kind: 'http-proxy',
+    proxyUrl: `http://127.0.0.1:${port}`,
+    enabled: true,
+  });
+
+  // 1. Bulk quota polling with 5 accounts (batch size 4)
+  store.updateProvider(provider.id, { preset: 'opencode-go', baseUrl: 'https://127.0.0.1:8443/v1' });
+  store.updateAccount(first.id, { egressProfileId: exit.id });
+  for (let i = 2; i <= 5; i++) {
+    store.createAccount({ providerId: provider.id, label: `q${i}`, apiKey: `k${i}`, egressProfileId: exit.id });
+  }
+  const fourQuota = new Promise<void>(resolve => { onFourth = resolve; });
+  const quotaPromise = quota.refreshAll();
+  await fourQuota;
+  egress.destroyAll();
+  const started = Date.now();
+  await quotaPromise;
+  assert.ok(Date.now() - started < 1500);
+  assert.equal(totalConnections, 4);
+  await Promise.all([...sockets].map(s => once(s, 'close', { signal: AbortSignal.timeout(1000) })));
+
+  // 2. Bulk model refresh with 5 providers (worker concurrency 4)
+  totalConnections = 0;
+  for (let i = 1; i <= 4; i++) {
+    const p = store.createProvider({
+      name: `P${i}`,
+      slug: `bulk-p-${i}`,
+      preset: 'custom',
+      category: 'cloud-api',
+      baseUrl: 'https://127.0.0.1:8443/v1',
+      defaultModel: 'm',
+    });
+    store.createAccount({ providerId: p.id, label: `pa${i}`, apiKey: `pk${i}`, egressProfileId: exit.id });
+  }
+  const fourDisc = new Promise<void>(resolve => { onFourth = resolve; });
+  const discPromise = app.inject({ method: 'POST', url: '/api/models/refresh' });
+  await fourDisc;
+  egress.destroyAll();
+  const discStart = Date.now();
+  const discRes = await discPromise;
+  assert.equal(discRes.statusCode, 200);
+  assert.ok(Date.now() - discStart < 1500);
+  assert.equal(totalConnections, 4);
+  await Promise.all([...sockets].map(s => once(s, 'close', { signal: AbortSignal.timeout(1000) })));
+});

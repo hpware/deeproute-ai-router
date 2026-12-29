@@ -283,6 +283,7 @@ export class QuotaMonitor {
 
   public async refreshAll(minAgeMs = 0): Promise<QuotaResult[]> {
     if (this.shutdown.signal.aborted) return [];
+    const egressSignal = this.egress.signal;
     const now = Date.now();
     const providers = new Map(this.store.listProviders().map(p => [p.id, p]));
     const accounts = this.store.listAccounts();
@@ -300,7 +301,7 @@ export class QuotaMonitor {
       return !minAgeMs || !cached || now - Date.parse(cached.fetchedAt) >= minAgeMs;
     });
     const results: QuotaResult[] = [];
-    for (let i = 0; i < eligible.length && !this.shutdown.signal.aborted; i += 4) {
+    for (let i = 0; i < eligible.length && !this.shutdown.signal.aborted && !egressSignal.aborted; i += 4) {
       const batch = eligible.slice(i, i + 4);
       const quotas = await Promise.all(batch.map(a => this.refreshAccount(a.id)));
       batch.forEach(({ id: accountId, label }, index) => {
