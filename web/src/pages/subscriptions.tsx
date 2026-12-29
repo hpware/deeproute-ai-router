@@ -92,6 +92,13 @@ const FAMILY_META: Record<
     description:
       'Grouped OpenDesign Go accounts (https://amr-link.open-design.ai/v1) across OpenAI and Anthropic protocols.',
   },
+  'vercel-token-pass': {
+    label: 'Vercel Token Pass',
+    badge: 'Vercel Token Pass',
+    defaultPatterns: ['zai/*', 'deepseek/*', 'moonshotai/*', 'glm-*', 'deepseek-*', 'kimi-*', 'ergo*'],
+    description:
+      'Pooled Vercel AI Gateway Token Pass keys (https://ai-gateway.vercel.sh/v1; $5/mo or $20/mo Plus, ZDR) with fill-first draining and automatic 429/403 spillover.',
+  },
   cloudflare: {
     label: 'Cloudflare Free Pool',
     badge: 'Cloudflare Free',
@@ -128,10 +135,13 @@ export default function SubscriptionsPage() {
     <>
       <PageHeader
         title="Subscription groups"
-        description="Group Claude, GPT/Codex, OpenCode Go, OpenDesign Go, and free Cloudflare Workers AI tokens with CLIProxyAPI-style fill-first draining, sticky multi-turn sessions, and automatic 429 spillover. Attach groups to any Virtual API to route /v1/messages, /v1/responses, and /v1/chat/completions from one endpoint."
+        description="Group Claude, GPT/Codex, Vercel Token Pass, OpenCode Go, OpenDesign Go, and free Cloudflare Workers AI tokens with CLIProxyAPI-style fill-first draining, sticky multi-turn sessions, and automatic 429 spillover. Attach groups to any Virtual API to route /v1/messages, /v1/responses, and /v1/chat/completions from one endpoint."
       >
         <Button variant="outline" onClick={() => setImportOpen(true)}>
           <UploadIcon /> Import CLIProxyAPI JSON
+        </Button>
+        <Button variant="outline" onClick={() => setBulkKeysFamily('vercel-token-pass')}>
+          <KeyRoundIcon /> Add Vercel Token Pass
         </Button>
         <Button variant="outline" onClick={() => setBulkKeysFamily('cloudflare')}>
           <KeyRoundIcon /> Add Cloudflare Free
@@ -157,6 +167,9 @@ export default function SubscriptionsPage() {
               <Button onClick={() => setImportOpen(true)}>
                 <UploadIcon /> Import CLIProxyAPI auth files
               </Button>
+              <Button variant="outline" onClick={() => setBulkKeysFamily('vercel-token-pass')}>
+                <KeyRoundIcon /> Add Vercel Token Pass
+              </Button>
               <Button variant="outline" onClick={() => setBulkKeysFamily('cloudflare')}>
                 <KeyRoundIcon /> Add Cloudflare Free tokens
               </Button>
@@ -176,7 +189,8 @@ export default function SubscriptionsPage() {
           }
         >
           Import CLIProxyAPI auth JSON files (<code>claude-*.json</code>, <code>codex-*.json</code>)
-          or bulk-add <strong>Cloudflare Workers AI Free</strong> (10k Neurons/day each),{' '}
+          or bulk-add <strong>Vercel Token Pass</strong> (ZDR open-weight pool),{' '}
+          <strong>Cloudflare Workers AI Free</strong> (10k Neurons/day each),{' '}
           <strong>OpenCode Go</strong>, or <strong>OpenDesign Go</strong> accounts with fill-first +
           429 spillover.
         </EmptyState>
@@ -554,6 +568,7 @@ function SubscriptionGroupDialog({
                         <SelectItem value="gpt">GPT / Codex Subs (ChatGPT / OpenAI)</SelectItem>
                         <SelectItem value="opencode-go">OpenCode Go Subs (opencode.ai/zen/go/v1)</SelectItem>
                         <SelectItem value="opendesign-go">OpenDesign Go Subs (amr-link.open-design.ai/v1)</SelectItem>
+                        <SelectItem value="vercel-token-pass">Vercel Token Pass (ai-gateway.vercel.sh/v1)</SelectItem>
                         <SelectItem value="cloudflare">Cloudflare Free Pool (10k Neurons/day each)</SelectItem>
                         <SelectItem value="deepseek">DeepSeek Pool</SelectItem>
                         <SelectItem value="mixed">Custom / Mixed</SelectItem>
@@ -922,6 +937,7 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
                       <SelectItem value="gpt">Force GPT / Codex Subs</SelectItem>
                       <SelectItem value="opencode-go">Force OpenCode Go</SelectItem>
                       <SelectItem value="opendesign-go">Force OpenDesign Go</SelectItem>
+                      <SelectItem value="vercel-token-pass">Force Vercel Token Pass</SelectItem>
                       <SelectItem value="cloudflare">Force Cloudflare Free</SelectItem>
                     </SelectContent>
                   </Select>
@@ -1016,6 +1032,7 @@ function CliProxyImportDialog({ onClose }: { onClose: () => void }) {
 }
 
 const BULK_ENDPOINTS: Record<SubImportFamily, string> = {
+  'vercel-token-pass': 'https://ai-gateway.vercel.sh/v1',
   cloudflare: 'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1',
   'opencode-go': 'https://opencode.ai/zen/go/v1',
   'opendesign-go': 'https://amr-link.open-design.ai/v1',
@@ -1152,6 +1169,7 @@ function BulkKeysImportDialog({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
+                      <SelectItem value="vercel-token-pass">Vercel Token Pass (ai-gateway.vercel.sh/v1)</SelectItem>
                       <SelectItem value="cloudflare">Cloudflare Free (10k Neurons/day each)</SelectItem>
                       <SelectItem value="opencode-go">OpenCode Go (opencode.ai/zen/go/v1)</SelectItem>
                       <SelectItem value="opendesign-go">OpenDesign Go (amr-link.open-design.ai/v1)</SelectItem>
@@ -1201,7 +1219,9 @@ function BulkKeysImportDialog({
                   placeholder={
                     isCloudflare
                       ? `CF Personal | 0123456789abcdef0123456789abcdef | cf_api_token_1\nCF Alt | fedcba9876543210fedcba9876543210 | cf_api_token_2`
-                      : `Go Sub 1 | sk-...\nGo Sub 2 | sk-...`
+                      : family === 'vercel-token-pass'
+                        ? `Vercel Team 1 | vck_...\nVercel Team 2 | vck_...`
+                        : `Go Sub 1 | sk-...\nGo Sub 2 | sk-...`
                   }
                   value={keysText}
                   onChange={(e) => setKeysText(e.target.value)}

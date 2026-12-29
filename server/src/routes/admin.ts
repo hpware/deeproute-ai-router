@@ -106,6 +106,15 @@ const providerCreateSchema = z.object({
     'openai',
     'opencode-go',
     'opendesign-go',
+    'vercel-token-pass',
+    'google-ai-studio',
+    'mistral',
+    'cohere',
+    'zhipu',
+    'scaleway',
+    'dashscope',
+    'moonshot',
+    'hyperbolic',
     'groq',
     'cerebras',
     'sambanova',
@@ -212,7 +221,16 @@ const subscriptionGroupCreateSchema = z.object({
     .max(80)
     .regex(/^[a-z0-9-]+$/i, 'Slug must contain only letters, numbers, and hyphens'),
   family: z
-    .enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'cloudflare', 'deepseek', 'mixed'])
+    .enum([
+      'claude',
+      'gpt',
+      'opencode-go',
+      'opendesign-go',
+      'vercel-token-pass',
+      'cloudflare',
+      'deepseek',
+      'mixed',
+    ])
     .optional(),
   description: z.string().max(400).nullable().optional(),
   strategy: z.enum(['fill-first', 'round-robin', 'alternating', 'least-loaded']).optional(),
@@ -235,7 +253,15 @@ const cliproxyImportSchema = z.object({
     .min(1)
     .max(50),
   familyOverride: z
-    .enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'cloudflare', 'auto'])
+    .enum([
+      'claude',
+      'gpt',
+      'opencode-go',
+      'opendesign-go',
+      'vercel-token-pass',
+      'cloudflare',
+      'auto',
+    ])
     .optional(),
   groupId: z.string().nullable().optional(),
   providerId: z.string().nullable().optional(),
@@ -243,7 +269,14 @@ const cliproxyImportSchema = z.object({
 });
 
 const bulkSubKeyImportSchema = z.object({
-  family: z.enum(['claude', 'gpt', 'opencode-go', 'opendesign-go', 'cloudflare']),
+  family: z.enum([
+    'claude',
+    'gpt',
+    'opencode-go',
+    'opendesign-go',
+    'vercel-token-pass',
+    'cloudflare',
+  ]),
   entries: z
     .array(
       z.object({
@@ -1161,7 +1194,13 @@ export function registerAdminRoutes(
     return { deleted: true };
   });
 
-  type SubImportFamily = 'claude' | 'gpt' | 'opencode-go' | 'opendesign-go' | 'cloudflare';
+  type SubImportFamily =
+    | 'claude'
+    | 'gpt'
+    | 'opencode-go'
+    | 'opendesign-go'
+    | 'vercel-token-pass'
+    | 'cloudflare';
 
   const ensureProviderForSubFamily = (
     family: SubImportFamily,
@@ -1213,6 +1252,24 @@ export function registerAdminRoutes(
         apiFormat: 'openai',
         baseUrl: baseUrlOverride ?? 'https://opencode.ai/zen/go/v1',
         defaultModel: '',
+      }).id;
+    }
+    if (family === 'vercel-token-pass') {
+      return store.createProvider({
+        name: 'Vercel Token Pass',
+        slug: `vercel-token-pass-${suffix}`,
+        category: 'cloud-api',
+        preset: 'vercel-token-pass',
+        apiFormat: 'openai',
+        baseUrl: baseUrlOverride ?? 'https://ai-gateway.vercel.sh/v1',
+        defaultModel: '',
+        dataPolicy: {
+          storesData: false,
+          trainsOnData: false,
+          zeroDataRetention: true,
+          notes:
+            'Vercel AI Gateway Token Pass routes to US/EU ZDR providers that do not retain or train on prompt data.',
+        },
       }).id;
     }
     if (family === 'cloudflare') {
@@ -1285,6 +1342,13 @@ export function registerAdminRoutes(
           'Grouped OpenDesign Go accounts (https://amr-link.open-design.ai/v1) with fill-first + 429 spillover.',
         patterns: ['*'],
       },
+      'vercel-token-pass': {
+        name: 'Vercel Token Pass',
+        baseSlug: 'vercel-token-pass',
+        description:
+          'Pooled Vercel AI Gateway Token Pass keys (https://ai-gateway.vercel.sh/v1) with fill-first draining and automatic 429/403 spillover across 5h windows and monthly allowances.',
+        patterns: ['zai/*', 'deepseek/*', 'moonshotai/*', 'glm-*', 'deepseek-*', 'kimi-*', 'ergo*'],
+      },
       cloudflare: {
         name: 'Cloudflare Free Pool',
         baseSlug: 'cloudflare-free',
@@ -1336,6 +1400,7 @@ export function registerAdminRoutes(
       gpt: 'GPT',
       'opencode-go': 'OpenCode Go',
       'opendesign-go': 'OpenDesign Go',
+      'vercel-token-pass': 'Vercel Token Pass',
       cloudflare: 'Cloudflare Free',
     };
 
@@ -1370,21 +1435,26 @@ export function registerAdminRoutes(
         const detectedFamily: SubImportFamily =
           parsed.data.familyOverride && parsed.data.familyOverride !== 'auto'
             ? parsed.data.familyOverride
-            : rawType.includes('cloudflare') || fnameLower.includes('cloudflare')
-              ? 'cloudflare'
-              : rawType.includes('opendesign') ||
-                  rawType.includes('open-design') ||
-                  fnameLower.includes('opendesign') ||
-                  fnameLower.includes('open-design')
-                ? 'opendesign-go'
-                : rawType.includes('opencode') || fnameLower.includes('opencode')
-                  ? 'opencode-go'
-                  : rawType.includes('claude') ||
-                      rawType.includes('anthropic') ||
-                      fnameLower.includes('claude') ||
-                      accessToken.startsWith('sk-ant-')
-                    ? 'claude'
-                    : 'gpt';
+            : rawType.includes('vercel') ||
+                rawType.includes('token-pass') ||
+                fnameLower.includes('vercel') ||
+                accessToken.startsWith('vck_')
+              ? 'vercel-token-pass'
+              : rawType.includes('cloudflare') || fnameLower.includes('cloudflare')
+                ? 'cloudflare'
+                : rawType.includes('opendesign') ||
+                    rawType.includes('open-design') ||
+                    fnameLower.includes('opendesign') ||
+                    fnameLower.includes('open-design')
+                  ? 'opendesign-go'
+                  : rawType.includes('opencode') || fnameLower.includes('opencode')
+                    ? 'opencode-go'
+                    : rawType.includes('claude') ||
+                        rawType.includes('anthropic') ||
+                        fnameLower.includes('claude') ||
+                        accessToken.startsWith('sk-ant-')
+                      ? 'claude'
+                      : 'gpt';
 
         const email =
           typeof raw.email === 'string' && raw.email.trim()
@@ -1424,6 +1494,7 @@ export function registerAdminRoutes(
           authType:
             detectedFamily === 'opencode-go' ||
             detectedFamily === 'opendesign-go' ||
+            detectedFamily === 'vercel-token-pass' ||
             detectedFamily === 'cloudflare'
               ? 'api-key'
               : 'oauth-sub',
@@ -1505,6 +1576,7 @@ export function registerAdminRoutes(
       gpt: 'GPT Sub',
       'opencode-go': 'OpenCode Go',
       'opendesign-go': 'OpenDesign Go',
+      'vercel-token-pass': 'Vercel Token Pass',
       cloudflare: 'CF Free',
     };
 

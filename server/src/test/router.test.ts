@@ -3065,4 +3065,177 @@ describe('DeepRoute AI Router End-to-End', () => {
       await seededCtx.close();
     }
   });
+
+  it('supports Vercel Token Pass pooling (fill-first + 429/403 spillover + /v1/messages) and additional free LLM API presets', async () => {
+    // 1. Verify all new presets exist in /api/presets and validate cleanly on POST /api/providers
+    const presetsRes = await fetch(`${routerUrl}/api/presets`);
+    assert.equal(presetsRes.status, 200);
+    const presets = (await presetsRes.json()) as Array<{
+      preset: string;
+      name: string;
+      category: string;
+      baseUrl: string;
+    }>;
+    const expectedPresets = [
+      'vercel-token-pass',
+      'google-ai-studio',
+      'mistral',
+      'cohere',
+      'zhipu',
+      'scaleway',
+      'dashscope',
+      'moonshot',
+      'hyperbolic',
+    ];
+    for (const presetId of expectedPresets) {
+      const def = presets.find((p) => p.preset === presetId);
+      assert.ok(def, `Missing preset ${presetId}`);
+      const createRes = await fetch(`${routerUrl}/api/providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: `${def.name} Test`,
+          slug: `preset-check-${presetId}`,
+          category: def.category,
+          preset: def.preset,
+          baseUrl: def.baseUrl,
+          defaultModel: '',
+        }),
+      });
+      assert.equal(createRes.status, 201, `Failed to create provider for preset ${presetId}`);
+    }
+
+    // 2. End-to-end Vercel AI Gateway Token Pass bulk import + fill-first + 403 quota spillover + /v1/messages auth
+    const vercelHits: Array<{ path: string; auth: string; xApiKey: string; model: string }> = [];
+    let key1QuotaExhausted = false;
+    const vercelMock = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        const auth = String(req.headers.authorization ?? '');
+        const xApiKey = String(req.headers['x-api-key'] ?? '');
+        const urlPath = req.url ?? '';
+        const model = String(body.model ?? '');
+        vercelHits.push({ path: urlPath, auth, xApiKey, model });
+
+        if (key1QuotaExhausted && auth.includes('vck_pass_key_1')) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: { message: 'Token Pass 5-hour window limit reached for this key.' },
+            })
+          );
+          return;
+        }
+
+        if (urlPath.endsWith('/messages')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'msg_vercel_tp',
+              type: 'message',
+              role: 'assistant',
+              model,
+              content: [{ type: 'text', text: 'ok from vercel token pass messages' }],
+              usage: { input_tokens: 30, output_tokens: 10 },
+            })
+          );
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl_vercel_tp',
+            object: 'chat.completion',
+            model,
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content: 'ok from vercel token pass' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+          })
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => vercelMock.listen(0, '127.0.0.1', resolve));
+    const vPort = (vercelMock.address() as { port: number }).port;
+
+    try {
+      const vProv = ctx.store.createProvider({
+        name: 'Vercel Token Pass Mock',
+        slug: 'vercel-tp-mock',
+        category: 'cloud-api',
+        preset: 'vercel-token-pass',
+        baseUrl: `http://127.0.0.1:${vPort}/v1`,
+        defaultModel: '',
+      });
+      const impRes = await fetch(`${routerUrl}/api/subscription-groups/import-keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          family: 'vercel-token-pass',
+          providerId: vProv.id,
+          entries: [
+            { label: 'Vercel TP #1', apiKey: 'vck_pass_key_1' },
+            { label: 'Vercel TP #2', apiKey: 'vck_pass_key_2' },
+          ],
+        }),
+      });
+      assert.equal(impRes.status, 201);
+      const imported = (await impRes.json()) as { importedCount: number; groupId: string };
+      assert.equal(imported.importedCount, 2);
+
+      const vapiTp = ctx.store.createVirtualApi({
+        name: 'Vercel Token Pass Pool',
+        slug: 'vercel-tp-pool',
+        strategy: 'fill-first',
+        groupIds: [imported.groupId],
+        targets: [],
+        fallbackToLocal: false,
+      });
+
+      // Request #1 -> zai/glm-5.3 on /v1/chat/completions hits Vercel TP #1
+      const r1 = await fetch(`${routerUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vapiTp.apiKey}` },
+        body: JSON.stringify({
+          model: 'zai/glm-5.3',
+          messages: [{ role: 'user', content: 'hi glm' }],
+        }),
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(decodeURIComponent(r1.headers.get('x-deeproute-group') || ''), 'Vercel Token Pass');
+      assert.equal(decodeURIComponent(r1.headers.get('x-deeproute-account') || ''), 'Vercel TP #1');
+
+      // Request #2 -> Key #1 hits Token Pass 403 5h limit -> spills over to Vercel TP #2 on /v1/messages!
+      key1QuotaExhausted = true;
+      const r2 = await fetch(`${routerUrl}/v1/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${vapiTp.apiKey}`,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: 'deepseek/deepseek-v4.1-flash',
+          max_tokens: 128,
+          messages: [{ role: 'user', content: 'hi deepseek on vercel' }],
+        }),
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(decodeURIComponent(r2.headers.get('x-deeproute-account') || ''), 'Vercel TP #2');
+      assert.equal(r2.headers.get('x-deeproute-attempts'), '2');
+      const lastHit = vercelHits[vercelHits.length - 1]!;
+      assert.equal(lastHit.auth, 'Bearer vck_pass_key_2');
+      assert.equal(lastHit.xApiKey, 'vck_pass_key_2');
+    } finally {
+      await new Promise<void>((resolve) => vercelMock.close(() => resolve()));
+    }
+  });
 });

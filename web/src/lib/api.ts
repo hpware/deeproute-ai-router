@@ -184,7 +184,13 @@ export interface SubscriptionGroupInput {
   enabled: boolean;
 }
 
-export type SubImportFamily = 'claude' | 'gpt' | 'opencode-go' | 'opendesign-go' | 'cloudflare';
+export type SubImportFamily =
+  | 'claude'
+  | 'gpt'
+  | 'opencode-go'
+  | 'opendesign-go'
+  | 'vercel-token-pass'
+  | 'cloudflare';
 
 export interface CliProxyImportInput {
   items: Array<{ filename?: string; content: string }>;

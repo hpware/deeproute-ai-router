@@ -89,7 +89,10 @@ function isModelRestricted403(errorBody: string): boolean {
     lower.includes('does not have access to model') ||
     lower.includes('model_not_found') ||
     lower.includes('no access to model') ||
-    lower.includes('upgrade to access this model')
+    lower.includes('upgrade to access this model') ||
+    lower.includes('not included in') ||
+    lower.includes("isn't included in") ||
+    (lower.includes('token pass') && lower.includes('not eligible'))
   );
 }
 
@@ -528,12 +531,13 @@ export class ProxyExecutor {
         headers['x-api-key'] = candidate.account.apiKey;
       } else {
         headers.Authorization = `Bearer ${candidate.account.apiKey}`;
-        // Multi-protocol gateways (OpenCode Go, OpenDesign Go) accept Anthropic /v1/messages
-        // calls using x-api-key as well as Authorization: Bearer.
+        // Multi-protocol gateways (OpenCode Go, OpenDesign Go, Vercel AI Gateway) accept Anthropic
+        // /v1/messages calls using x-api-key as well as Authorization: Bearer.
         if (
           endpointPath === '/messages' &&
           (candidate.provider.preset === 'opencode-go' ||
-            candidate.provider.preset === 'opendesign-go') &&
+            candidate.provider.preset === 'opendesign-go' ||
+            candidate.provider.preset === 'vercel-token-pass') &&
           !headers['x-api-key']
         ) {
           headers['x-api-key'] = candidate.account.apiKey;
