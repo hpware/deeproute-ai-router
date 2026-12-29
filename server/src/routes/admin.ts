@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Account, LocalDiscoveryResult } from '@deeproute/shared';
 import { maskApiKey, type AccountRecord, type RouterDatabase } from '../db/database.js';
@@ -546,20 +546,37 @@ export function registerAdminRoutes(
     };
   });
 
-  app.post('/api/models/refresh', async () => {
-    const providers = store.listProviders().filter((p) => p.enabled);
-    const results: LocalDiscoveryResult[] = [];
-    // Run up to 4 discoveries concurrently to keep socket bursts bounded
-    const concurrency = 4;
-    let idx = 0;
-    const workers = Array.from({ length: Math.min(concurrency, providers.length) }, async () => {
-      while (idx < providers.length) {
-        const prov = providers[idx++]!;
-        results.push(await discoverLocalModels(store, prov, egress));
-      }
-    });
-    await Promise.all(workers);
-    return { refreshed: results.length, results };
+  const withClientAbort = (_req: FastifyRequest, reply: FastifyReply) => {
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!reply.raw.writableEnded) abort.abort();
+    };
+    reply.raw.once('close', onClose);
+    return {
+      signal: abort.signal,
+      cleanup: () => reply.raw.off('close', onClose),
+    };
+  };
+
+  app.post('/api/models/refresh', async (req, reply) => {
+    const { signal, cleanup } = withClientAbort(req, reply);
+    try {
+      const providers = store.listProviders().filter((p) => p.enabled);
+      const results: LocalDiscoveryResult[] = [];
+      // Run up to 4 discoveries concurrently to keep socket bursts bounded
+      const concurrency = 4;
+      let idx = 0;
+      const workers = Array.from({ length: Math.min(concurrency, providers.length) }, async () => {
+        while (idx < providers.length && !signal.aborted) {
+          const prov = providers[idx++]!;
+          results.push(await discoverLocalModels(store, prov, egress, signal));
+        }
+      });
+      await Promise.all(workers);
+      return { refreshed: results.length, results };
+    } finally {
+      cleanup();
+    }
   });
 
   app.post('/api/models/probe-url', async (req, reply) => {
@@ -628,27 +645,33 @@ export function registerAdminRoutes(
       authAccount.egressProfileId !== 'egress_direct'
     ) {
       const pinned = store.getEgressProfile(authAccount.egressProfileId);
-      if (!pinned || !pinned.enabled) {
+      if (!pinned || !pinned.enabled || store.getUnavailableManagedEgressIds().has(pinned.id)) {
         return {
           reachable: false,
           latencyMs: 0,
           models: [],
-          error: 'Pinned egress profile is disabled or missing — probe blocked (fail-closed).',
+          error: 'Pinned egress profile is disabled, disconnected or missing — probe blocked (fail-closed).',
         };
       }
       egressProfile = pinned;
     }
 
     const effectiveCategory = body.category ?? existingProvider?.category;
-    return probeModelsAtUrl({
-      baseUrl,
-      preset: body.preset ?? existingProvider?.preset,
-      freeOnly: body.freeOnly ?? effectiveCategory === 'deepseek-free',
-      externalAccountId: body.externalAccountId ?? (sameOrigin ? authAccount?.externalAccountId : undefined),
-      headers,
-      egress,
-      egressProfile,
-    });
+    const { signal, cleanup } = withClientAbort(req, reply);
+    try {
+      return await probeModelsAtUrl({
+        baseUrl,
+        preset: body.preset ?? existingProvider?.preset,
+        freeOnly: body.freeOnly ?? effectiveCategory === 'deepseek-free',
+        externalAccountId: body.externalAccountId ?? (sameOrigin ? authAccount?.externalAccountId : undefined),
+        headers,
+        egress,
+        egressProfile,
+        signal,
+      });
+    } finally {
+      cleanup();
+    }
   });
 
   // -------------------- Analytics & Logs --------------------
@@ -675,7 +698,18 @@ export function registerAdminRoutes(
 
   // -------------------- Egress (IP / VPN / Proxy) --------------------
 
-  app.get('/api/egress', async () => store.listEgressProfiles());
+  const annotateEgress = <T extends { id: string; enabled: boolean }>(
+    profile: T,
+    unavailable = store.getUnavailableManagedEgressIds()
+  ) => ({
+    ...profile,
+    available: profile.enabled && !unavailable.has(profile.id),
+  });
+
+  app.get('/api/egress', async () => {
+    const unavailable = store.getUnavailableManagedEgressIds();
+    return store.listEgressProfiles().map((p) => annotateEgress(p, unavailable));
+  });
 
   app.get('/api/egress/interfaces', async () => egress.listHostInterfaces());
 
@@ -687,7 +721,7 @@ export function registerAdminRoutes(
     const fieldErr = egressFieldError(parsed.data);
     if (fieldErr) return reply.status(400).send({ error: fieldErr });
     const created = store.createEgressProfile(parsed.data);
-    return reply.status(201).send(created);
+    return reply.status(201).send(annotateEgress(created));
   });
 
   app.put('/api/egress/:id', async (req, reply) => {
@@ -707,7 +741,7 @@ export function registerAdminRoutes(
     const updated = store.updateEgressProfile(id, parsed.data);
     if (!updated) return reply.status(404).send({ error: 'Egress profile not found' });
     egress.invalidate(id);
-    return updated;
+    return annotateEgress(updated);
   });
 
   app.delete('/api/egress/:id', async (req, reply) => {
@@ -1163,7 +1197,12 @@ export function registerAdminRoutes(
     const { id } = req.params as { id: string };
     const provider = store.getProvider(id);
     if (!provider) return reply.status(404).send({ error: 'Provider not found' });
-    return discoverLocalModels(store, provider, egress);
+    const { signal, cleanup } = withClientAbort(req, reply);
+    try {
+      return await discoverLocalModels(store, provider, egress, signal);
+    } finally {
+      cleanup();
+    }
   });
 
   // -------------------- Accounts --------------------

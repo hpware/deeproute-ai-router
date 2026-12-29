@@ -783,3 +783,134 @@ it('does not reuse an earlier 404 or its account when a retry is blocked locally
   }
   assert.deepEqual(hits, ['Bearer one', 'Bearer one']);
 });
+
+it('aborts quota polling through silent proxies and closes sockets on stop', async t => {
+  const { store, egress, provider, first, quota } = await fixture(t);
+  const sockets = new Set<net.Socket>();
+  const proxy = net.createServer(socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    socket.resume();
+  });
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    proxy.close();
+  });
+  const port = (proxy.address() as net.AddressInfo).port;
+  const exit = store.createEgressProfile({
+    name: 'silent-quota-proxy',
+    kind: 'http-proxy',
+    proxyUrl: `http://127.0.0.1:${port}`,
+    enabled: true,
+  });
+  store.updateProvider(provider.id, { preset: 'opencode-go', baseUrl: 'https://127.0.0.1:8443/v1' });
+  store.updateAccount(first.id, { egressProfileId: exit.id });
+  const connected = once(proxy, 'connection', { signal: AbortSignal.timeout(2000) });
+  const pending = quota.refreshAccount(first.id);
+  await connected;
+  quota.stop();
+  const result = await pending;
+  assert.equal(result, null);
+  await Promise.all([...sockets].map(s => once(s, 'close', { signal: AbortSignal.timeout(1000) })));
+  assert.equal(sockets.size, 0);
+});
+
+it('stops discovery fallback immediately when cancelled or when egress is destroyed', async t => {
+  const { store, egress } = await fixture(t);
+  const sockets = new Set<net.Socket>();
+  const proxy = net.createServer(socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    socket.resume();
+  });
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    proxy.close();
+  });
+  const port = (proxy.address() as net.AddressInfo).port;
+  const exit = store.createEgressProfile({
+    name: 'silent-disc',
+    kind: 'http-proxy',
+    proxyUrl: `http://127.0.0.1:${port}`,
+    enabled: true,
+  });
+  const handshakes = t.mock.fn();
+  proxy.on('connection', handshakes);
+  const connected = once(proxy, 'connection', { signal: AbortSignal.timeout(2000) });
+  const pending = probeModelsAtUrl({
+    baseUrl: 'https://127.0.0.1:8443/v1',
+    timeoutMs: 5000,
+    egress,
+    egressProfile: exit,
+  });
+  await connected;
+  egress.destroyAll();
+  const result = await pending;
+  assert.equal(result.reachable, false);
+  await Promise.all([...sockets].map(s => once(s, 'close', { signal: AbortSignal.timeout(1000) })));
+  assert.equal(sockets.size, 0);
+  // Only the first URL attempted; teardown did not trigger fallback URLs.
+  assert.equal(handshakes.mock.callCount(), 1);
+});
+
+it('rejects truncated multi-choice /v1/completions SSE, malformed 200 JSON, and preserves plain-text SSE errors', async t => {
+  const { post, respond, hits, telemetry, store } = await fixture(t, true);
+
+  // 1. Legacy /v1/completions with n=2 where only choice 0 finishes and no [DONE]
+  respond(res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: {"choices":[{"index":0,"text":"hi","finish_reason":"stop"}]}\n\n');
+  });
+  const compRes = await post({ model: 'chat', prompt: 'hello', n: 2, stream: true }, 'completions');
+  assert.equal(compRes.statusCode, 200);
+  assert.match(compRes.body, /event: error/);
+
+  // 2. Malformed HTTP 200 JSON fails over to backup
+  let call = 0;
+  respond(res => {
+    call++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (call === 1) res.end('{"choices":[');
+    else res.end('{"choices":[{"message":{"content":"recovered"}}]}');
+  });
+  const jsonRes = await post({ model: 'chat', stream: false });
+  assert.equal(jsonRes.statusCode, 200);
+  assert.equal(jsonRes.json().choices[0].message.content, 'recovered');
+
+  // 3. Plain-text SSE error preserves detail text
+  respond(res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n');
+    res.end('event: error\ndata: Model overloaded, try later\n\n');
+  });
+  const sseErr = await post({ model: 'chat', stream: true });
+  assert.match(sseErr.body, /Model overloaded, try later/);
+  telemetry.flush();
+  const latest = store.listRequestLogs()[0];
+  assert.match(latest?.errorMessage ?? '', /Model overloaded, try later/);
+  assert.ok(hits.length >= 3);
+});
+
+it('leads 503 with cooldown when a skipped provider lists the model, and returns clean 429 for route TPM', async t => {
+  const { store, provider, first, other, route, post, limiter, telemetry } = await fixture(t, true);
+  store.updateProvider(provider.id, { discoveredModels: ['big-model'] });
+  store.updateProvider(other.id, { discoveredModels: ['other-model'] });
+  limiter.recordFailure(first.id, store.getGlobalConfig(), { statusCode: 429, errorMessage: '429' });
+  const cooled = await post({ model: 'big-model' });
+  assert.equal(cooled.statusCode, 503);
+  assert.match(cooled.json().error.message, /cooldown/i);
+  assert.doesNotMatch(cooled.json().error.message, /^Model "big-model" wasn't found/);
+
+  // Pure route TPM refusal returns rate_limit_error without failoverReason
+  limiter.resetAccount(first.id);
+  store.updateVirtualApi(route.id, { limits: { tpm: 1 } });
+  const tpmRes = await post({ model: 'big-model', max_tokens: 100 });
+  assert.equal(tpmRes.statusCode, 429);
+  assert.equal(tpmRes.json().error.type, 'rate_limit_error');
+  telemetry.flush();
+  const [log] = store.listRequestLogs();
+  assert.equal(log?.statusCode, 429);
+  assert.equal(log?.failoverReason, null);
+});

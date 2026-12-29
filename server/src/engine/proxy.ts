@@ -116,7 +116,9 @@ class StreamInspector {
     const type = typeof parsed?.type === 'string' ? parsed.type : event;
     if (event === 'error' || event === 'response.failed' || type === 'error' ||
         type === 'response.failed' || parsed?.error || parsed?.response?.error) {
-      const detail = upstreamErrorMessage(parsed?.error ?? parsed?.response?.error ?? parsed);
+      const detail =
+        upstreamErrorMessage(parsed?.error ?? parsed?.response?.error ?? parsed) ||
+        (!parsed && text ? text.replace(/\s+/g, ' ').trim().slice(0, 200) : '');
       throw new Error('Upstream SSE error (' + (type || 'error').slice(0, 80) + ')' + (detail ? ': ' + detail : ''));
     }
     if ((!text && !event) || event === 'ping' || type === 'ping') return false;
@@ -164,6 +166,10 @@ function skipDescription(skip: RouteSkip): string {
 function unavailableMessage(vapi: VirtualApi, model: string, skips: RouteSkip[]): string {
   const route = 'Virtual API "' + vapi.name + '" (' + vapi.slug + ')';
   if (!skips.length) return 'No enabled upstream accounts configured for ' + route + '. Add an account in the DeepRoute dashboard.';
+  const matchingSkip = skips.find(skip => skip.supportsModel);
+  if (matchingSkip) {
+    return 'No available upstream accounts for ' + route + '. ' + matchingSkip.message;
+  }
   const other = skips.find(skip => skip.code !== 'model_not_in_catalog');
   if (skips.some(skip => skip.code === 'model_not_in_catalog')) {
     return `Model "${model}" wasn't found in any synced provider catalog for ${route}. Sync models or pick a listed model.` +
@@ -382,6 +388,12 @@ export class ProxyExecutor {
       return refuse(400, { message: 'Invalid completion dimensions.', type: 'invalid_request_error' });
     }
     const completionFactor = promptBatch * Math.max(n, bestOf);
+    const expectedChoices =
+      endpointPath === '/completions'
+        ? promptBatch * n
+        : endpointPath === '/chat/completions'
+          ? n
+          : 1;
     const sessionKey = extractSessionKey(request, rawBody);
 
     // 4. Order once per logical request. After each await, rebuild eligibility
@@ -404,6 +416,8 @@ export class ProxyExecutor {
     let lastError = 'All upstream candidates failed or were rate-limited';
     let lastStatus = 503;
     let lastAttempt: RouteCandidate | undefined;
+    let lastClientBlock: { reason: string; retryAfterMs?: number } | null = null;
+    let nonClientSkips = false;
 
     const promptEstimate = estimatePromptTokens(rawBody);
     // Chat clients may use max_completion_tokens in place of max_tokens.
@@ -441,6 +455,7 @@ export class ProxyExecutor {
       const removed = eligible && !original.groupId && initialRoute.targets.some(t => t.accountId === original.account.id) &&
         !vapi.targets.some(t => t.accountId === original.account.id);
       if (!candidate || candidate.groupId !== original.groupId || removed) {
+        nonClientSkips = true;
         lastStatus = 503;
         const reason = freshSkips.find(skip => skip.accountId === original.account.id) ??
           freshSkips.find(skip => original.groupId && skip.groupId === original.groupId);
@@ -450,6 +465,7 @@ export class ProxyExecutor {
       }
       if ((original.useEgressPool && !candidate.useEgressPool) ||
           original.account.egressProfileId !== candidate.account.egressProfileId) {
+        nonClientSkips = true;
         lastStatus = 503;
         lastError = 'egress_unavailable: the required exit changed during failover.';
         skippedReasons.push(lastError);
@@ -486,10 +502,15 @@ export class ProxyExecutor {
       ];
       const blocked = clientChecks.find(check => !check.allowed);
       if (blocked) {
-        skippedReasons.push(blocked.reason!);
+        lastClientBlock = { reason: blocked.reason!, retryAfterMs: blocked.retryAfterMs };
         lastStatus = 429;
         lastError = blocked.reason!;
+        if (nonClientSkips || attemptsMade > 0) skippedReasons.push(blocked.reason!);
         continue;
+      }
+
+      if (lastClientBlock && !skippedReasons.includes(lastClientBlock.reason)) {
+        skippedReasons.push(lastClientBlock.reason);
       }
 
       const provCheck = this.limiter.checkProvider(
@@ -500,6 +521,7 @@ export class ProxyExecutor {
         tokens
       );
       if (!provCheck.allowed) {
+        nonClientSkips = true;
         lastStatus = 429;
         lastError = candidate.provider.name + ': ' + provCheck.reason;
         skippedReasons.push(lastError);
@@ -514,6 +536,7 @@ export class ProxyExecutor {
         tokens
       );
       if (!accCheck.allowed) {
+        nonClientSkips = true;
         lastStatus = accCheck.reason?.startsWith('circuit_') || accCheck.reason === 'account_cooldown' ? 503 : 429;
         lastError = candidate.account.label + ': ' + accCheck.reason;
         skippedReasons.push(lastError);
@@ -522,11 +545,13 @@ export class ProxyExecutor {
 
       const attemptEgress = this.router.resolveAttemptEgress(vapi, candidate);
       if (attemptEgress === undefined) {
+        nonClientSkips = true;
         lastStatus = 503;
         lastError = candidate.account.label + ': egress_unavailable';
         skippedReasons.push(lastError);
         continue;
       }
+      nonClientSkips = true;
       attemptsMade += 1;
       const activeCandidate =
         attemptEgress === candidate.egressProfile
@@ -548,6 +573,7 @@ export class ProxyExecutor {
           candidate: activeCandidate,
           outputLimit,
           limitField,
+          expectedChoices,
           endpointPath,
           request,
           sessionKey,
@@ -620,6 +646,18 @@ export class ProxyExecutor {
       }
     }
 
+    if (attemptsMade === 0 && lastClientBlock && !nonClientSkips) {
+      if (lastClientBlock.retryAfterMs) {
+        reply.header('retry-after', String(Math.ceil(lastClientBlock.retryAfterMs / 1000)));
+      }
+      skippedReasons.length = 0;
+      return refuse(429, {
+        message: 'DeepRoute limit reached (' + vapi.slug + '): ' + lastClientBlock.reason,
+        type: 'rate_limit_error',
+        code: lastClientBlock.reason,
+      });
+    }
+
     refuse(lastStatus, {
       message: 'DeepRoute failover exhausted after ' + attemptsMade + ' attempt(s): ' + lastError,
       type: 'upstream_exhausted', code: 'all_candidates_failed', details: skippedReasons,
@@ -632,6 +670,7 @@ export class ProxyExecutor {
     candidate: RouteCandidate;
     outputLimit: number;
     limitField: string;
+    expectedChoices: number;
     endpointPath: string;
     request: FastifyRequest;
     sessionKey: string | null;
@@ -978,9 +1017,7 @@ export class ProxyExecutor {
             const resume = () => upstreamRes.resume();
 
             const decoder = new StringDecoder('utf8');
-            const inspector = new StreamInspector(
-              endpointPath === '/chat/completions' && typeof rawBody.n === 'number' ? rawBody.n : 1
-            );
+            const inspector = new StreamInspector(params.expectedChoices);
             let carry = '';
             let prelude = '';
             let preludeBytes = 0;
@@ -1117,6 +1154,17 @@ export class ProxyExecutor {
                 errorMessage = parsed.error?.message || rawText.slice(0, 300);
               }
             } catch {
+              if (statusCode >= 200 && statusCode < 300) {
+                const ct = upstreamRes.headers['content-type'] ?? 'application/json';
+                if (/json/i.test(ct)) {
+                  resolve({
+                    handled: false,
+                    statusCode: 502,
+                    errorMessage: 'Upstream returned malformed JSON response',
+                  });
+                  return;
+                }
+              }
               if (statusCode >= 400) errorMessage = rawText.slice(0, 300);
             }
 

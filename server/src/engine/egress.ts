@@ -88,6 +88,11 @@ export class EgressManager {
   private readonly cache = new Map<string, AgentPair>();
   /** Per-request proxy agents still in use, mapped to their release function. */
   private readonly requestAgents = new Map<AgentPair, () => void>();
+  private shutdownController = new AbortController();
+
+  public get signal(): AbortSignal {
+    return this.shutdownController.signal;
+  }
   private readonly defaultHttpAgent = new http.Agent({
     keepAlive: true,
     maxSockets: MAX_SOCKETS_PER_EGRESS,
@@ -277,6 +282,9 @@ export class EgressManager {
   }
 
   public destroyAll(): void {
+    const prev = this.shutdownController;
+    this.shutdownController = new AbortController();
+    prev.abort();
     for (const release of [...this.requestAgents.values()]) release();
     for (const pair of this.cache.values()) {
       this.destroyPair(pair);

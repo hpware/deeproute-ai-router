@@ -19,6 +19,8 @@ export interface RouteSkip {
     'cooldown' | 'quota_exhausted' | 'deleted_target' | 'authorization_rejected' |
     'free_tier_only' | 'model_mismatch';
   message: string;
+  /** True when the skipped account's provider actually supports the requested model. */
+  supportsModel?: boolean;
 }
 
 function hasCatalog(provider: Provider): boolean {
@@ -424,7 +426,34 @@ export class RoutingEngine {
       group?: SubscriptionGroup | null
     ): RouteCandidate | null => {
       const skip = (code: RouteSkip['code'], message: string) => {
-        skippedReasons?.push({ code, accountId: account.id, message: `Account "${account.label}" skipped: ${message}` });
+        let supportsModel: boolean | undefined;
+        if (
+          requestedModel &&
+          code !== 'model_not_in_catalog' &&
+          code !== 'free_tier_only' &&
+          code !== 'deleted_target'
+        ) {
+          const prov = providers.get(account.providerId);
+          if (prov) {
+            const explicitSupport =
+              hasCatalog(prov) ||
+              Boolean(target?.modelOverride || account.modelOverride) ||
+              requestedModel in prov.modelMap ||
+              prov.defaultModel === requestedModel;
+            if (explicitSupport) {
+              const resolved = this.resolveUpstreamModel(requestedModel, target, account, prov);
+              supportsModel = resolved !== null && !(resolved && freeOnly(prov) && !isFreeModel(resolved));
+            } else {
+              supportsModel = false;
+            }
+          }
+        }
+        skippedReasons?.push({
+          code,
+          accountId: account.id,
+          message: `Account "${account.label}" skipped: ${message}`,
+          ...(supportsModel !== undefined ? { supportsModel } : {}),
+        });
         return null;
       };
       if (!account.enabled) return skip('paused_account', 'account is paused.');

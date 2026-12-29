@@ -13,9 +13,13 @@ function fetchJson(
     timeoutMs?: number;
     headers?: Record<string, string>;
     agent?: http.Agent;
+    signal?: AbortSignal;
   } = {}
 ): Promise<unknown> {
   const timeoutMs = options.timeoutMs ?? 8000;
+  if (options.signal?.aborted) {
+    return Promise.reject(new Error('Model discovery cancelled'));
+  }
   return new Promise((resolve, reject) => {
     const target = new URL(urlStr);
     const transport = target.protocol === 'https:' ? https : http;
@@ -24,6 +28,7 @@ function fetchJson(
       if (settled) return false;
       settled = true;
       clearTimeout(deadline);
+      options.signal?.removeEventListener('abort', onAbort);
       return true;
     };
     const fail = (error: Error) => {
@@ -31,6 +36,7 @@ function fetchJson(
       req.destroy();
       reject(error);
     };
+    const onAbort = () => fail(new Error('Model discovery cancelled'));
     const req = transport.request(
       target,
       {
@@ -82,6 +88,8 @@ function fetchJson(
     const deadline = setTimeout(() => fail(new Error('Model discovery timed out after ' + timeoutMs + 'ms')), timeoutMs);
     deadline.unref();
     req.on('error', fail);
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (options.signal?.aborted) onAbort();
     req.end();
   });
 }
@@ -184,6 +192,7 @@ export async function probeModelsAtUrl(options: {
   headers?: Record<string, string>;
   egress?: EgressManager;
   egressProfile?: ReturnType<RouterDatabase['getEgressProfile']>;
+  signal?: AbortSignal;
 }): Promise<{
   reachable: boolean;
   latencyMs: number;
@@ -251,18 +260,35 @@ export async function probeModelsAtUrl(options: {
       )
     : undefined;
 
+  const opSignals = [options.signal, options.egress?.signal].filter(
+    (s): s is AbortSignal => Boolean(s)
+  );
+  const opSignal = opSignals.length > 1 ? AbortSignal.any(opSignals) : opSignals[0];
+
   for (let i = 0; i < urlsToTry.length; i++) {
+    if (opSignal?.aborted) {
+      primaryError = primaryError ?? 'Model discovery cancelled';
+      lastError = 'Model discovery cancelled';
+      break;
+    }
     const url = urlsToTry[i]!;
     const tryFetch = async (hdrs?: Record<string, string>) => {
       const fetchPage = async (href: string) => {
+        if (opSignal?.aborted) throw new Error('Model discovery cancelled');
         const timeoutMs = deadline - Date.now();
         if (timeoutMs <= 0) throw new Error('Model discovery timed out');
         const abort = new AbortController();
+        const combinedSignal = opSignal ? AbortSignal.any([abort.signal, opSignal]) : abort.signal;
         const lease = options.egress?.acquireRequestAgent(options.egressProfile ?? null, new URL(href), {
-          signal: abort.signal, timeoutMs,
+          signal: combinedSignal, timeoutMs,
         });
         try {
-          return await fetchJson(href, { headers: hdrs, agent: lease?.agent, timeoutMs });
+          return await fetchJson(href, {
+            headers: hdrs,
+            agent: lease?.agent,
+            timeoutMs,
+            signal: combinedSignal,
+          });
         } finally {
           abort.abort();
           lease?.release();
@@ -284,6 +310,7 @@ export async function probeModelsAtUrl(options: {
             : 1);
         const maxPages = Math.min(5, Math.max(1, totalPages));
         for (let page = 2; page <= maxPages; page++) {
+          if (opSignal?.aborted) throw new Error('Model discovery cancelled');
           const pageUrl = `${url}&page=${page}`;
           const nextPayload = await fetchPage(pageUrl);
           for (const id of extractModelIds(nextPayload, true)) uniqueModels.add(id);
@@ -306,12 +333,17 @@ export async function probeModelsAtUrl(options: {
     try {
       return await tryFetch(options.headers);
     } catch (err) {
+      if (opSignal?.aborted) {
+        primaryError = primaryError ?? 'Model discovery cancelled';
+        lastError = 'Model discovery cancelled';
+        break;
+      }
       const status = (err as { statusCode?: number }).statusCode;
       const msg = err instanceof Error ? err.message : String(err);
 
       // Many public catalogs (e.g. Chutes.ai, OpenRouter, NVIDIA NIM) reject unscoped/bad
       // Bearer tokens on /v1/models with 401/403 even though unauthenticated /v1/models works.
-      if ((status === 401 || status === 403) && hasAuthHeader) {
+      if ((status === 401 || status === 403) && hasAuthHeader && !opSignal?.aborted) {
         try {
           return await tryFetch(headersWithoutAuth);
         } catch {
@@ -341,7 +373,8 @@ let nextGeneration = 0;
 export async function discoverLocalModels(
   store: RouterDatabase,
   provider: Provider,
-  egress?: EgressManager
+  egress?: EgressManager,
+  signal?: AbortSignal
 ): Promise<LocalDiscoveryResult> {
   const catalog = {
     providerId: provider.id,
@@ -414,6 +447,7 @@ export async function discoverLocalModels(
     headers,
     egress,
     egressProfile,
+    signal,
   });
 
   if (generations.get(provider.id) !== generation || !matchesConfig() ||

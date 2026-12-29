@@ -747,3 +747,84 @@ it('saves the detected legacy Docker volume to .env', (t) => {
     assert.equal(fs.readFileSync(path.join(repo, '.env'), 'utf8'), saved, `${mode} ${volumes}`);
   }
 });
+
+it('exposes managed exit availability on /api/egress, blocks probe/quota on down exits, and marks VPN unavailable before teardown', async (t) => {
+  let releaseTeardown = () => {};
+  const teardownHeld = new Promise<void>((resolve) => {
+    releaseTeardown = resolve;
+  });
+  let inTeardown = false;
+  let unavailableDuringTeardown = false;
+
+  const net_ = fakeNetwork();
+  let ctxRef: Awaited<ReturnType<typeof setup>> | null = null;
+  let trackedExitId = '';
+  const runner = async (cmd: string, args: string[]) => {
+    if (cmd === 'ip' && args[0] === 'rule' && args[1] === 'del' && inTeardown) {
+      unavailableDuringTeardown = ctxRef!.store.getUnavailableManagedEgressIds().has(trackedExitId);
+      await teardownHeld;
+    }
+    return net_.run(cmd, args);
+  };
+
+  const ctx = await setup(t, { dbPath: path.join(tempDir(t), 'router.db'), vpnRunner: runner });
+  ctxRef = ctx;
+
+  // Create WireGuard VPN (initially saved/disconnected)
+  const vpn = (await createVpn(ctx, 'DownVpn', '10.9.0.2/32')).body;
+  trackedExitId = vpn.egressProfileId;
+  const listBefore = (await call(ctx, 'GET', '/api/egress')).body as Array<{ id: string; enabled: boolean; available?: boolean }>;
+  const egressBefore = listBefore.find((e) => e.id === vpn.egressProfileId);
+  assert.equal(egressBefore?.enabled, true);
+  assert.equal(egressBefore?.available, false);
+
+  // Pin an OpenCode Go account to this disconnected VPN exit -> probe-url & quota must fail closed
+  const hits: string[] = [];
+  const upstream = http.createServer((req, res) => {
+    hits.push(req.url ?? '');
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":[{"id":"m"}]}');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => upstream.close());
+  const { port } = upstream.address() as net.AddressInfo;
+
+  const prov = ctx.store.createProvider({
+    name: 'OC',
+    slug: 'oc-vpn-test',
+    category: 'cloud-api',
+    preset: 'opencode-go',
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    defaultModel: 'm',
+  });
+  const acc = ctx.store.createAccount({
+    providerId: prov.id,
+    label: 'oc-pinned',
+    apiKey: 'sk-test',
+    egressProfileId: vpn.egressProfileId,
+  });
+
+  const probeRes = (await call(ctx, 'POST', '/api/models/probe-url', {
+    providerId: prov.id,
+    baseUrl: prov.baseUrl,
+  })).body;
+  assert.equal(probeRes.reachable, false);
+  assert.match(probeRes.error, /disconnected|disabled/i);
+
+  const quotaRes = await ctx.quota.refreshAccount(acc.id);
+  assert.match(quotaRes?.error ?? '', /disconnected|disabled/i);
+  assert.equal(hits.length, 0);
+
+  // Connect VPN -> available becomes true
+  assert.equal((await call(ctx, 'POST', `/api/vpn-profiles/${vpn.id}/connect`)).body.status, 'connected');
+  const listConnected = (await call(ctx, 'GET', '/api/egress')).body as Array<{ id: string; available?: boolean }>;
+  assert.equal(listConnected.find((e) => e.id === vpn.egressProfileId)?.available, true);
+
+  // Disconnect VPN -> exit must already be marked unavailable while ip rule del is in progress
+  inTeardown = true;
+  const disconnecting = ctx.vpn.disconnectProfile(vpn.id);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(unavailableDuringTeardown, true);
+  releaseTeardown();
+  await disconnecting;
+});

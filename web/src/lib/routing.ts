@@ -117,21 +117,25 @@ export function isTokenExpired({ tokenExpiresAt }: Account, now = Date.now()): b
   return Boolean(tokenExpiresAt) && Date.parse(tokenExpiresAt!) <= now;
 }
 
-/** IDs of the exits that are on. Null while they load, which blocks nothing. */
+function isEgressUsable(e: EgressProfile): boolean {
+  return e.enabled && e.available !== false;
+}
+
+/** IDs of the exits that are on and available. Null while they load, which blocks nothing. */
 export function enabledEgressIds(egress: EgressProfile[] | null | undefined): Set<string> | null {
-  return egress ? new Set(egress.filter((e) => e.enabled).map((e) => e.id)) : null;
+  return egress ? new Set(egress.filter(isEgressUsable).map((e) => e.id)) : null;
 }
 
 /**
  * True when accounts without an exit of their own have no way out on this route: every exit in its
- * rotation is off, or it has no rotation and Direct is off along with everything else.
+ * rotation is off or unavailable, or it has no rotation and Direct is off along with everything else.
  */
 export function rotationPoolEmpty(
   { egressRotationIds }: Pick<VirtualApi, 'egressRotationIds'>,
   egress: EgressProfile[] | null | undefined
 ): boolean {
   if (!egress) return false;
-  const on = egress.filter((e) => e.enabled);
+  const on = egress.filter(isEgressUsable);
   if (egressRotationIds.length > 0) return !on.some((e) => egressRotationIds.includes(e.id));
   return on.length === 0 && egress.some((e) => e.id === 'egress_direct');
 }

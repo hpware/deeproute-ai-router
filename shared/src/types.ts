@@ -11,6 +11,8 @@ export interface EgressProfile {
   region: string | null;
   notes: string | null;
   enabled: boolean;
+  /** Runtime availability (false when a managed SSH/VPN exit is disconnected or errored) */
+  available?: boolean;
   lastCheckedAt: string | null;
   lastObservedIp: string | null;
   lastLatencyMs: number | null;

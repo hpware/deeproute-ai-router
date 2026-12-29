@@ -114,30 +114,55 @@ export function quotaSkipReason(quota: AccountUpstreamQuota, now: number): strin
 }
 
 function requestUsage(url: URL, agent: http.Agent, headers: Record<string, string>, signal: AbortSignal) {
+  if (signal.aborted) {
+    return Promise.reject(new Error('OpenCode Go usage check aborted.'));
+  }
   const transport = url.protocol === 'https:' ? https : http;
   return new Promise<string | null>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => {
+      const err = new Error('OpenCode Go usage check timed out or aborted.');
+      finish(() => {
+        request.destroy(err);
+        reject(err);
+      });
+    };
     const request = transport.get(url, { agent, headers, signal }, res => {
       const status = res.statusCode ?? 500;
-      res.on('error', reject);
+      res.on('error', (err) => finish(() => reject(err)));
+      res.once('aborted', () => finish(() => reject(new Error('OpenCode Go usage response aborted.'))));
       if (status < 200 || status >= 300) {
         res.resume();
-        if (status === 404) resolve(null);
-        else reject(new Error(`OpenCode Go usage check returned HTTP ${status}.`));
+        if (status === 404) finish(() => resolve(null));
+        else finish(() => reject(new Error(`OpenCode Go usage check returned HTTP ${status}.`)));
         return;
       }
       const chunks: Buffer[] = [];
       let bytes = 0;
       res.on('data', (chunk: Buffer) => {
+        if (settled) return;
         bytes += chunk.length;
         if (bytes > 256 * 1024) {
-          request.destroy(new Error('OpenCode Go usage response too large.'));
+          const err = new Error('OpenCode Go usage response too large.');
+          finish(() => {
+            request.destroy(err);
+            reject(err);
+          });
           return;
         }
         chunks.push(chunk);
       });
-      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      res.on('end', () => finish(() => resolve(Buffer.concat(chunks).toString('utf8'))));
     });
-    request.on('error', reject);
+    request.on('error', (err) => finish(() => reject(err)));
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
   });
 }
 
@@ -180,6 +205,9 @@ export class QuotaMonitor {
         if (!profile?.enabled) {
           throw new Error('Pinned egress profile is disabled or missing — usage check blocked (fail-closed).');
         }
+        if (this.store.getUnavailableManagedEgressIds().has(profile.id)) {
+          throw new Error('Pinned egress profile is disconnected — usage check blocked (fail-closed).');
+        }
       } else if (this.store.getEgressProfile('egress_direct')?.enabled === false) {
         throw new Error('Direct egress is disabled — usage check blocked (fail-closed).');
       }
@@ -190,11 +218,19 @@ export class QuotaMonitor {
       Authorization: `Bearer ${account.apiKey.trim()}`,
       Accept: 'application/json',
     };
-    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(10_000)]);
+    const signal = AbortSignal.any([this.shutdown.signal, this.egress.signal, AbortSignal.timeout(10_000)]);
     for (const href of usageUrls(account, provider)) {
+      if (signal.aborted) {
+        throw new Error('OpenCode Go usage check timed out or aborted.');
+      }
       const url = new URL(href);
-      const body = await requestUsage(url, this.egress.getAgentForUrl(profile, url), headers, signal);
-      if (body !== null) return parseUsage(body);
+      const lease = this.egress.acquireRequestAgent(profile, url, { signal, timeoutMs: 10_000 });
+      try {
+        const body = await requestUsage(url, lease.agent, headers, signal);
+        if (body !== null) return parseUsage(body);
+      } finally {
+        lease.release();
+      }
     }
     throw new Error('OpenCode Go usage endpoint not found (HTTP 404).');
   }

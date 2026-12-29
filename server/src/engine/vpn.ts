@@ -377,6 +377,8 @@ export class VpnManager {
     fs.writeFileSync(confPath, buildPolicyRoutedWgQuickConfig(record), { mode: 0o600 });
 
     try {
+      // Mark unavailable immediately so traffic cannot route through the tunnel while tearing down or reconnecting.
+      this.store.updateVpnProfileStatus(id, 'disconnected', null);
       // Host-network restarts keep the old interface around; `up` would fail with "already exists".
       await this.tearDown(record);
       await this.run('wg-quick', ['up', confPath]);
@@ -406,10 +408,12 @@ export class VpnManager {
       throw new Error('VPN profile not found');
     }
 
+    // Mark disconnected before awaiting teardown so routing excludes the exit immediately.
+    const updated = this.store.updateVpnProfileStatus(id, 'disconnected', null)!;
     if (record.protocol === 'wireguard') {
       await this.tearDown(record);
     }
 
-    return this.store.updateVpnProfileStatus(id, 'disconnected', null)!;
+    return updated;
   }
 }
